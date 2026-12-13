@@ -83,6 +83,7 @@ struct Prefix {
 };
 
 class Machine {
+    friend class Checkpoint;
     friend class LongCpu;
     friend struct SseOperation;
     std::unique_ptr<LongCpu> longCpu;
@@ -101,7 +102,15 @@ class Machine {
     // The phone can yield an idle vCPU without slowing host-side regression runs.
     bool cooperative = false;
     u64 idleTicks = 0;
-    static constexpr u64 idleQuantum = 190909; // about 10 ms at 16 * PIT
+    // A scale factor only extends the idle time skipped before yielding
+    // to the host. The timer still interrupts at each programmed tick.
+    static constexpr u64 normalIdle = 190909; // about 10 ms at 16 * PIT
+    u64 idleQuantum = normalIdle;
+
+    void setIdleScale(unsigned scale) {
+        idleQuantum = normalIdle * (scale == 8 || scale == 32 ? scale : 1);
+    }
+
     bool halted = false, stopped = false, waiting = false, linuxBoot = false, reboot = false;
     std::string error, serial;
     int videoMode = 3, cursor = 0;
@@ -116,6 +125,12 @@ class Machine {
     void type(const std::string& text);
     std::string screen() const;
     std::string status() const;
+
+    // Use a separate, unpublished file for saving. Restore only onto a fresh
+    // boot of the same disks and configuration, before running any code.
+    void saveState(const std::string& file, const Bytes& identity, Bytes console,
+                   u64 allowance = UINT64_MAX);
+    Bytes loadState(const std::string& file, const Bytes& identity);
 
     void setDebug(bool v) { debug = v; }
 

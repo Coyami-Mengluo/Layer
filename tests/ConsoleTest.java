@@ -17,7 +17,20 @@ public final class ConsoleTest {
         return t.cells[(x + y * Terminal.COLS) * 2] & 255;
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws java.io.IOException {
+        Terminal before = new Terminal(), after = new Terminal();
+        send(before, "Layer\0337\033[1;3");
+        byte[] state = before.freeze(false, true);
+        require(after.restore(state) == Terminal.SCREEN_SEEN, "saved console choice");
+        send(before, "2mOK\0338A");
+        send(after, "2mOK\0338A");
+        require(java.util.Arrays.equals(after.copy(), before.copy()), "resume a partial escape command");
+        state[state.length - 2] = (byte) 255;
+        try {
+            after.restore(state);
+            throw new AssertionError("bad control sequence length");
+        } catch (java.io.IOException expected) {
+        }
         java.util.ArrayList<Integer> events = new java.util.ArrayList<>();
         Touch touch = new Touch(events::add);
         touch.bounds(100, 50, 960, 600);

@@ -1,5 +1,7 @@
 package dev.layer.vm;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 /** A bounded VT-style text console for the guest's first serial port. */
@@ -213,5 +215,48 @@ final class Terminal {
 
     byte[] copy() {
         return Arrays.copyOf(cells, cells.length);
+    }
+
+    // Save parser state too. A checkpoint can interrupt an ANSI escape sequence.
+    static final int SCREEN_REQUESTED = 1, SCREEN_SEEN = 2;
+
+    private int recordSize() {
+        return cells.length + 2 * command.length + 8;
+    }
+
+    byte[] freeze(boolean screen, boolean seen) {
+        ByteBuffer b = ByteBuffer.allocate(recordSize());
+        b.put(cells);
+        for (char ch : command)
+            b.putChar(ch);
+        int bits = (screen ? SCREEN_REQUESTED : 0) | (seen ? SCREEN_SEEN : 0) | (bold ? 4 : 0)
+                | (visible ? 8 : 0) | (requestedCursor ? 16 : 0);
+        b.put((byte) x).put((byte) y).put((byte) saveX).put((byte) saveY);
+        b.put((byte) style).put((byte) state).put((byte) len).put((byte) bits);
+        return b.array();
+    }
+
+    int restore(byte[] record) throws IOException {
+        if (record == null || record.length != recordSize())
+            throw new IOException("无法恢复终端");
+        ByteBuffer b = ByteBuffer.wrap(record);
+        b.get(cells);
+        for (int i = 0; i < command.length; ++i)
+            command[i] = b.getChar();
+        x = b.get() & 255;
+        y = b.get() & 255;
+        saveX = b.get() & 255;
+        saveY = b.get() & 255;
+        style = b.get() & 255;
+        state = b.get() & 255;
+        len = b.get() & 255;
+        int bits = b.get() & 255;
+        if (x > COLS || y >= ROWS || saveX > COLS || saveY >= ROWS || state > 3 || len > command.length
+                || bits > 31)
+            throw new IOException("终端休眠记录损坏");
+        bold = (bits & 4) != 0;
+        visible = (bits & 8) != 0;
+        requestedCursor = (bits & 16) != 0;
+        return bits & (SCREEN_REQUESTED | SCREEN_SEEN);
     }
 }

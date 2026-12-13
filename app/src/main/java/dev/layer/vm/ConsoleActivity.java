@@ -15,6 +15,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean foreground, paused, quit, ended;
+    private volatile boolean saving;
+    private boolean restoring;
     private volatile boolean serialInput;
     private volatile boolean screenRequested;
     private boolean screenShown;
@@ -46,6 +48,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         display = new ConsoleView(this, this);
         serialInput = guest.direct();
+        restoring = guest.sleeping();
         screenRequested = guest.hasDisplay()
                 && (guest.output == Guest.SCREEN || (guest.androidX86 && guest.bootMode() == 1));
         title = guest.name;
@@ -79,6 +82,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
 
     @Override
     public void onBackPressed() {
+        if (saving)
+            return;
         if (panel != null)
             closePanel();
         else if (immersive)
@@ -120,7 +125,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             loading = box(LinearLayout.VERTICAL, Gravity.CENTER);
             add(loading, new Prism(this, guest.kind, true), 76, 70);
             gap(loading, 12);
-            add(loading, center("正在启动 " + guest.name, 16, 600, PAPER), MATCH, WRAP);
+            add(loading, center((restoring ? "正在恢复 " : "正在启动 ") + guest.name, 16, 600, PAPER),
+                    MATCH, WRAP);
             gap(loading, 8);
             add(loading, center(guest.arch() + "   ·   " + guest.ram + " MiB", 13, 450, MIST), MATCH, WRAP);
             gap(loading, 21);
@@ -227,7 +233,12 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
 
     private void status() {
         if (state != null) {
-            String text = ended ? "已停止" : paused ? "已暂停" : ready ? "正在运行" : "正在启动…";
+            String text = ended ? "已停止"
+                    : saving    ? "正在休眠…"
+                    : paused    ? "已暂停"
+                    : ready     ? "正在运行"
+                    : restoring ? "正在恢复…"
+                                : "正在启动…";
             if (guest.hasDisplay() && ready && !ended)
                 text += screenShown ? "  ·  " + guest.screenWidth + "×" + guest.screenHeight : "  ·  串口";
             if (screenShown && pointer != Touch.NONE && !ended)
@@ -237,7 +248,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     }
 
     private void closePanel() {
-        if (panel == null)
+        if (panel == null || saving)
             return;
         canvas.removeView(panel);
         panel = null;
@@ -297,6 +308,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 closePanel();
             }), MATCH, 48);
         }
+        if (ready) {
+            gap(inner, 9);
+            add(inner, button(null, "休眠并退出", false, this::hibernate), MATCH, 48);
+        }
         gap(inner, 9);
         add(inner, button(null, "重新启动", false, () -> stop(true)), MATCH, 48);
         gap(inner, 7);
@@ -317,6 +332,24 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         card.animate().translationY(0).alpha(1).setDuration(165).start();
     }
 
+    private void hibernate() {
+        if (!ready || saving || ended || panel == null)
+            return;
+        panel.removeAllViews();
+        LinearLayout info = box(LinearLayout.VERTICAL, Gravity.CENTER);
+        glass(info, 28, 2);
+        info.setClickable(true);
+        add(info, center("正在休眠…", 17, 600, PAPER), MATCH, WRAP);
+        gap(info, 18);
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setIndeterminate(true);
+        bar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(BLUE));
+        add(info, bar, 150, 5);
+        panel.addView(info, at(Math.min(280, width() - 32), 126, Gravity.CENTER));
+        saving = true;
+        status();
+    }
+
     private void stop(boolean restart) {
         quit = true;
         ended = true;
@@ -326,6 +359,20 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             startActivity(again);
         } else
             finish();
+    }
+
+    private void sendPending(long handle, int limit) throws IOException {
+        for (int i = 0; i < limit; ++i) {
+            Integer code = input.poll();
+            if (code == null)
+                break;
+            if (code < 0) {
+                Core.contact(handle, code);
+            } else {
+                Core.key(handle, code >> 8, code & 255, true);
+                Core.key(handle, code >> 8, code & 255, false);
+            }
+        }
     }
 
     private void execute() {
@@ -347,28 +394,44 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             Pacer pacer = new Pacer(guest.maxMips);
             int batch = pacer.batch(serialInput);
             Terminal serial = new Terminal();
+            boolean restored = guest.sleeping();
+            if (restored) {
+                int bits = Hibernation.load(guest, handle, serial);
+                seenScreen = w > 0 && (bits & Terminal.SCREEN_SEEN) != 0;
+                screenRequested = w > 0 && (bits & Terminal.SCREEN_REQUESTED) != 0;
+            }
             long next = 0;
-            int lastMode = -1, lastPointer = -1;
-            while (!quit) {
+            int lastMode = restored ? -2 : -1, lastPointer = -1;
+            while (!quit || saving) {
+                if (saving) {
+                    try {
+                        sendPending(handle, 1024);
+                        Hibernation.save(guest, handle, serial.freeze(screenRequested, seenScreen));
+                        break;
+                    } catch (IOException e) {
+                        saving = false;
+                        ui.post(() -> {
+                            if (!quit) {
+                                closePanel();
+                                toast(LayerApp.message(e));
+                            }
+                        });
+                        continue;
+                    }
+                }
                 if (!foreground || paused) {
                     pacer.reset();
                     Thread.sleep(30);
                     continue;
                 }
-                for (int i = 0; i < 128; i++) {
-                    Integer code = input.poll();
-                    if (code == null)
-                        break;
-                    if (code < 0) {
-                        Core.contact(handle, code);
-                        continue;
-                    }
-                    Core.key(handle, code >> 8, code & 255, true);
-                    Core.key(handle, code >> 8, code & 255, false);
+                if (restored) {
+                    Hibernation.consume(guest);
+                    restored = false;
                 }
+                sendPending(handle, 128);
                 long start = System.nanoTime();
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
-                int result = Core.run(handle, batch);
+                int result = Core.run(handle, batch, guest.idleScale);
                 int source = Core.display(handle);
                 boolean showVideo = source == 1 && video != null && screenRequested;
                 long now = SystemClock.uptimeMillis();
@@ -389,7 +452,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     int mode = showVideo && seenScreen ? 3 : source;
                     int pointerMode = mode == 3 ? Core.pointer(handle) : Touch.NONE;
                     if (mode == 3 ? rows != 0 || lastPointer != pointerMode
-                                  : data != null || (mode == 1 && lastMode == 3)) {
+                                  : data != null || (mode == 1 && (lastMode == 3 || lastMode == -2))) {
                         lastMode = mode;
                         lastPointer = pointerMode;
                         byte[] frame = mode == 1 ? serial.copy() : data;
@@ -409,6 +472,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                                 }
                                 if (!ready) {
                                     ready = true;
+                                    restoring = false;
                                     status();
                                     if (loading != null) {
                                         loading.setVisibility(View.GONE);

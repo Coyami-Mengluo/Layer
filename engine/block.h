@@ -6,6 +6,8 @@ namespace layer {
 // Two legacy PCI functions for the direct Linux boot path. DMA addresses are
 // always offsets into Machine::ram. Host files and host addresses stay private.
 class BlockBus {
+    friend class Checkpoint;
+
     struct Device {
         Disk* disk = nullptr;
         u16 command = 1;

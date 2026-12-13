@@ -46,6 +46,9 @@ public final class LibraryActivity extends Ui {
     protected void onResume() {
         super.onResume();
         app.listener = this::update;
+        // The console may have created or consumed a resume record.
+        if (width() > 0 && active != null && !app.busy)
+            drawLibrary();
         if (width() > 0)
             update();
     }
@@ -211,13 +214,14 @@ public final class LibraryActivity extends Ui {
         gap(main, 5);
         add(main, center(g.summary(), 13, 500, 0xffd4def6), MATCH, WRAP);
         gap(main, shortCard ? 13 : 21);
-        add(main, button("play", "启动", true, () -> launch(g)), MATCH, 52);
+        boolean sleeping = g.sleeping();
+        add(main, button("play", sleeping ? "继续运行" : "启动", true, () -> launch(g)), MATCH, 52);
         LinearLayout state = row();
         View dot = new View(this);
-        dot.setBackground(fill(0xff70f8d6, 4));
+        dot.setBackground(fill(sleeping ? 0xff9fc8ff : 0xff70f8d6, 4));
         add(state, dot, 7, 7);
         gap(state, 7);
-        add(state, label("就绪", 13, 550, 0xffecfbff), WRAP, WRAP);
+        add(state, label(sleeping ? "已休眠" : "就绪", 13, 550, 0xffecfbff), WRAP, WRAP);
         FrameLayout.LayoutParams badge = at(WRAP, 36, Gravity.TOP | Gravity.START);
         badge.setMargins(dp(22), dp(13), 0, 0);
         hero.addView(state, badge);
@@ -280,7 +284,8 @@ public final class LibraryActivity extends Ui {
             add(names, label(g.name, 16, 650, PAPER), MATCH, WRAP);
             gap(names, 4);
             String sub = g.systemLabel();
-            add(names, label(sub + "  ·  " + g.mediumSize(), 12, 450, MIST), MATCH, WRAP);
+            add(names, label(sub + "  ·  " + (g.sleeping() ? "已休眠" : g.mediumSize()), 12, 450, MIST),
+                    MATCH, WRAP);
             stretch(row, names, 0, WRAP);
             gap(row, 8);
             if (active == g) {
@@ -517,7 +522,7 @@ public final class LibraryActivity extends Ui {
                         + "Windows、手机刷机包和 IPSW。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.3.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.4.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);
@@ -654,9 +659,49 @@ public final class LibraryActivity extends Ui {
         throw new IOException(name + "请输入 " + lo + "–" + hi + " 之间的整数");
     }
 
+    private void sleepOptions(Guest g) {
+        LinearLayout inner = sheet("已休眠", "sleep");
+        add(inner, label(g.name + "   ·   " + Guest.bytes(g.stateFile().length()), 14, 550, BLUE), MATCH,
+                WRAP);
+        gap(inner, 12);
+        add(inner, body("恢复运行或放弃休眠后，可以更改配置。"), MATCH, WRAP);
+        gap(inner, 20);
+        add(inner, button("play", "继续运行", true, () -> {
+            closeSheet();
+            launch(g);
+        }), MATCH, 50);
+        gap(inner, 8);
+        add(inner, button(null, "放弃休眠…", false, () -> {
+            LinearLayout prompt = sheet("放弃休眠？", "discard");
+            add(prompt, body("未写入磁盘的内容会丢失。镜像和虚拟硬盘会保留。"), MATCH, WRAP);
+            gap(prompt, 20);
+            LinearLayout actions = row();
+            add(prompt, actions, MATCH, 48);
+            stretch(actions, button(null, "取消", false, this::closeSheet), 0, MATCH);
+            gap(actions, 12);
+            TextView discard = center("放弃休眠", 16, 650, PAPER);
+            discard.setBackground(fill(0xffc84255, 24));
+            click(discard, "放弃休眠", () -> {
+                try {
+                    Hibernation.consume(g);
+                    closeSheet();
+                    drawLibrary();
+                    configure(g, false);
+                } catch (Exception e) {
+                    toast(LayerApp.message(e));
+                }
+            });
+            stretch(actions, discard, 0, MATCH);
+        }), MATCH, 48);
+    }
+
     private void configure(Guest g, boolean fresh) {
         if (app.busy)
             return;
+        if (!fresh && g.sleeping()) {
+            sleepOptions(g);
+            return;
+        }
         LinearLayout inner = sheet(fresh ? "新建虚拟机" : "虚拟机设置", "edit");
         editing = true;
         if (!g.lab())
@@ -752,6 +797,18 @@ public final class LibraryActivity extends Ui {
                 });
         });
         EditText speed = number(advanced, "CPU 限速", "单核，0 为不限速", g.maxMips, "MIPS", null);
+        final int[] scale = {g.idleScale};
+        if (g.linux() && !g.lab()) {
+            caption(advanced, "空闲快进");
+            options(advanced, new String[] {"关闭", "8×", "32×"},
+                    scale[0] == 32          ? 2
+                            : scale[0] == 8 ? 1
+                                            : 0,
+                    i
+                    -> scale[0] = i == 2 ? 32
+                            : i == 1     ? 8
+                                         : 1);
+        }
         caption(advanced, "启动显示");
         options(advanced, new String[] {"标准", "全屏"}, fullscreen[0] ? 1 : 0,
                 i -> fullscreen[0] = i == 1);
@@ -809,6 +866,7 @@ public final class LibraryActivity extends Ui {
                 String original = g.name, previousParams = g.params;
                 int oldOutput = g.output, oldW = g.screenWidth, oldH = g.screenHeight;
                 int oldRam = g.ram, oldSize = g.blank, oldSpeed = g.maxMips;
+                int oldScale = g.idleScale;
                 boolean oldBoot = g.fromDisk, oldFull = g.fullScreen, oldExternal = g.externalInitrd;
                 boolean oldLab64 = g.lab64;
                 g.lab64 = lab64[0];
@@ -816,6 +874,7 @@ public final class LibraryActivity extends Ui {
                 g.blank = size;
                 g.fromDisk = boot[0];
                 g.maxMips = mips;
+                g.idleScale = scale[0];
                 g.output = output[0];
                 g.screenWidth = newW;
                 g.screenHeight = newH;
@@ -839,6 +898,7 @@ public final class LibraryActivity extends Ui {
                     g.name = original;
                     g.params = previousParams;
                     g.maxMips = oldSpeed;
+                    g.idleScale = oldScale;
                     g.output = oldOutput;
                     g.screenWidth = oldW;
                     g.screenHeight = oldH;

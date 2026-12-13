@@ -64,6 +64,17 @@ Session& handle(jlong key) {
     return *reinterpret_cast<Session*>(key);
 }
 
+Bytes fromArray(JNIEnv* env, jbyteArray a) {
+    if (!a || env->GetArrayLength(a) > 65536)
+        throw Error("无效的休眠信息");
+    Bytes out(env->GetArrayLength(a));
+    if (!out.empty())
+        env->GetByteArrayRegion(a, 0, jsize(out.size()), reinterpret_cast<jbyte*>(out.data()));
+    if (env->ExceptionCheck())
+        throw Error("无法读取休眠信息");
+    return out;
+}
+
 jbyteArray bytes(JNIEnv* env, const void* p, size_t length) {
     if (length > INT_MAX)
         return nullptr;
@@ -104,10 +115,44 @@ JNIEXPORT void JNICALL Java_dev_layer_vm_Core_close(JNIEnv*, jclass, jlong key) 
     delete reinterpret_cast<Session*>(key);
 }
 
-JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count) {
+JNIEXPORT void JNICALL Java_dev_layer_vm_Core_sync(JNIEnv* e, jclass, jlong key) {
+    try {
+        auto& s = handle(key);
+        s.disk.sync();
+        if (s.destination)
+            s.destination->sync();
+    } catch (const std::exception& x) {
+        fail(e, x.what());
+    }
+}
+
+JNIEXPORT void JNICALL Java_dev_layer_vm_Core_save(JNIEnv* e, jclass, jlong key, jstring path,
+                                                   jbyteArray identity, jbyteArray console,
+                                                   jlong allowance) {
+    try {
+        handle(key).vm.saveState(utf(e, path), fromArray(e, identity), fromArray(e, console),
+                                 u64(std::max<jlong>(0, allowance)));
+    } catch (const std::exception& x) {
+        fail(e, x.what());
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_restore(JNIEnv* e, jclass, jlong key, jstring path,
+                                                            jbyteArray identity) {
+    try {
+        auto data = handle(key).vm.loadState(utf(e, path), fromArray(e, identity));
+        return bytes(e, data.data(), data.size());
+    } catch (const std::exception& x) {
+        fail(e, x.what());
+        return nullptr;
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count, jint speed) {
     try {
         auto& v = handle(key).vm;
         v.idleTicks = 0;
+        v.setIdleScale(unsigned(speed));
         v.run(unsigned(std::clamp<int>(count, 0, 500000)));
         if (!v.error.empty())
             throw Error(v.error);

@@ -10,7 +10,11 @@ final class Core {
     static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command,
             int width, int height, boolean screenFirst) throws IOException;
     static native void close(long handle);
-    static native int run(long handle, int budget) throws IOException;
+    static native void sync(long handle) throws IOException;
+    static native void save(long handle, String path, byte[] identity, byte[] console, long allowance)
+            throws IOException;
+    static native byte[] restore(long handle, String path, byte[] identity) throws IOException;
+    static native int run(long handle, int budget, int idleScale) throws IOException;
     static native void key(long handle, int scan, int ascii, boolean down) throws IOException;
     static native int display(long handle);
     static native int pointer(long handle);

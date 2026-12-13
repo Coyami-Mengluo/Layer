@@ -412,6 +412,96 @@ void LongCpu::farCode(u16 selector) {
     cs = selector;
 }
 
+bool LongCpu::cached() {
+    const unsigned offset = ip & 4095;
+    if (compat32 || codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
+        return false;
+    const u8* p = code + offset;
+    const u64 raw = le64(p);
+    auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
+    if (t.bytes != raw) [[unlikely]]
+        t.parse(p, raw);
+    if (t.kind == Cached::Slow)
+        return false;
+    rex = t.prefix;
+    ip += t.length;
+    const unsigned a = t.a, b = t.b, n = t.width;
+    auto addr = [&] {
+        u64 address = t.disp;
+        if (b < 16)
+            address += q[b];
+        if (b == 17)
+            address += ip;
+        if (t.index != 16)
+            address += q[t.index] << t.scale;
+        return address;
+    };
+    switch (t.kind) {
+        case Cached::Mov:
+            putreg(a, n, reg(b, n));
+            break;
+        case Cached::Store:
+            store(addr(), n, reg(a, n));
+            break;
+        case Cached::Load:
+            putreg(a, n, mem(addr(), n));
+            break;
+        case Cached::Lea:
+            putreg(a, n, addr());
+            break;
+        case Cached::Extend: {
+            u64 value = t.fn & 1 ? reg(b, n) : mem(addr(), n);
+            putreg(a, t.big, t.fn & 8 ? u64(sx(value, n)) : value);
+            break;
+        }
+        case Cached::Binary:
+        case Cached::Immediate: {
+            u64 rhs = t.kind == Cached::Binary ? reg(b, n) : u64(t.value);
+            u64 v = alu(t.fn, reg(a, n), rhs, n);
+            if (t.fn != 7)
+                putreg(a, n, v);
+            break;
+        }
+        case Cached::Test:
+            alu(4, reg(a, n), reg(b, n), n);
+            break;
+        case Cached::TestBits:
+            alu(4, reg(a, n), t.value, n);
+            break;
+        case Cached::Shift:
+            putreg(a, n, shift(t.fn, reg(a, n), t.value < 0 ? u8(q[CX]) : t.value, n));
+            break;
+        case Cached::Cond:
+            if (test(t.fn))
+                ip += t.value;
+            break;
+        case Cached::Jump:
+            ip += t.value;
+            break;
+        case Cached::Call:
+            push(ip);
+            ip += t.value;
+            break;
+        case Cached::Return:
+            ip = pop();
+            break;
+        case Cached::PushReg:
+            push(q[a]);
+            break;
+        case Cached::PopReg:
+            q[a] = pop();
+            break;
+        case Cached::Literal:
+            q[a] = u32(t.value);
+            break;
+        case Cached::Nop:
+            break;
+        case Cached::Slow:
+            return false;
+    }
+    return true;
+}
+
 void LongCpu::step() {
     start = ip;
     Pref p;
@@ -1136,7 +1226,8 @@ void LongCpu::run(unsigned budget) {
             if (androidTiming && !tickMask && (cs & 3) == 3)
                 tickMask = 63;
             bus.ticks += (bus.steps & tickMask) == 0;
-            step();
+            if (!cached())
+                step();
             if (compat32)
                 ip = u32(ip);
         } catch (Fault f) {

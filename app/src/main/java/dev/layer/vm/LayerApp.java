@@ -49,16 +49,18 @@ public final class LayerApp extends Application {
                 // Only the packaged read-only payload is refreshed on upgrade.
                 File serial = new File(lab, "serial64");
                 ensure(serial);
-                File pending = new File(serial, "base.tmp");
-                try (InputStream stream = getAssets().open("lab64.bin");
-                        FileOutputStream out = new FileOutputStream(pending)) {
-                    byte[] data = new byte[4096];
-                    int n;
-                    while ((n = stream.read(data)) > 0)
-                        out.write(data, 0, n);
+                if (!new File(lab, "sleep.lyr").isFile() || !new File(serial, "base").isFile()) {
+                    File pending = new File(serial, "base.tmp");
+                    try (InputStream stream = getAssets().open("lab64.bin");
+                            FileOutputStream out = new FileOutputStream(pending)) {
+                        byte[] data = new byte[4096];
+                        int n;
+                        while ((n = stream.read(data)) > 0)
+                            out.write(data, 0, n);
+                    }
+                    if (!pending.renameTo(new File(serial, "base")))
+                        throw new IOException("无法更新演示程序");
                 }
-                if (!pending.renameTo(new File(serial, "base")))
-                    throw new IOException("无法更新演示程序");
                 if (!new File(lab, "machine.json").isFile()) {
                     ensure(lab);
                     try (InputStream stream = getAssets().open("lab.bin");
@@ -82,6 +84,8 @@ public final class LayerApp extends Application {
                         if (!f.isDirectory() || !idValid(f.getName()))
                             continue;
                         try {
+                            // Only fully written, renamed records are resumable.
+                            new File(f, "sleep.tmp").delete();
                             list.add(Guest.load(f));
                         } catch (IOException e) {
                             error = "有一台虚拟机无法读取，原文件已保留";
@@ -147,7 +151,8 @@ public final class LayerApp extends Application {
                     || !d.getCanonicalFile().getParentFile().equals(parent.getCanonicalFile()))
                 return false;
             String[] files = {"base", "system.delta", "target", "target.tmp", "target.delta", "initrd",
-                    "initrd.tmp", "machine.json", "machine.json.new", "machine.json.bak"};
+                    "sleep.lyr", "sleep.tmp", "initrd.tmp", "machine.json", "machine.json.new",
+                    "machine.json.bak"};
             for (String name : files) {
                 File f = new File(d, name);
                 if (f.exists() && !f.delete())

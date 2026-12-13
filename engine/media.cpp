@@ -4,6 +4,11 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace layer {
 namespace {
@@ -54,6 +59,16 @@ void File::write(u64 at, const void* src, size_t n) {
 void File::flush() {
     if (std::fflush(f.get()))
         throw Error("无法保存磁盘更改");
+}
+
+void File::sync() {
+    flush();
+#ifdef _WIN32
+    if (_commit(_fileno(f.get())) != 0)
+#else
+    if (fsync(fileno(f.get())) != 0)
+#endif
+        throw Error("无法同步文件，请检查存储空间");
 }
 
 Image::Image(const std::string& p) : file(p), length(file.size) {
@@ -251,6 +266,11 @@ void Disk::write(u64 at, const void* src, size_t n) {
 void Disk::flush() {
     if (delta)
         delta->flush();
+}
+
+void Disk::sync() {
+    if (delta)
+        delta->sync();
 }
 
 namespace {

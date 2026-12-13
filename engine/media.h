@@ -59,6 +59,7 @@ struct File {
     void read(u64 at, void* data, size_t n) const;
     void write(u64 at, const void* data, size_t n);
     void flush();
+    void sync();
 };
 
 // Restricted, read-only QCOW2 decoder. Writes go to our private block store instead.
@@ -107,6 +108,7 @@ class Disk {
     void read(u64 at, void* dst, size_t n);
     void write(u64 at, const void* src, size_t n);
     void flush();
+    void sync();
 };
 
 struct Piece {

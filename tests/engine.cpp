@@ -8,6 +8,81 @@
 
 using namespace layer;
 
+// Compare the two decode paths on the same register file and guest memory.
+// Reusing the same addresses exercises replacement and modified guest code.
+namespace layer {
+struct DecodeTest {
+    static void compare() {
+        Machine main(4), fast(4);
+        LongCpu ref(main, 0, 0), trial(fast, 0, 0);
+        // Identity physical addressing keeps random memory operands local
+        // to this synthetic machine and allows testing arbitrary displacements.
+        ref.cr0 = trial.cr0 = 0x11;
+        u64 seed = 0xbaddeaf2b6ae6071ULL;
+        auto random = [&] {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return seed;
+        };
+        const u8 ops[] = {0x00, 0x01, 0x02, 0x03, 0x09, 0x10, 0x13, 0x18, 0x1b, 0x20, 0x23, 0x29, 0x31,
+                          0x38, 0x3b, 0x50, 0x54, 0x58, 0x5c, 0x75, 0x7e, 0x80, 0x81, 0x83, 0x84, 0x85,
+                          0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0xb9, 0xc0, 0xc1, 0xc3, 0xd0, 0xd1, 0xd2,
+                          0xd3, 0xe8, 0xe9, 0xeb, 0xf6, 0xf7, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f};
+        const u8 ext[] = {0x1f, 0x85, 0xb6, 0xb7, 0xbe, 0xbf};
+        unsigned checked = 0;
+        for (unsigned round = 0; round < 250000; ++round) {
+            const u32 addr = 0x10400 + (round & 15);
+            auto* p = main.ram.data() + addr;
+            put64(p, random());
+            put64(p + 8, random());
+            u8* s = p;
+            if (random() & 1)
+                *s++ = 0x40 | (random() & 15);
+            auto op = *s++ = ops[random() % std::size(ops)];
+            if (op == 0x0f)
+                *s++ = ext[random() % std::size(ext)];
+            if (random() & 1)
+                *s |= 0xc0;
+            if ((random() & 3) == 1)
+                put32(s + 1, u32(i32(random() & 255) - 128));
+            std::memcpy(fast.ram.data() + addr, p, 16);
+            ref.ip = trial.ip = addr;
+            ref.flags = trial.flags = (random() & mathFlags) | 2;
+            for (int i = 0; i < 16; ++i)
+                ref.q[i] = trial.q[i] = (random() & 3) ? (0x20000 + (random() & 0x1ffff)) : random();
+            ref.q[SP] = trial.q[SP] = 0x50000 + (random() & 0x3ff);
+            trial.codeTag = 0x10000;
+            trial.code = fast.ram.data() + 0x10000;
+            if (!trial.cached()) {
+                if (trial.ip != addr || ref.flags != trial.flags)
+                    throw std::runtime_error("fallback changed CPU state");
+            } else {
+                ++checked;
+                ref.step();
+                if (trial.ip != ref.ip || ref.flags != trial.flags ||
+                    std::memcmp(ref.q, trial.q, sizeof(ref.q)))
+                    throw std::runtime_error("decoder mismatch at round " + std::to_string(round) +
+                                             " op " + std::to_string(op));
+            }
+            if ((round & 1023) == 0 || round == 249999)
+                if (std::memcmp(main.ram.data(), fast.ram.data(), main.ram.size()))
+                    throw std::runtime_error("decoder memory mismatch " + std::to_string(round));
+        }
+        trial.compat32 = true;
+        if (trial.cached())
+            throw std::runtime_error("compatibility mode reused long decode");
+        trial.compat32 = false;
+        trial.ip = 0x10ffe;
+        if (trial.cached())
+            throw std::runtime_error("instruction at page boundary");
+        if (checked < 140000)
+            throw std::runtime_error("insufficient coverage");
+        std::cout << checked << " paired x86-64 instruction checks OK\n";
+    }
+};
+} // namespace layer
+
 namespace {
 void require(bool ok, const std::string& what) {
     if (!ok)
@@ -183,6 +258,138 @@ void checkVirtio() {
     require(r.read(Ring::port + 18, 1) & 128, "invalid queue address");
     r.write(Ring::port + 18, 1, 0);
     require(!r.read(Ring::port + 8, 4), "reset");
+}
+
+void checkIdleSpeed() {
+    // A one-millisecond timer with a handler that increments BX then
+    // acknowledges IRQ0. The same number of interrupts must fire per tick.
+    auto wait = [](unsigned scale) {
+        Machine vm(4);
+        vm.cooperative = true;
+        vm.setIdleScale(scale);
+        vm.r[SP] = 0x9000;
+        vm.ip = 0x600;
+        const u8 init[] = {0xfa, 0xb0, 0xfe, 0xe6, 0x21, 0xb0, 0x34, 0xe6, 0x43, 0xb0, 0xa9,
+                           0xe6, 0x40, 0xb0, 4,    0xe6, 0x40, 0xfb, 0xf4, 0xeb, 0xfd};
+        const u8 timer[] = {0x43, 0xb0, 0x20, 0xe6, 0x20, 0xcf};
+        std::memcpy(vm.ram.data() + vm.ip, init, sizeof init);
+        put16(vm.ram.data() + 8 * 4, 0x700);
+        std::memcpy(vm.ram.data() + 0x700, timer, sizeof timer);
+        vm.run(40000);
+        require(vm.error.empty() && vm.halted && vm.idleTicks >= vm.idleQuantum,
+                "cooperative HLT returned after budget");
+        return vm.r[BX];
+    };
+    const u32 normal = wait(1), quick = wait(8), fastest = wait(32);
+    require(normal > 0 && normal == wait(0) && normal == wait(33) && quick >= normal * 7 &&
+                    fastest >= quick * 3,
+            "idle scale preserves timer service");
+}
+
+void checkCheckpoint() {
+    const Bytes id(32, 0x42), console{0, 1, 2, 0, 0xff, 0x76};
+    Image demo("lab64.img");
+    const Boot boot = inspect(demo);
+    Disk disk(demo);
+    auto create = [&](int size = 69) {
+        auto p = std::make_unique<Machine>(size);
+        p->display.configure(643, 414);
+        p->boot(demo, disk, boot);
+        return p;
+    };
+    auto original = create();
+    bad([&] { original->saveState("short-write", id, console, 1024); }, "honor storage budget");
+    require(!original->stopped, "can continue after failed save");
+    original->saveState("early", id, console);
+    auto early = create();
+    early->loadState("early", id);
+    require(!early->display.dirty(), "do not hide serial output before the first framebuffer write");
+    early.reset();
+    original->run(50000);
+    original->type("add 42949");
+    original->run(12000);
+    original->type("67296 ");
+    original->display.write(Display::base + 31, 4, 0x003298ca);
+    original->display.clean();
+    original->pointer.command(0xf4);
+    original->pointer.report(27, 13, true);
+    original->ram.back() = 0xb7;
+    original->saveState("sleep", id, console);
+    require(File("sleep").size < (2 << 20), "skip empty guest memory");
+    auto restored = create();
+    restored->ram[0x2000000] = 0x7b;
+    require(restored->loadState("sleep", id) == console, "terminal was restored");
+    require(restored->steps == original->steps && restored->ticks == original->ticks &&
+                    restored->status() == original->status() && restored->serial == original->serial &&
+                    !std::memcmp(restored->ram.data(), original->ram.data(), original->ram.size()),
+            "restored RAM, time and registers");
+    for (auto* cpu : {restored.get(), original.get()})
+        require(cpu->pointer.mode() == Pointer::Relative && cpu->pointer.pop() == 0xfa &&
+                        cpu->pointer.pop() == 41,
+                "pointer and queued input");
+    require(restored->display.top() == 0 && restored->display.bottom() == 414 &&
+                    restored->display.read(Display::base + 31, 4) == 0x003298ca,
+            "redraw framebuffer");
+    for (auto* cpu : {restored.get(), original.get()}) {
+        cpu->type("1\r");
+        cpu->run(50000);
+        require(cpu->halted && cpu->serial.find("4294967297\r\n") != std::string::npos,
+                "continue a partial command");
+    }
+    require(restored->steps == original->steps && restored->status() == original->status(),
+            "same continuation");
+    restored.reset();
+    original.reset();
+    bad([&] { create(70)->loadState("sleep", id); }, "wrong RAM");
+    bad([&] { create()->loadState("sleep", Bytes(32, 0x43)); }, "wrong machine or disk");
+    {
+        File f("sleep", "r+b");
+        u8 end = 7;
+        f.write(f.size, &end, 1);
+        f.flush();
+    }
+    bad([&] { create()->loadState("sleep", id); }, "trailing bytes");
+    {
+        File from("sleep");
+        Bytes b(from.size - 1);
+        from.read(0, b.data(), b.size());
+        b[b.size() - 5] ^= 1;
+        File("damaged", "wb").write(0, b.data(), b.size());
+        File("partial", "wb").write(0, b.data(), b.size() / 2);
+    }
+    auto failed = create();
+    bad([&] { failed->loadState("damaged", id); }, "bad checksum");
+    require(failed->stopped, "do not execute a damaged checkpoint");
+    bad([&] { create()->loadState("partial", id); }, "truncated checkpoint");
+
+    Image lab("lab.img");
+    Disk floppy(lab, "sleep.delta");
+    auto media = inspect(lab);
+    Machine bios(8), awake(8);
+    bios.boot(lab, floppy, media);
+    bios.run(200000);
+    bios.type("Lay");
+    bios.run(200000);
+    floppy.sync();
+    bios.saveState("bios.state", id, {});
+    awake.boot(lab, floppy, media);
+    awake.loadState("bios.state", id);
+    require(awake.waiting && awake.screen() == bios.screen(), "BIOS keyboard wait restored");
+    awake.type("er");
+    awake.run(200000);
+    require(awake.screen().find("> Layer") != std::string::npos, "BIOS keyboard continuation");
+
+    Image kernel("direct32.bin");
+    auto config = inspect(kernel);
+    Disk image(kernel);
+    Machine cpu(64), restart(64);
+    cpu.boot(kernel, image, config);
+    cpu.run(8);
+    cpu.saveState("linux.state", id, {});
+    restart.boot(kernel, image, config);
+    restart.loadState("linux.state", id);
+    restart.run(50000);
+    require(restart.halted && restart.serial == "LAYER32 OK", "32-bit continuation");
 }
 
 void checkLab64() {
@@ -363,6 +570,7 @@ void checkMath() {
 int main(int argc, char** argv) {
     try {
         checkMath();
+        DecodeTest::compare();
         checkPointer();
         std::cout << "Integer flags OK\n";
         for (auto file :
@@ -374,6 +582,9 @@ int main(int argc, char** argv) {
         std::cout << "Copy-on-write and virtio-blk OK\n";
         checkLong();
         checkLab64();
+        checkCheckpoint();
+        checkIdleSpeed();
+        std::cout << "Suspend, restore and damaged records OK\n";
         checkInstalled();
         std::cout << "Direct x86 and x86-64 boot OK\n";
         for (int i = 1; i < argc; i++) {

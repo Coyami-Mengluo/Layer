@@ -6,7 +6,9 @@
 namespace layer {
 // A flat XRGB8888 LFB, separate from ordinary RAM and the legacy VGA aperture.
 class Display {
+    friend class Checkpoint;
     Bytes data;
+    bool written = false;
     u32 w = 0, h = 0, first = UINT32_MAX, end = 0;
 
   public:
@@ -17,6 +19,7 @@ class Display {
             throw Error("无效的显示分辨率");
         w = width;
         h = height;
+        written = false;
         data.assign((w * h * 4 + 65535) & ~65535u, 0);
         clean();
     }
@@ -56,6 +59,7 @@ class Display {
         if (n < 1 || n > 8 || u64(offset) + n > data.size())
             return;
         std::memcpy(data.data() + offset, &bits, n);
+        written = true;
         first = std::min(first, offset);
         end = std::max(end, offset + n);
     }

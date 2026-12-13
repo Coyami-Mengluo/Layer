@@ -13,6 +13,7 @@ final class Guest {
     long size, added;
     static final int MAX_MEMORY = 3072, MAX_DISK = 4096, MAX_MIPS = 1000;
     int kind, ram, blank, bits, maxMips;
+    int idleScale = 1;
     boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller;
     boolean lab64, androidX86;
     static final int SERIAL = 0, BOTH = 1, SCREEN = 2;
@@ -58,6 +59,14 @@ final class Guest {
 
     File bootFolder() {
         return lab64 ? new File(dir, "serial64") : dir;
+    }
+
+    File stateFile() {
+        return new File(dir, "sleep.lyr");
+    }
+
+    boolean sleeping() {
+        return stateFile().isFile();
     }
 
     String mediumSize() {
@@ -163,12 +172,16 @@ final class Guest {
     }
 
     void save() throws IOException {
+        if (sleeping())
+            throw new IOException("请先恢复或放弃休眠");
         if (!bootable())
             throw new IOException("启动格式不支持");
         if (ram < minRam() || ram > MAX_MEMORY)
             throw new IOException("内存范围为 " + minRam() + "–" + MAX_MEMORY + " MiB");
         if (blank < 0 || blank > MAX_DISK || (!canTarget() && blank != 0))
             throw new IOException("硬盘范围为 0–" + MAX_DISK + " MiB");
+        if (idleScale != 1 && idleScale != 8 && idleScale != 32)
+            throw new IOException("无效的空闲快进速度");
         if (maxMips < 0 || maxMips > MAX_MIPS)
             throw new IOException("限速范围为 0–" + MAX_MIPS + " MIPS");
         if (output < SERIAL || output > SCREEN || !validDisplay(screenWidth, screenHeight))
@@ -208,6 +221,7 @@ final class Guest {
                                   .put("screenWidth", screenWidth)
                                   .put("screenHeight", screenHeight)
                                   .put("maxMips", maxMips)
+                                  .put("idleScale", idleScale)
                                   .put("fullScreen", fullScreen)
                                   .put("externalInitrd", externalInitrd)
                                   .put("rootPartition", rootPartition)
@@ -273,6 +287,8 @@ final class Guest {
                 }
             }
             vm.maxMips = j.optInt("maxMips", 0);
+            int scale = j.optInt("idleScale", 1);
+            vm.idleScale = scale == 8 || scale == 32 ? scale : 1;
             vm.fullScreen = j.optBoolean("fullScreen");
             vm.externalInitrd = j.optBoolean("externalInitrd", vm.hasInitrd());
             if (vm.installedDisk())

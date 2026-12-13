@@ -24,6 +24,8 @@ struct Xmm {
 };
 
 class LongCpu {
+    friend class Checkpoint;
+    friend struct DecodeTest;
     friend struct SseOperation;
     Machine& bus;
     bool androidTiming;
@@ -179,6 +181,43 @@ class LongCpu {
     void cpuid();
     void msr(bool write);
     void step();
+
+    // A slot describes syntax only. Never cache a translated data address or
+    // guest value. Re-read the instruction from RAM even on a cache hit.
+    struct Cached {
+        enum Kind : u8 {
+            Slow,
+            Mov,
+            Load,
+            Store,
+            Extend,
+            Lea,
+            Binary,
+            Immediate,
+            Shift,
+            Test,
+            TestBits,
+            Cond,
+            Jump,
+            Call,
+            Return,
+            PushReg,
+            PopReg,
+            Literal,
+            Nop
+        };
+
+        u64 bytes = 0;
+        i32 disp = 0, value = 0;
+        Kind kind = Slow;
+        u8 length = 0, width = 0, big = 0, a = 0, b = 0, fn = 0, index = 16, scale = 0;
+        bool prefix = false;
+        void parse(const u8* p, u64 raw);
+    };
+
+    static constexpr unsigned slots = 16384;
+    std::unique_ptr<Cached[]> cache = std::make_unique<Cached[]>(slots);
+    bool cached();
     void extended(Pref& p);
     void vector(u8 op, Pref& p);
     Xmm vread(Arg a, int n = 16);
