@@ -17,6 +17,7 @@ LongCpu::LongCpu(Machine& b, u64 entry, u64 params) : bus(b) {
 }
 
 void LongCpu::reset() {
+    codeTag = ~0ULL;
     // A CR3 write can happen on every syscall. Invalidate in O(1), including
     // entries for huge pages, and clear the table once per generation wrap.
     if (!++epoch) {
@@ -113,6 +114,20 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
         t = {tag, phys & ~4095u, epoch};
     }
     return t.base | (addr & 4095);
+}
+
+u64 LongCpu::fetchSlow(int n, u64 tag) {
+    if ((ip & 4095) + n <= 4096) {
+        const u32 page = translate(ip, false, false, true) & ~4095u;
+        if (page <= bus.ram.size() - 4096) {
+            codeTag = tag;
+            code = bus.ram.data() + page;
+            return fetch(n);
+        }
+    }
+    const u64 result = mem(ip, n, false, true);
+    ip += n;
+    return result;
 }
 
 u64 LongCpu::mem(u64 addr, int n, bool sys, bool exec) {
@@ -984,6 +999,8 @@ void LongCpu::msr(bool write) {
             ptr = &pat;
             break;
         case 0xc0000080:
+            if (write && ((efer ^ val) & 0x800))
+                reset();
             ptr = &efer;
             break;
         case 0xc0000081:

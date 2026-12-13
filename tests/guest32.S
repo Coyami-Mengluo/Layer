@@ -9,6 +9,16 @@ _start:
     cmp esi,0x90000
     jne failed
     mov esp,0x8fff0
+    call across_page
+    cmp eax,0x55abcdef
+    jne failed
+    call patch_me
+    cmp eax,1
+    jne failed
+    mov dword ptr [patch_me + 1], 7
+    call patch_me
+    cmp eax,7
+    jne failed
     mov eax,0x10203040
     movd mm1,eax
     psrlq mm1,14
@@ -45,3 +55,11 @@ done:
     hlt
 passed: .asciz "LAYER32 OK"
 error: .asciz "LAYER32 FAILED"
+patch_me:
+    mov eax,1
+    ret
+# A four-byte immediate straddling a code-page boundary.
+.org 4093
+across_page:
+    mov eax,0x55abcdef
+    ret

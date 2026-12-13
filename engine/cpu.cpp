@@ -40,6 +40,7 @@ std::string Machine::status() const {
 }
 
 void Machine::resetTranslations() {
+    codeTag = ~0u;
     if (!++epoch) {
         for (auto& t : tlb)
             t.epoch = 0;
@@ -135,8 +136,31 @@ void Machine::linearWrite(u32 addr, int n, u32 value, bool sys) {
         store(translate(addr + i, true, sys), 1, value >> (i * 8));
 }
 
+// Cache the address translation, never the contents. The tag tracks
+// privilege and the linear address after segmentation.
+u32 Machine::fetchSlow(u32 addr, u32 tag, int n) {
+    if ((addr & 4095u) + n > 4096)
+        return linearRead(addr, n);
+    const u32 at = translate(addr, false, false);
+    const u32 page = at & ~4095u;
+    if (page <= ram.size() - 4096) {
+        codeTag = tag;
+        codePage = ram.data() + page;
+    }
+    return physical(at, n);
+}
+
 u32 Machine::fetch(int n) {
-    u32 addr = seg[CS].base + ip, v = linearRead(addr, n);
+    const u32 addr = seg[CS].base + ip;
+    const u32 tag = (addr & ~4095u) | cpl();
+    const unsigned offset = addr & 4095;
+    u32 v;
+    if (tag != codeTag || offset + n > 4096)
+        v = fetchSlow(addr, tag, n);
+    else {
+        const u8* p = codePage + offset;
+        v = n == 1 ? *p : n == 2 ? le16(p) : le32(p);
+    }
     ip += n;
     if (!seg[CS].big())
         ip &= 0xffff;

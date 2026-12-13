@@ -35,6 +35,17 @@ verify_stack:
 after_call:
     cmp rsp,0x8fff0
     jne failed
+    call across_page
+    movabs rdx,0x8877665544332211
+    cmp rax,rdx
+    jne failed
+    call patch_me
+    cmp eax,1
+    jne failed
+    mov dword ptr [rip + patch_me + 1],7
+    call patch_me
+    cmp eax,7
+    jne failed
     movabs r12,0x12345678abcdef01
     mov r15,r12
     push r15
@@ -135,3 +146,11 @@ gdt:
 pointer:
     .word 31
     .quad gdt
+patch_me:
+    mov eax,1
+    ret
+# The entry is 512 bytes above the start of the first payload page.
+.org 4092 - 512
+across_page:
+    movabs rax,0x8877665544332211
+    ret

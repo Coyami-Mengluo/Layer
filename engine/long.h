@@ -107,8 +107,20 @@ class LongCpu {
     u64 loadPhysical(u32 addr, int n) const;
     void storePhysical(u32 addr, int n, u64 v);
 
+    // Remember a translated code page rather than decoded instructions.
+    // Guest writes stay visible and an execute fault on either side of a
+    // page boundary leaves IP unchanged.
+    u64 codeTag = ~0ULL;
+    const u8* code = nullptr;
+    u64 fetchSlow(int n, u64 tag);
+
     u64 fetch(int n) {
-        u64 v = mem(ip, n, false, true);
+        const u64 tag = (ip & ~4095ULL) | (cs & 3);
+        const unsigned offset = ip & 4095;
+        if (tag != codeTag || offset + n > 4096)
+            return fetchSlow(n, tag);
+        auto p = code + offset;
+        u64 v = n == 1 ? *p : n == 2 ? le16(p) : n == 4 ? le32(p) : le64(p);
         ip += n;
         return v;
     }

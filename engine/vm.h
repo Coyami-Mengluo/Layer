@@ -235,6 +235,9 @@ class Machine {
     void store(u32 addr, int n, u32 val);
     u32 translate(u32 addr, bool write, bool supervisor);
     u32 walk(u32 addr, bool write, bool user);
+    u32 codeTag = ~0u;
+    const u8* codePage = nullptr;
+    u32 fetchSlow(u32 addr, u32 tag, int n);
     u32 fetch(int n);
 
     u8 next() { return u8(fetch(1)); }
