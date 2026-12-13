@@ -176,7 +176,9 @@ def guest_test(runner, path, arch, full, tmp):
     ram = 1024 if arch == "debian" else 384 if arch in ("x86_64", "cirros") else 256
     cmd = [runner, path, "--ram", ram]
     if arch == "cirros":
-        cmd += ["--steps", 11000000000, "--delta", tmp / "cirros.delta", "--expect", "cirros login:"]
+        # Cold boot generates host keys and waits for metadata without a NIC.
+        # The work before the login prompt varies significantly between boots.
+        cmd += ["--steps", 30000000000, "--delta", tmp / "cirros.delta", "--expect", "cirros login:"]
         expected = [b"cirros login:", b"initramfs loading root"]
     elif arch == "debian":
         cmd += ["--steps", 11000000000, "--expect", "English [*]"]

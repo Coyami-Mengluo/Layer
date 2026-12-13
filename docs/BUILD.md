@@ -71,7 +71,7 @@ Debian 的 `current` 地址随版本更新，使用新版本时以官网当期 [
 ```sh
 build/layer-run build/lab64.img --ram 128 --steps 50000
 build/layer-run alpine-virt-3.24.4-x86_64.iso --ram 384 --steps 11000000000 --expect "localhost login:"
-build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delta --steps 11000000000 --expect "cirros login:"
+build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delta --steps 30000000000 --expect "cirros login:"
 ```
 
 - `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
