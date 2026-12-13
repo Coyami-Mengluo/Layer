@@ -26,6 +26,8 @@ struct Xmm {
 class LongCpu {
     friend struct SseOperation;
     Machine& bus;
+    bool androidTiming;
+    u32 tickMask = 0;
     u64 q[16]{}, ip = 0, flags = 2, start = 0;
     u64 fs = 0, gs = 0, kgs = 0, gdtr = 0, idtr = 0, tss = 0, ldt = 0;
     u16 cs = 16, ss = 24, ds = 24, es = 24, fsSel = 0, gsSel = 0, tr = 0, ldtr = 0, gdtrLimit = 31,
@@ -142,6 +144,8 @@ class LongCpu {
 
     u64 base(const Pref& p) const { return p.segment == 0x64 ? fs : p.segment == 0x65 ? gs : 0; }
 
+    u64 linear(u64 addr) const { return compat32 ? u32(addr) : addr; }
+
     Arg decode(u8 m, const Pref& p, int extra = 0, bool lea = false);
 
     u64 read(Arg a, int n) { return a.k >= 0 ? reg(a.k, n) : mem(a.addr, n); }
@@ -183,7 +187,7 @@ class LongCpu {
     void floating(u8 code, Pref& p);
 
   public:
-    LongCpu(Machine& b, u64 entry, u64 params);
+    LongCpu(Machine& b, u64 entry, u64 params, bool android = false);
     void run(unsigned budget);
     std::string status() const;
 };

@@ -387,6 +387,15 @@ void Machine::extended(const Prefix& p) {
             set((m >> 3) & 7, n, (op & 8) ? u32(signedValue(v, width)) : v);
             break;
         }
+        case 0xb8: {
+            if (p.repeat != 0xf3)
+                throw Fault{6};
+            const u8 m = next();
+            const u32 value = read(decode(m, p), n);
+            flags = (flags & ~u32(mathFlags)) | (value ? 0 : ZF);
+            set((m >> 3) & 7, n, std::popcount(value));
+            break;
+        }
         case 0xbc:
         case 0xbd: {
             u8 m = next();

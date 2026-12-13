@@ -119,12 +119,20 @@ bool Machine::key(int scan, int ascii, bool down) {
     }
     if (down && biosKeys.size() < 128 && scan != 42 && scan != 54 && scan != 29 && scan != 56)
         biosKeys.push_back(u16((scan & 255) << 8) | (ascii & 255));
-    if (scan && rawKeys.size() < 128) {
-        rawKeys.push_back((scan & 127) | (down ? 0 : 128));
-        if (kbdControl & 1)
-            irq(1);
-    }
+    keyboard(scan, down);
     return true;
+}
+
+// The kernel's i8042 driver expects translated set 1 scan codes. A key
+// on the virtual display must never be duplicated on the serial port.
+void Machine::keyboard(int scan, bool down) {
+    if (!(scan & 127) || stopped || rawKeys.size() >= 4094)
+        return;
+    if (scan & 0x100)
+        rawKeys.push_back(0xe0);
+    rawKeys.push_back((scan & 127) | (down ? 0 : 128));
+    if (kbdControl & 1)
+        irq(1);
 }
 
 void Machine::type(const std::string& text) {
@@ -162,6 +170,8 @@ void Machine::clocks() {
         master.pending |= 4;
     if (!rawKeys.empty() && (kbdControl & 1))
         irq(1);
+    if (rawKeys.empty() && pointer.pending() && (kbdControl & 2))
+        irq(12);
     if (!comIn.empty())
         serialEvent();
     if ((cmos[11] & 64) && !(ticks & 0x3fff)) {
@@ -197,14 +207,14 @@ u32 Machine::input(u16 port, int n) {
             return u8(0 - (ticks / 16));
         case 0x60:
             if (rawKeys.empty())
-                return 0;
+                return pointer.pop();
             v = rawKeys.front();
             rawKeys.pop_front();
             return v;
         case 0x61:
             return (port61 & 0x0f) | ((ticks >> 4) & 16) | ((ticks / 16 >= pitTemp) ? 32 : 0);
         case 0x64:
-            return rawKeys.empty() ? 0x14 : 0x15;
+            return !rawKeys.empty() ? 0x15 : pointer.pending() ? 0x35 : 0x14;
         case 0x70:
             return cmosIndex;
         case 0x71: {
@@ -348,6 +358,10 @@ void Machine::output(u16 port, u32 value, int n) {
         case 0x60:
             if (keyboardCommand == 0x60)
                 kbdControl = v;
+            else if (display.active() && keyboardCommand == 0xd3)
+                pointer.loopback(v);
+            else if (display.active() && keyboardCommand == 0xd4)
+                pointer.command(v);
             else if (keyboardCommand != 0xd1 && rawKeys.size() < 128) {
                 rawKeys.push_back(0xfa);
                 if (v == 0xff)
@@ -360,6 +374,12 @@ void Machine::output(u16 port, u32 value, int n) {
             break;
         case 0x64:
             keyboardCommand = v;
+            if (display.active()) {
+                if (v == 0xa7)
+                    kbdControl |= 32;
+                if (v == 0xa8)
+                    kbdControl &= ~32;
+            }
             if (v == 0xfe) {
                 stopped = true;
                 reboot = true;

@@ -18,6 +18,41 @@ public final class ConsoleTest {
     }
 
     public static void main(String[] args) {
+        java.util.ArrayList<Integer> events = new java.util.ArrayList<>();
+        Touch touch = new Touch(events::add);
+        touch.bounds(100, 50, 960, 600);
+        touch.setDevice(Touch.TABLET);
+        require(!touch.begin(30, 90) && !touch.begin(1060, 140), "ignore letterbox taps");
+        require(touch.begin(580, 350), "middle of display");
+        touch.finish(580, 350);
+        int center = Integer.MIN_VALUE | (1024 << 11) | 1024;
+        require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "tap down and up");
+        events.clear();
+        touch.begin(155, 70);
+        touch.move(156, 72, 10);
+        touch.cancel();
+        require(events.isEmpty(), "early pinch must not click");
+        touch.bounds(-100, -200, 1200, 800);
+        touch.begin(500, 200);
+        touch.move(1100, 600, 4);
+        touch.cancel();
+        int corner = Integer.MIN_VALUE | (2047 << 11) | 2047;
+        require(events.equals(java.util.List.of(center | Touch.CONTACT, corner | Touch.CONTACT, corner)),
+                "zoomed drag and release on cancellation");
+        events.clear();
+        touch.setDevice(Touch.MOUSE);
+        touch.begin(500, 200);
+        touch.move(530, 204, 1);
+        touch.finish(530, 204);
+        require(events.equals(java.util.List.of(Integer.MIN_VALUE | Touch.RELATIVE | (1027 << 11) | 1044)),
+                "touchpad relative motion");
+        events.clear();
+        touch.begin(20, 10);
+        touch.hold();
+        touch.setDevice(Touch.NONE);
+        require(events.equals(java.util.List.of(
+                        center | Touch.RELATIVE | Touch.CONTACT, center | Touch.RELATIVE)),
+                "release while switching consoles");
         Terminal t = new Terminal();
         send(t, "abc\r\n12\033[31mR\033[0m\033[6n");
         require(t.requestedCursor && t.queryReply().equals("\033[2;4R"), "cursor report");

@@ -512,10 +512,12 @@ public final class LibraryActivity extends Ui {
         gap(inner, 16);
         add(inner, button("download", "USB 导入", false, this::usb), MATCH, 46);
         caption(inner, "镜像支持");
-        add(inner, body("x86 BIOS、部分 32 位与 64 位 Linux。暂不支持 Windows、安卓刷机包或 IPSW。"), MATCH,
-                WRAP);
+        add(inner,
+                body("x86 BIOS、部分 32 / 64 位 Linux 和 Android-x86 调试终端。暂不支持 "
+                        + "Windows、手机刷机包和 IPSW。"),
+                MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.2.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.3.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);
@@ -671,10 +673,11 @@ public final class LibraryActivity extends Ui {
             caption(inner, "演示程序");
             add(inner, labMode, MATCH, WRAP);
         }
-        int[] presets = g.lab()     ? new int[] {64, 128, 256, 512}
-                : g.debianInstaller ? new int[] {384, 512, 768, 1024}
-                : g.linux()         ? new int[] {128, 256, 384, 512}
-                                    : new int[] {8, 16, 32, 64};
+        int[] presets = g.lab()                       ? new int[] {64, 128, 256, 512}
+                : (g.debianInstaller || g.androidX86) ? new int[] {768, 1024, 1536, 2048}
+                : g.linux() && g.bits == 64           ? new int[] {384, 512, 1024, 2048}
+                : g.linux()                           ? new int[] {128, 256, 384, 512}
+                                                      : new int[] {8, 16, 32, 64};
         EditText memory = number(inner, "内存",
                 g.lab() ? "64 位至少 64 MiB" : g.minRam() + "–" + Guest.MAX_MEMORY + " MiB", g.ram, "MiB",
                 presets);
@@ -701,21 +704,29 @@ public final class LibraryActivity extends Ui {
         final int[] bootMode = {g.bootMode()};
         final EditText params;
         if (g.linux()) {
-            caption(inner, "Linux 启动方式");
+            caption(inner, g.androidX86 ? "Android-x86 启动方式" : "Linux 启动方式");
             LinearLayout custom = col();
             params = field(custom, g.params, 1000);
             params.setContentDescription("附加内核参数");
             params.setHint("附加内核参数");
             params.setHintTextColor(MIST);
-            options(inner, new String[] {"正常启动", "快速终端", "自定义"}, bootMode[0], i -> {
-                if (i == 2 && bootMode[0] != 2 && params.length() == 0)
-                    params.setText(bootMode[0] == 1 ? Guest.SHELL : g.normalBoot());
+            String[] modes = g.androidX86 ? new String[] {"调试终端", "实验启动", "自定义"}
+                                          : new String[] {"正常启动", "快速终端", "自定义"};
+            options(inner, modes, bootMode[0], i -> {
+                if (i == 2 && bootMode[0] != 2
+                        && (params.length() == 0 || params.getText().toString().equals(g.normalBoot())
+                                || params.getText().toString().equals(g.alternateBoot())))
+                    params.setText(bootMode[0] == 1 ? g.alternateBoot() : g.normalBoot());
                 bootMode[0] = i;
                 custom.setVisibility(i == 2 ? View.VISIBLE : View.GONE);
             });
             pad(custom, 0, 8, 0, 0);
             add(inner, custom, MATCH, WRAP);
             custom.setVisibility(bootMode[0] == 2 ? View.VISIBLE : View.GONE);
+            if (g.androidX86) {
+                gap(inner, 6);
+                add(inner, label("已验证 Android 9 调试终端，桌面仍在适配。", 12, 450, MIST), MATCH, WRAP);
+            }
         } else
             params = null;
         gap(inner, 11);
@@ -744,6 +755,37 @@ public final class LibraryActivity extends Ui {
         caption(advanced, "启动显示");
         options(advanced, new String[] {"标准", "全屏"}, fullscreen[0] ? 1 : 0,
                 i -> fullscreen[0] = i == 1);
+        final int[] output = {g.output};
+        final EditText displayWidth, displayHeight;
+        if (g.linux() && !g.lab()) {
+            caption(advanced, "控制台");
+            LinearLayout resolution = col();
+            options(advanced, new String[] {"仅串口", "串口优先", "屏幕优先"}, output[0], i -> {
+                output[0] = i;
+                resolution.setVisibility(i == Guest.SERIAL ? View.GONE : View.VISIBLE);
+            });
+            displayWidth = number(resolution, "屏幕宽度", "320–1920", g.screenWidth, "px", null);
+            displayHeight = number(resolution, "屏幕高度", "200–1920", g.screenHeight, "px", null);
+            gap(resolution, 8);
+            LinearLayout sizes = row();
+            add(resolution, sizes, MATCH, 37);
+            for (int[] size : new int[][] {{800, 600}, {1024, 768}, {1280, 720}}) {
+                if (sizes.getChildCount() > 0)
+                    gap(sizes, 5);
+                String text = size[0] + "×" + size[1];
+                TextView choice = center(text, 13, 550, MIST);
+                choice.setBackground(fill(0x20d2e7ff, 14));
+                stretch(sizes, choice, 0, MATCH);
+                click(choice, text, () -> {
+                    displayWidth.setText(Integer.toString(size[0]));
+                    displayHeight.setText(Integer.toString(size[1]));
+                });
+            }
+            resolution.setVisibility(output[0] == Guest.SERIAL ? View.GONE : View.VISIBLE);
+            add(advanced, resolution, MATCH, WRAP);
+        } else {
+            displayWidth = displayHeight = null;
+        }
         if (g.linux() && !fresh && g.hasInitrd()) {
             caption(advanced, "初始内存盘");
             options(advanced, new String[] {"镜像默认", "外部文件"}, external[0] ? 1 : 0,
@@ -756,7 +798,16 @@ public final class LibraryActivity extends Ui {
                 int mb = valueOf(memory, "内存", minimum, Guest.MAX_MEMORY);
                 int size = disk != null ? valueOf(disk, "硬盘", 0, Guest.MAX_DISK) : g.blank;
                 int mips = valueOf(speed, "CPU 限速", 0, Guest.MAX_MIPS);
+                int newW = output[0] == Guest.SERIAL || displayWidth == null
+                        ? g.screenWidth
+                        : valueOf(displayWidth, "屏幕宽度", 320, 1920);
+                int newH = output[0] == Guest.SERIAL || displayHeight == null
+                        ? g.screenHeight
+                        : valueOf(displayHeight, "屏幕高度", 200, 1920);
+                if (!Guest.validDisplay(newW, newH))
+                    throw new IOException("总像素不能超过 1920 × 1200");
                 String original = g.name, previousParams = g.params;
+                int oldOutput = g.output, oldW = g.screenWidth, oldH = g.screenHeight;
                 int oldRam = g.ram, oldSize = g.blank, oldSpeed = g.maxMips;
                 boolean oldBoot = g.fromDisk, oldFull = g.fullScreen, oldExternal = g.externalInitrd;
                 boolean oldLab64 = g.lab64;
@@ -765,12 +816,15 @@ public final class LibraryActivity extends Ui {
                 g.blank = size;
                 g.fromDisk = boot[0];
                 g.maxMips = mips;
+                g.output = output[0];
+                g.screenWidth = newW;
+                g.screenHeight = newH;
                 g.fullScreen = fullscreen[0];
                 g.externalInitrd = external[0];
                 g.name = Guest.clean(name.getText().toString());
                 if (params != null)
                     g.params = bootMode[0] == 0 ? g.normalBoot()
-                            : bootMode[0] == 1  ? Guest.SHELL
+                            : bootMode[0] == 1  ? g.alternateBoot()
                                                 : params.getText().toString().trim();
                 try {
                     if (fresh)
@@ -785,6 +839,9 @@ public final class LibraryActivity extends Ui {
                     g.name = original;
                     g.params = previousParams;
                     g.maxMips = oldSpeed;
+                    g.output = oldOutput;
+                    g.screenWidth = oldW;
+                    g.screenHeight = oldH;
                     g.fullScreen = oldFull;
                     g.externalInitrd = oldExternal;
                     throw e;

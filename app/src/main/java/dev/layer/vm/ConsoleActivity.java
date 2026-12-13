@@ -16,6 +16,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean foreground, paused, quit, ended;
     private volatile boolean serialInput;
+    private volatile boolean screenRequested;
+    private boolean screenShown;
+    private int pointer;
     private volatile String problem;
     private TextView state;
     private FrameLayout buttons;
@@ -43,6 +46,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         display = new ConsoleView(this, this);
         serialInput = guest.direct();
+        screenRequested = guest.hasDisplay()
+                && (guest.output == Guest.SCREEN || (guest.androidX86 && guest.bootMode() == 1));
         title = guest.name;
         if (guest.fullScreen)
             canvas.post(() -> {
@@ -60,6 +65,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
 
     @Override
     protected void onPause() {
+        if (display != null)
+            display.cancelContact();
         foreground = false;
         super.onPause();
     }
@@ -219,8 +226,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     }
 
     private void status() {
-        if (state != null)
-            state.setText(ended ? "已停止" : paused ? "已暂停" : ready ? "正在运行" : "正在启动…");
+        if (state != null) {
+            String text = ended ? "已停止" : paused ? "已暂停" : ready ? "正在运行" : "正在启动…";
+            if (guest.hasDisplay() && ready && !ended)
+                text += screenShown ? "  ·  " + guest.screenWidth + "×" + guest.screenHeight : "  ·  串口";
+            if (screenShown && pointer != Touch.NONE && !ended)
+                text += pointer == Touch.TABLET ? "  ·  触摸" : "  ·  触控板";
+            state.setText(text);
+        }
     }
 
     private void closePanel() {
@@ -247,6 +260,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         }
         if (panel != null)
             return;
+        display.cancelContact();
         wasPaused = paused;
         paused = true;
         status();
@@ -273,6 +287,16 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             wasPaused = !wasPaused;
             closePanel();
         }), MATCH, 48);
+        if (guest.hasDisplay()) {
+            gap(inner, 9);
+            String action = screenRequested ? "切换到串口" : "切换到虚拟屏幕";
+            add(inner, button(null, action, false, () -> {
+                screenRequested = !screenRequested;
+                ctrl = false;
+                shortcuts();
+                closePanel();
+            }), MATCH, 48);
+        }
         gap(inner, 9);
         add(inner, button(null, "重新启动", false, () -> stop(true)), MATCH, 48);
         gap(inner, 7);
@@ -310,17 +334,21 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             android.app.ActivityManager info = getSystemService(android.app.ActivityManager.class);
             android.app.ActivityManager.MemoryInfo mem = new android.app.ActivityManager.MemoryInfo();
             info.getMemoryInfo(mem);
-            if (mem.availMem - mem.threshold < ((long) guest.ram << 20))
+            int w = guest.hasDisplay() ? guest.screenWidth : 0;
+            int h = guest.hasDisplay() ? guest.screenHeight : 0;
+            if (mem.availMem - mem.threshold < ((long) guest.ram << 20) + 12L * w * h)
                 throw new IOException("可用内存不足，请调低虚拟机内存");
             String args = guest.fromDisk && guest.bootMode() == 0 ? "" : guest.params;
-            handle = Core.open(
-                    guest.bootFolder().getPath(), guest.ram, guest.fromDisk, guest.externalInitrd, args);
+            handle = Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk,
+                    guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN);
+            int[] video = w > 0 ? new int[w * h] : null;
+            boolean seenScreen = false;
             serialInput = Core.display(handle) == 1;
             Pacer pacer = new Pacer(guest.maxMips);
             int batch = pacer.batch(serialInput);
             Terminal serial = new Terminal();
             long next = 0;
-            int lastMode = -1;
+            int lastMode = -1, lastPointer = -1;
             while (!quit) {
                 if (!foreground || paused) {
                     pacer.reset();
@@ -331,31 +359,54 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     Integer code = input.poll();
                     if (code == null)
                         break;
+                    if (code < 0) {
+                        Core.contact(handle, code);
+                        continue;
+                    }
                     Core.key(handle, code >> 8, code & 255, true);
                     Core.key(handle, code >> 8, code & 255, false);
                 }
                 long start = System.nanoTime();
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
                 int result = Core.run(handle, batch);
-                int mode = Core.display(handle);
+                int source = Core.display(handle);
+                boolean showVideo = source == 1 && video != null && screenRequested;
                 long now = SystemClock.uptimeMillis();
-                if (!posted.get() && (now >= next || lastMode != mode || result >= 2)) {
-                    next = now + (mode == 2 ? 16 : 32);
-                    lastMode = mode;
+                if (!posted.get() && (now >= next || result >= 2)) {
+                    next = now + (source == 2 || showVideo ? 16 : 32);
                     byte[] data = Core.frame(handle);
-                    if (data != null) {
-                        if (mode == 1) {
-                            serial.receive(data);
-                            if (serial.requestedCursor)
-                                for (char ch : serial.queryReply().toCharArray())
-                                    Core.key(handle, 0, ch, true);
-                            data = serial.copy();
-                        }
-                        byte[] frame = data;
+                    if (source == 1 && data != null) {
+                        serial.receive(data);
+                        if (serial.requestedCursor)
+                            for (char ch : serial.queryReply().toCharArray())
+                                Core.key(handle, 0, ch, true);
+                    }
+                    // Keep the terminal alive even while showing graphics. A kernel
+                    // without an LFB driver still has its original serial console.
+                    int rows = showVideo ? Core.video(handle, video, seenScreen && lastMode != 3) : 0;
+                    if (rows != 0)
+                        seenScreen = true;
+                    int mode = showVideo && seenScreen ? 3 : source;
+                    int pointerMode = mode == 3 ? Core.pointer(handle) : Touch.NONE;
+                    if (mode == 3 ? rows != 0 || lastPointer != pointerMode
+                                  : data != null || (mode == 1 && lastMode == 3)) {
+                        lastMode = mode;
+                        lastPointer = pointerMode;
+                        byte[] frame = mode == 1 ? serial.copy() : data;
                         posted.set(true);
                         ui.post(() -> {
                             if (!quit) {
-                                display.render(mode, frame);
+                                if (mode == 3 && rows != 0)
+                                    display.video(video, w, h, rows);
+                                else if (mode != 3)
+                                    display.render(mode, frame);
+                                if (screenShown != (mode == 3) || pointerMode != pointer) {
+                                    screenShown = mode == 3;
+                                    serialInput = mode == 1;
+                                    pointer = pointerMode;
+                                    display.pointer(pointer);
+                                    status();
+                                }
                                 if (!ready) {
                                     ready = true;
                                     status();
@@ -408,8 +459,16 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     }
 
     private void send(int scan, int ch) {
-        if (!paused && !ended)
+        if (screenShown)
+            scan |= 0x1000;
+        if (!paused && !ended && input.remainingCapacity() > 2)
             input.offer((scan << 8) | (ch & 255));
+    }
+
+    @Override
+    public void contact(int event) {
+        if (!ended && ((event & Touch.CONTACT) == 0 || (!paused && input.remainingCapacity() > 2)))
+            input.offer(event);
     }
 
     @Override
@@ -425,9 +484,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 break;
             }
             int scan = ch == 27 ? 1 : ch == 32 ? 57 : plain.indexOf(ch);
-            if (scan < 0)
+            if (scan < 0) {
                 scan = shift.indexOf(ch);
+                if (screenShown && scan >= 0)
+                    scan |= 0x200;
+            }
             if (ctrl) {
+                if (screenShown && scan >= 0)
+                    scan |= 0x400;
                 ch &= 31;
                 ctrl = false;
                 shortcuts();
@@ -440,7 +504,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         if (serialInput)
             type("\033[" + sequence);
         else
-            send(scan, 0);
+            send(screenShown && scan >= 71 && scan <= 83 ? 0x100 | scan : scan, 0);
     }
 
     @Override

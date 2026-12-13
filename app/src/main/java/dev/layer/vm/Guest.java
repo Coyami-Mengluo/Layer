@@ -11,14 +11,17 @@ final class Guest {
     final String id;
     String name, format, kindText, params;
     long size, added;
-    static final int MAX_MEMORY = 1024, MAX_DISK = 4096, MAX_MIPS = 1000;
+    static final int MAX_MEMORY = 3072, MAX_DISK = 4096, MAX_MIPS = 1000;
     int kind, ram, blank, bits, maxMips;
     boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller;
-    boolean lab64;
+    boolean lab64, androidX86;
+    static final int SERIAL = 0, BOTH = 1, SCREEN = 2;
+    int output, screenWidth = 800, screenHeight = 600;
     static final String SHELL = "rdinit=/bin/sh";
     int rootPartition = -1;
     static final String ALPINE_BOOT = "modules=loop,squashfs,virtio_blk,isofs usbdelay=1";
     static final String DEBIAN_BOOT = "DEBIAN_FRONTEND=text TERM=vt102 fb=false";
+    static final String ANDROID_BOOT = "root=/dev/ram0 SRC= DATA= nomodeset";
 
     Guest(File folder) {
         dir = folder;
@@ -65,7 +68,23 @@ final class Guest {
         if (rootPartition >= 0)
             return "root=/dev/vda" + (rootPartition == 0 ? "" : Integer.toString(rootPartition))
                     + " rw rootwait";
-        return debianInstaller ? DEBIAN_BOOT : alpine ? ALPINE_BOOT : "";
+        return androidX86         ? ANDROID_BOOT + " DEBUG=1"
+                : debianInstaller ? DEBIAN_BOOT
+                : alpine          ? ALPINE_BOOT
+                                  : "";
+    }
+
+    String alternateBoot() {
+        return androidX86 ? ANDROID_BOOT : SHELL;
+    }
+
+    boolean hasDisplay() {
+        return linux() && !lab() && !fromDisk && output != SERIAL;
+    }
+
+    static boolean validDisplay(int width, int height) {
+        return width >= 320 && width <= 1920 && height >= 200 && height <= 1920
+                && width * height <= 1920 * 1200;
     }
 
     String systemLabel() {
@@ -73,12 +92,15 @@ final class Guest {
             return lab64 ? "内置演示 · 64 位" : "内置演示 · 16 位";
         if (!linux())
             return kindText;
-        String name = debianInstaller ? "Debian 安装器" : alpine ? "Alpine" : "Linux";
+        String name = androidX86  ? "Android-x86"
+                : debianInstaller ? "Debian 安装器"
+                : alpine          ? "Alpine"
+                                  : "Linux";
         return name + " · " + bits + " 位";
     }
 
     int bootMode() {
-        return params.equals(normalBoot()) ? 0 : params.equals(SHELL) ? 1 : 2;
+        return params.equals(normalBoot()) ? 0 : params.equals(alternateBoot()) ? 1 : 2;
     }
 
     String arch() {
@@ -121,12 +143,16 @@ final class Guest {
         vm.added = System.currentTimeMillis();
         vm.alpine = "alpine".equals(data[5]);
         vm.debianInstaller = "debian-installer".equals(data[5]);
+        vm.androidX86 = "android-x86".equals(data[5]);
+        if (vm.androidX86)
+            vm.output = BOTH;
         if (data[5].startsWith("root:"))
             vm.rootPartition = Integer.parseInt(data[5].substring(5));
-        vm.ram = vm.debianInstaller ? 1024
-                : vm.linux()        ? (vm.bits == 64 ? 384 : 256)
-                : vm.kind == FLOPPY ? 16
-                                    : 64;
+        vm.ram = vm.androidX86       ? 768
+                : vm.debianInstaller ? 1024
+                : vm.linux()         ? (vm.bits == 64 ? 384 : 256)
+                : vm.kind == FLOPPY  ? 16
+                                     : 64;
         vm.blank = 0;
         vm.params = vm.normalBoot();
         return vm;
@@ -145,6 +171,8 @@ final class Guest {
             throw new IOException("硬盘范围为 0–" + MAX_DISK + " MiB");
         if (maxMips < 0 || maxMips > MAX_MIPS)
             throw new IOException("限速范围为 0–" + MAX_MIPS + " MIPS");
+        if (output < SERIAL || output > SCREEN || !validDisplay(screenWidth, screenHeight))
+            throw new IOException("分辨率上限为 1920 × 1200，支持竖屏");
         if (params.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 1600
                 || params.indexOf(0) >= 0)
             throw new IOException("启动参数过长");
@@ -175,6 +203,10 @@ final class Guest {
                                   .put("lab64", lab64)
                                   .put("alpine", alpine)
                                   .put("debianInstaller", debianInstaller)
+                                  .put("androidX86", androidX86)
+                                  .put("output", output)
+                                  .put("screenWidth", screenWidth)
+                                  .put("screenHeight", screenHeight)
                                   .put("maxMips", maxMips)
                                   .put("fullScreen", fullScreen)
                                   .put("externalInitrd", externalInitrd)
@@ -208,10 +240,18 @@ final class Guest {
             vm.alpine = j.optBoolean("alpine");
             vm.rootPartition = j.optInt("rootPartition", -1);
             vm.debianInstaller = j.optBoolean("debianInstaller");
+            vm.androidX86 = j.optBoolean("androidX86");
+            vm.output = j.optInt("output", SERIAL);
+            vm.screenWidth = j.optInt("screenWidth", 800);
+            vm.screenHeight = j.optInt("screenHeight", 600);
+            if (!validDisplay(vm.screenWidth, vm.screenHeight) || vm.output < SERIAL || vm.output > SCREEN)
+                throw new IOException("无效的显示设置");
             vm.params = j.optString("params", "");
             // 0.1 stored BIOS vs kernel but not the CPU mode or root partition.
             // Re-probe older disks without discarding custom settings.
-            if (!j.has("bits") && vm.kind != FLOPPY) {
+            if ((!j.has("bits") && vm.kind != FLOPPY)
+                    || (!j.has("androidX86") && vm.linux() && vm.format.equals("ISO") && !vm.alpine
+                            && !vm.debianInstaller)) {
                 Guest detected = examine(folder, vm.name);
                 if (detected.linux()) {
                     if (!vm.linux()) {
@@ -224,6 +264,11 @@ final class Guest {
                     vm.bits = detected.bits;
                     vm.alpine = detected.alpine;
                     vm.debianInstaller = detected.debianInstaller;
+                    vm.androidX86 = detected.androidX86;
+                    if (vm.androidX86 && vm.params.isEmpty()) {
+                        vm.params = vm.normalBoot();
+                        vm.output = BOTH;
+                    }
                     vm.rootPartition = detected.rootPartition;
                 }
             }

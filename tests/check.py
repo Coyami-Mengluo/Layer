@@ -157,6 +157,7 @@ def java_test(tmp):
         "-d",
         tmp,
         JAVA / "Terminal.java",
+        JAVA / "Touch.java",
         JAVA / "Pacer.java",
         ROOT / "tests/ConsoleTest.java",
     )
@@ -173,7 +174,7 @@ def digest(path):
 
 def guest_test(runner, path, arch, full, tmp):
     base = digest(path)
-    ram = 1024 if arch == "debian" else 384 if arch in ("x86_64", "cirros") else 256
+    ram = {"debian": 1024, "android9": 768, "x86_64": 384, "cirros": 384}.get(arch, 256)
     cmd = [runner, path, "--ram", ram]
     if arch == "cirros":
         # Cold boot generates host keys and waits for metadata without a NIC.
@@ -183,6 +184,29 @@ def guest_test(runner, path, arch, full, tmp):
     elif arch == "debian":
         cmd += ["--steps", 11000000000, "--expect", "English [*]"]
         expected = [b"DEBIAN_FRONTEND=text", b"Select a language", b"Language:", b"English"]
+    elif arch == "android9":
+        cmd += [
+            "--display",
+            "960x600",
+            "--steps",
+            3500000000,
+            "--upon",
+            "continue booting",
+            "--keys",
+            (
+                "uname -m\rgrep ro.build.version.release /system/build.prop\r"
+                "cat /proc/fb\rcat /sys/class/graphics/fb0/virtual_size\r"
+            ),
+            "--expect",
+            "960,600",
+        ]
+        expected = [
+            b"found at /dev/vda",
+            b"x86_64",
+            b"ro.build.version.release=9",
+            b"0 VESA VGA",
+            b"960,600",
+        ]
     elif arch == "dos":
         cmd += ["--delta", tmp / "dos.delta", "--keys", "1\rn\rver\r", "--steps", 35000000]
         expected = [b"FreeDOS", b"FreeCom"]
@@ -237,6 +261,9 @@ def main():
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine64", type=Path)
     parser.add_argument("--freedos", type=Path)
+    parser.add_argument(
+        "--android9", type=Path, help="Android-x86 9.0-r2 x86_64 ISO debug terminal and LFB"
+    )
     parser.add_argument("--cirros", type=Path, help="Boot and reboot a CirrOS x86-64 0.6.3 QCOW2")
     parser.add_argument(
         "--debian", type=Path, help="Start the Debian 13 amd64 text installer from mini.iso"
@@ -247,7 +274,17 @@ def main():
     args = parser.parse_args()
     BUILD.mkdir(exist_ok=True)
     runner = BUILD / ("layer-run" + EXE)
-    if args.runner_only or args.alpine32 or args.alpine64 or args.freedos or args.cirros or args.debian:
+    if any(
+        (
+            args.runner_only,
+            args.alpine32,
+            args.alpine64,
+            args.freedos,
+            args.cirros,
+            args.debian,
+            args.android9,
+        )
+    ):
         build("tools/runner.cpp", runner, args.sanitize)
         if args.runner_only:
             print(runner)
@@ -261,6 +298,7 @@ def main():
         java_test(tmp)
         for path, arch in (
             (args.freedos, "dos"),
+            (args.android9, "android9"),
             (args.alpine32, "i686"),
             (args.alpine64, "x86_64"),
             (args.cirros, "cirros"),

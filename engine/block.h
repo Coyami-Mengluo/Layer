@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include <span>
 
 namespace layer {
 // Two legacy PCI functions for the direct Linux boot path. DMA addresses are
@@ -16,9 +17,9 @@ class BlockBus {
         u32 config(u8 reg) const;
         void configure(u8 reg, u32 mask, u32 data);
         u32 read(u8 reg, int width);
-        void write(u8 reg, int width, u32 value, Bytes& ram);
-        void notify(Bytes& ram);
-        u32 request(u8* table, u16 index, Bytes& ram);
+        void write(u8 reg, int width, u32 value, std::span<u8> ram);
+        void notify(std::span<u8> ram);
+        u32 request(u8* table, u16 index, std::span<u8> ram);
     };
 
     Device devices[2]{};
@@ -28,6 +29,6 @@ class BlockBus {
   public:
     void attach(Disk* source, Disk* target, bool writableSource = false);
     bool input(u16 port, int width, u32& data);
-    bool output(u16 port, int width, u32 data, int& irq, Bytes& ram);
+    bool output(u16 port, int width, u32 data, int& irq, std::span<u8> ram);
 };
 } // namespace layer

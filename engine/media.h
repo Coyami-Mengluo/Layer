@@ -129,7 +129,7 @@ struct Boot {
     u64 bytes = 0, sector = 0, sectors = 0;
     u16 segment = 0x7c0, count = 1;
     u8 emulation = 0;
-    bool longKernel = false, alpine = false, debianInstaller = false;
+    bool longKernel = false, alpine = false, debianInstaller = false, androidX86 = false;
     int rootPartition = -1;
 
     bool diskLinux() const { return kind == Kernel && rootPartition >= 0; }

@@ -39,6 +39,38 @@ _start:
     jne failed
     cmp dword ptr [edi+8],0x8161
     jne failed
+    mov eax,0x11223344
+    movd mm0,eax
+    mov eax,0x55667788
+    movd mm1,eax
+    palignr mm0,mm1,7
+    movd eax,mm0
+    cmp eax,0x22334400
+    jne failed
+    emms
+    mov eax,0x01020304
+    movd xmm2,eax
+    mov eax,0x80000103
+    movd xmm3,eax
+    pshufb xmm2,xmm3
+    movd eax,xmm2
+    cmp eax,0x00040301
+    jne failed
+    mov eax,-1
+    mov ebx,0x34333231
+    crc32 eax,ebx
+    mov ebx,0x38373635
+    crc32 eax,ebx
+    mov bl,57
+    crc32 eax,bl
+    not eax
+    cmp eax,0xe3069283
+    jne failed
+    mov eax,0xff008001
+    popcnt ecx,eax
+    jz failed
+    cmp ecx,10
+    jne failed
     mov esi,offset passed
     jmp output
 failed:

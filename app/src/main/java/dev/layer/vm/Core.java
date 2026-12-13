@@ -7,13 +7,16 @@ final class Core {
         System.loadLibrary("layer");
     }
     static native String inspect(String file) throws IOException;
-    static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command)
-            throws IOException;
+    static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command,
+            int width, int height, boolean screenFirst) throws IOException;
     static native void close(long handle);
     static native int run(long handle, int budget) throws IOException;
     static native void key(long handle, int scan, int ascii, boolean down) throws IOException;
     static native int display(long handle);
+    static native int pointer(long handle);
+    static native void contact(long handle, int event) throws IOException;
     static native byte[] frame(long handle);
+    static native int video(long handle, int[] pixels, boolean refresh);
     static native long count(long handle);
 
     private Core() {}

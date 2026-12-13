@@ -258,10 +258,26 @@ void checkLong() {
     require(b.kind == Boot::Kernel && b.longKernel, "64-bit boot protocol");
     Disk disk(image);
     Machine vm(64);
+    bad([&]() { vm.display.configure(0, 600); }, "zero width");
+    bad([&]() { vm.display.configure(1920, 1920); }, "pixel budget");
+    vm.display.configure(960, 600);
     vm.boot(image, disk, b);
+    const auto* info = vm.ram.data() + 0x90000;
+    require(info[15] == 0x23 && le16(info + 18) == 960 && le16(info + 20) == 600 &&
+                    le32(info + 24) == Display::base && le16(info + 36) == 3840,
+            "VESA descriptor");
+    const u32 line = Display::base + 3840 * 19;
+    vm.linearWrite(line - 2, 4, 0x3322aa66);
+    require(vm.display.top() == 18 && vm.display.bottom() == 20 &&
+                    vm.linearRead(line - 2, 4) == 0x3322aa66,
+            "dirty scanlines");
+    vm.display.clean();
+    vm.display.write(UINT32_MAX - 3, 8, 0);
+    vm.display.write(Display::base + vm.display.length() - 1, 2, 0);
+    require(!vm.display.dirty() && vm.display.read(Display::base - 1, 1) == UINT64_MAX, "LFB bounds");
     vm.run(50000);
     require(vm.halted && vm.error.empty() && vm.serial == "LAYER64 OK",
-            "64-bit register, paging and SIMD checks: " + vm.error + vm.serial);
+            "64-bit register, paging and SIMD checks: " + vm.error + vm.serial + vm.status());
     Machine small(16);
     bad([&]() { small.boot(image, disk, b); }, "too little Linux RAM");
     Image old("direct32.bin");
@@ -272,6 +288,43 @@ void checkLong() {
     legacy.boot(old, legacyDisk, oldBoot);
     legacy.run(50000);
     require(legacy.halted && legacy.serial == "LAYER32 OK", "32-bit register and SIMD checks");
+}
+
+void checkPointer() {
+    Pointer p;
+    require(!p.report(1, 1, true), "no events before enable");
+    p.command(0xff);
+    require(p.pop() == 0xfa && p.pop() == 0xaa && p.pop() == 0 && !p.pending(), "reset and self-test");
+    for (u8 b : {0x0a, 1, 0x41}) {
+        p.command(b);
+        require(p.pop() == 0xfa, "acknowledge tablet probe");
+    }
+    require(p.pop() == 0x0a && p.pop() == 1 && p.pop() == 0x41, "tablet identification");
+    p.command(0xf4);
+    require(p.pop() == 0xfa && p.mode() == Pointer::Absolute, "enable tablet");
+    require(p.report(503, 799, true) && p.report(2048, -1, false), "allow tap");
+    for (u8 b : {0x81, 3, 119, 6, 31, 0x80, 15, 127, 0, 0})
+        require(p.pending() && b == p.pop(), "absolute axes or button");
+    for (int i = 0; i < 2000; i++)
+        p.report(i, i, true);
+    require(p.report(1, 0, false), "keep space for pointer release");
+    int n = 0;
+    u8 last = 0;
+    while (p.pending()) {
+        if (n % 5 == 0)
+            last = p.pop();
+        else
+            p.pop();
+        ++n;
+    }
+    require(n <= 512 && n % 5 == 0 && last == 0x80, "bounded queue with complete packets");
+    p.command(0xff);
+    while (p.pending())
+        p.pop();
+    p.command(0xf4);
+    require(p.pop() == 0xfa && p.mode() == Pointer::Relative, "PS/2 mouse fallback");
+    require(p.report(-10, 4, false) && p.pop() == 0x38 && p.pop() == 246 && p.pop() == 252,
+            "relative coordinates");
 }
 
 void checkMath() {
@@ -289,13 +342,28 @@ void checkMath() {
             require(bool(cpu.flags & OF) == (diff < -128 || diff > 127), "subtract overflow");
         }
     bad([]() { Machine invalid(3); }, "invalid RAM");
-    bad([]() { Machine invalid(1025); }, "excessive RAM");
+    bad([]() { Machine invalid(Memory::maxMiB + 1); }, "excessive RAM");
+    Machine large(1153);
+    require(large.ram.size() == 1153ULL * 1024 * 1024 && large.linearRead(0x44000000, 4) == 0,
+            "high RAM initially zero");
+    large.linearWrite(0x44000000, 4, 0x3754cdef);
+    require(large.linearRead(0x44000000, 4) == 0x3754cdef && !large.linearRead(0x4000000, 4),
+            "high RAM does not alias low pages");
+    Image img("direct64.bin");
+    Disk disk(img);
+    large.boot(img, disk, inspect(img));
+    require(le64(large.ram.data() + 0x2008) == 0x4003 && le64(large.ram.data() + 0x4000) == 0x40000083 &&
+                    le64(large.ram.data() + 0x2010) == 0,
+            "initial second GiB mapping");
+    large.run(50000);
+    require(large.halted && large.serial == "LAYER64 OK", "large guest boot");
 }
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         checkMath();
+        checkPointer();
         std::cout << "Integer flags OK\n";
         for (auto file :
              {"lab.img", "v2.qcow2", "v3.qcow2", "cd.iso", "cd.qcow2", "fixed.qcow2", "compressed.qcow2"})

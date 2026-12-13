@@ -54,6 +54,7 @@ python -B tests/check.py --freedos x86BOOT.img
 python -B tests/check.py --alpine32 alpine-virt-3.24.4-x86.iso --alpine64 alpine-virt-3.24.4-x86_64.iso --full
 python -B tests/check.py --cirros cirros-0.6.3-x86_64-disk.img
 python -B tests/check.py --debian mini.iso
+python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
 ```
 
 | 测试输入 | 本次样本的 SHA-256 |
@@ -62,6 +63,7 @@ python -B tests/check.py --debian mini.iso
 | [Alpine virt 3.24.4 x86](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86/) | `cccf118b601128c81007b98260b9778be077c586c1fd12e04023cb975cc7f4a1` |
 | [Alpine virt 3.24.4 x86_64](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/) | `157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f` |
 | [CirrOS 0.6.3 x86_64](https://download.cirros-cloud.net/0.6.3/) | `7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b` |
+| [Android-x86 9.0-r2 x86_64](https://www.android-x86.org/releases/releasenote-9-0-r2.html) | `f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e` |
 | [Debian 13 amd64 mini.iso](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/)（6.12.117+deb13-amd64） | `d69ef04351f88be12f06a226a5b798d561ad4fa317e4ec74f4cce6a621ff9b1e` |
 
 Debian 的 `current` 地址随版本更新，使用新版本时以官网当期 [SHA256SUMS](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/SHA256SUMS) 为准。测试会再次比较启动前后的原文件摘要。CirrOS 测试会对同一份新差分盘冷启动两次，检查第二次使用第一次写入的根文件系统。
@@ -78,3 +80,17 @@ build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delt
 - `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。`--expect` 匹配串口输出后结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
 - `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。
 - `--sample` 定期打印寄存器，`--trace` 从指定指令序号开始输出跟踪。诊断信息写入标准错误，来宾终端写入标准输出。日志可能含来宾屏幕信息，请先检查再分享。
+- `--display 960x600` 提供 VESA 帧缓冲区，宿主测试程序继续从串口发送和接收文字。使用 `--android9` 会测试镜像自动识别、调试终端、版本属性和来宾内的实际分辨率。
+
+### 在 APK 里验证 Android-x86 输入
+
+导入上表中的 ISO，保留 **调试终端**，在高级参数里选 **屏幕优先**，手填 960 × 600。启动后从顶部键盘按钮输入以下命令。它们在虚拟机内部执行。
+
+```sh
+uname -m
+cat /sys/class/graphics/fb0/virtual_size
+modprobe psmouse
+cat /proc/bus/input/devices
+```
+
+第一段调试终端可能还没有加载 PS/2 驱动，正常进入系统时会自行探测。找到触摸屏对应的 `eventN`，本次调试终端为 `event1`。输入 `getevent -c 6 /dev/input/event1`，点击一次屏幕中间，核对两轴数值接近 `00000400` 并有按下和抬起。启动方式不同，事件编号可能改变。

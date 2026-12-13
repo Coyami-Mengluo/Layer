@@ -542,9 +542,17 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     u32 payload = b.linuxImage.bytes - setup;
     const u32 init = std::max(payload, le16(&h[0x206]) >= 0x20a ? le32(&h[0x260]) : payload);
     u64 initSize = ext ? ext->size() : b.initrd.bytes;
-    if (initSize > ram.size() / 2 || u64(load) + init + (8 << 20) + initSize > ram.size())
+    // Linux boot protocol 2.03+ can restrict the *last* initrd byte even
+    // when there is usable RAM above that address.
+    u64 lastInitByte = le16(&h[0x206]) >= 0x203 ? le32(&h[0x22c]) : 0;
+    if (!lastInitByte)
+        lastInitByte = 0x37ffffff;
+    u64 limit = initSize ? std::min<u64>(ram.size(), lastInitByte + 1) : ram.size();
+    if (initSize > ram.size() / 2 || initSize > limit)
+        throw Error("初始内存盘过大");
+    u32 initAddr = u32(limit - initSize) & ~4095u;
+    if (u64(load) + init + (8 << 20) > initAddr)
         throw Error("请增加虚拟机内存");
-    u32 initAddr = u32(ram.size() - initSize) & ~4095u;
     readRegion(image, b.linuxImage, setup, ram.data() + load, payload);
     if (ext)
         ext->read(0, ram.data() + initAddr, initSize);
@@ -558,6 +566,22 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     z[14] = 25;
     z[15] = 0x22;
     put16(z + 16, 16);
+    if (display.active()) {
+        // Linux boot protocol screen_info: 32-bit VESA linear framebuffer.
+        z[0x0f] = 0x23;
+        put16(z + 0x12, display.width());
+        put16(z + 0x14, display.height());
+        put16(z + 0x16, 32);
+        put32(z + 0x18, Display::base);
+        put32(z + 0x1c, display.length() >> 16);
+        put16(z + 0x24, display.width() * 4);
+        z[0x26] = z[0x28] = z[0x2a] = z[0x2c] = 8;
+        z[0x27] = 16;
+        z[0x29] = 8;
+        z[0x2b] = 0;
+        z[0x2d] = 24;
+        put16(z + 0x32, 1);
+    }
     put16(z + 2, std::min<size_t>(65535, (ram.size() >> 10) - 1024));
     put32(z + 0x1e0, (ram.size() >> 10) - 1024);
     z[0x210] = 0xff;
@@ -570,6 +594,8 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     std::string cmd =
             "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr noapic nolapic acpi=off "
             "pci=conf1 nosmp clocksource=tsc tsc=reliable no_timer_check random.trust_cpu=off ";
+    if (display.active())
+        cmd = screenFirst ? cmd + "console=tty0 " : "console=tty0 " + cmd;
     cmd += extra;
     if (cmd.size() > 2047)
         throw Error("内核参数过长");
@@ -595,7 +621,7 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     r[SP] = 0x8fff0;
     ip = load;
     if (b.longKernel)
-        longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero);
+        longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero, b.androidX86);
     master.mask = slave.mask = 0xff;
 }
 

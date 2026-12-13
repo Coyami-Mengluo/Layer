@@ -1,7 +1,10 @@
 #pragma once
 #include "block.h"
+#include "display.h"
 #include "long.h"
 #include "media.h"
+#include "memory.h"
+#include "pointer.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -83,13 +86,17 @@ class Machine {
     friend class LongCpu;
     friend struct SseOperation;
     std::unique_ptr<LongCpu> longCpu;
+    Memory storage;
 
   public:
     static constexpr int Columns = 80, Rows = 25;
     u32 r[8]{}, ip = 0, flags = 2, cr0 = 0x10, cr2 = 0, cr3 = 0, cr4 = 0;
     Segment seg[8];
     Range gdtr{}, idtr{0, 1023};
-    Bytes ram;
+    const std::span<u8> ram;
+    Display display;
+    bool screenFirst = false;
+    Pointer pointer;
     u64 steps = 0, ticks = 0;
     // The phone can yield an idle vCPU without slowing host-side regression runs.
     bool cooperative = false;
@@ -105,6 +112,7 @@ class Machine {
               const std::string& cmdline = "", Image* externalInitrd = nullptr);
     void run(unsigned budget);
     bool key(int scan, int ascii, bool down = true);
+    void keyboard(int scan, bool down);
     void type(const std::string& text);
     std::string screen() const;
     std::string status() const;

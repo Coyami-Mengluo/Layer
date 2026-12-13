@@ -11,11 +11,13 @@ final class ConsoleView extends View {
     interface Send {
         void type(String s);
         void special(int key);
+        void contact(int event);
     }
     final Send target;
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint bg = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Bitmap raster = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888);
+    private Bitmap screen;
     private final int[] pixels = new int[64000], table = new int[256];
     private final char[] line = new char[80];
     private final RectF targetBox = new RectF();
@@ -24,6 +26,11 @@ final class ConsoleView extends View {
     private float zoom = 1, dx = 0, dy = 0;
     private final ScaleGestureDetector pinch;
     private final GestureDetector pan;
+    private final Touch touch;
+    private final Runnable held;
+    private final int slop;
+    private boolean touching, multi;
+    private float focusX, focusY;
     private static final int[] palette = {0xff03060d, 0xff10288c, 0xff14a86e, 0xff159eaf, 0xffb23144,
             0xff9b329a, 0xffaf6a34, 0xffcbd4e8, 0xff63708b, 0xff829aff, 0xff79ffc5, 0xff75f8ff, 0xffff8393,
             0xfff69ffc, 0xffffdf89, 0xffffffff};
@@ -33,6 +40,9 @@ final class ConsoleView extends View {
     ConsoleView(Context c, Send target) {
         super(c);
         this.target = target;
+        touch = new Touch(target::contact);
+        held = touch::hold;
+        slop = ViewConfiguration.get(c).getScaledTouchSlop();
         setBackgroundColor(0xff03060d);
         setFocusable(true);
         setFocusableInTouchMode(true);
@@ -53,6 +63,7 @@ final class ConsoleView extends View {
                 return true;
             }
         });
+        pinch.setQuickScaleEnabled(false);
         pan = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDown(android.view.MotionEvent e) {
@@ -99,8 +110,65 @@ final class ConsoleView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         pinch.onTouchEvent(e);
-        pan.onTouchEvent(e);
+        if (mode != 3 || touch.device() == Touch.NONE) {
+            pan.onTouchEvent(e);
+            return true;
+        }
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            multi = false;
+            touching = touch.begin(e.getX(), e.getY());
+            if (touching)
+                postDelayed(held, touch.device() == Touch.TABLET ? 110 : 400);
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            cancelContact();
+            multi = true;
+            focusX = (e.getX(0) + e.getX(1)) / 2;
+            focusY = (e.getY(0) + e.getY(1)) / 2;
+        } else if (action == MotionEvent.ACTION_MOVE && e.getPointerCount() == 2) {
+            float x = (e.getX(0) + e.getX(1)) / 2;
+            float y = (e.getY(0) + e.getY(1)) / 2;
+            dx += x - focusX;
+            dy += y - focusY;
+            focusX = x;
+            focusY = y;
+            invalidate();
+        } else if (action == MotionEvent.ACTION_MOVE && touching && !multi) {
+            touch.move(e.getX(), e.getY(), slop);
+        } else if (action == MotionEvent.ACTION_UP) {
+            removeCallbacks(held);
+            if (touching && !multi)
+                touch.finish(e.getX(), e.getY());
+            touching = false;
+        } else if (action == MotionEvent.ACTION_CANCEL)
+            cancelContact();
         return true;
+    }
+
+    void cancelContact() {
+        touching = false;
+        removeCallbacks(held);
+        touch.cancel();
+    }
+
+    void pointer(int type) {
+        cancelContact();
+        touch.setDevice(type);
+        setContentDescription(type == Touch.NONE ? "虚拟机屏幕，轻触显示键盘，双指缩放"
+                        : type == Touch.TABLET   ? "虚拟机屏幕，单指操作，双指缩放"
+                                                 : "虚拟机触控板，轻点单击，长按拖动");
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelContact();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        cancelContact();
     }
 
     @Override
@@ -149,10 +217,27 @@ final class ConsoleView extends View {
         return true;
     }
 
+    private void changeMode(int to) {
+        if (mode != to) {
+            mode = to;
+            zoom = 1;
+            dx = dy = 0;
+        }
+    }
+
+    void video(int[] data, int w, int h, int rows) {
+        if (screen == null)
+            screen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        int top = rows >>> 16;
+        screen.setPixels(data, top * w, w, 0, top, w, (rows & 65535) - top);
+        changeMode(3);
+        invalidate();
+    }
+
     void render(int mode, byte[] data) {
         if (this.mode == mode && Arrays.equals(frame, data))
             return;
-        this.mode = mode;
+        changeMode(mode);
         frame = data;
         if (mode == 2) {
             for (int i = 0; i < 256; i++) {
@@ -168,20 +253,24 @@ final class ConsoleView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        if (frame == null)
+        if (frame == null && mode != 3)
             return;
-        boolean graphics = mode == 2;
-        float w = graphics ? 320 : 1120, h = graphics ? 200 : 700;
+        boolean graphics = mode == 2 || mode == 3;
+        Bitmap picture = mode == 3 ? screen : raster;
+        float w = graphics ? picture.getWidth() : 1120, h = graphics ? picture.getHeight() : 700;
         float s = zoom * Math.min(getWidth() / w, getHeight() / h);
         float mx = Math.max(0, (s * w - getWidth()) / 2), my = Math.max(0, (s * h - getHeight()) / 2);
         dx = Math.min(mx, Math.max(-mx, dx));
         dy = Math.min(my, Math.max(-my, dy));
         c.save();
-        c.translate((getWidth() - s * w) * .5f + dx, (getHeight() - s * h) * .5f + dy);
+        float left = (getWidth() - s * w) * .5f + dx;
+        float top = (getHeight() - s * h) * .5f + dy;
+        touch.bounds(left, top, s * w, s * h);
+        c.translate(left, top);
         c.scale(s, s);
         if (graphics) {
-            targetBox.set(0, 0, 320, 200);
-            c.drawBitmap(raster, null, targetBox, bg);
+            targetBox.set(0, 0, w, h);
+            c.drawBitmap(picture, null, targetBox, bg);
         } else {
             c.clipRect(0, 0, w, h);
             for (int y = 0; y < 25; y++) {

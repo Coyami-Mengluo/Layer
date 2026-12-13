@@ -395,8 +395,19 @@ bool optical(Image& img, Boot& b) {
         return false;
     if (!img.qcow())
         b.format = "ISO";
-    if (root.bytes && findLinux(img, root, b))
+    if (root.bytes && findLinux(img, root, b)) {
+        if (b.kind == Boot::Kernel && !b.alpine && !b.debianInstaller && b.initrd.bytes) {
+            const auto files = list(img, root);
+            auto contains = [&](const char* name) {
+                return std::any_of(files.begin(), files.end(), [&](const Record& f) {
+                    return !f.directory && f.data.bytes && f.name == name;
+                });
+            };
+            b.androidX86 = contains("kernel") && contains("initrd.img") && contains("ramdisk.img") &&
+                           (contains("system.sfs") || contains("system.img"));
+        }
         return true;
+    }
     if (!catalog) {
         b.detail = "没有找到 BIOS 引导目录";
         return true;
@@ -488,6 +499,8 @@ std::string Boot::defaultArgs(bool writable) const {
     }
     if (debianInstaller)
         return "DEBIAN_FRONTEND=text TERM=vt102 fb=false";
+    if (androidX86)
+        return "root=/dev/ram0 SRC= DATA= nomodeset DEBUG=1";
     return alpine && kind == Kernel ? "modules=loop,squashfs,virtio_blk,isofs usbdelay=1" : "";
 }
 
@@ -499,6 +512,7 @@ std::string Boot::description() const {
                              : "16") +
            "\n" +
            (diskLinux()                ? "root:" + std::to_string(rootPartition)
+            : androidX86               ? "android-x86"
             : debianInstaller          ? "debian-installer"
             : alpine && kind == Kernel ? "alpine"
                                        : "generic");

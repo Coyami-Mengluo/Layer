@@ -124,6 +124,80 @@ bitok:
     cvttsd2si eax,xmm8
     cmp eax,-76
     jne failed
+    mov eax,17
+    cvtsi2sd xmm9,eax
+    unpcklpd xmm9,xmm9
+    haddpd xmm9,xmm9
+    cvttsd2si eax,xmm9
+    cmp eax,34
+    jne failed
+    mov eax,0x40900000
+    movd xmm9,eax
+    roundss xmm10,xmm9,0
+    cvttss2si eax,xmm10
+    cmp eax,4
+    jne failed
+    movabs rdx,0x3837363534333231
+    mov eax,-1
+    crc32 rax,rdx
+    mov dl,57
+    crc32 eax,dl
+    not eax
+    cmp eax,0xe3069283
+    jne failed
+    movabs rax,0xff00000000000011
+    popcnt r9,rax
+    cmp r9,10
+    jne failed
+    pxor xmm8,xmm8
+    pinsrb xmm8,eax,4
+    pmovsxbw xmm9,xmm8
+    pextrw eax,xmm9,4
+    cmp eax,17
+    jne failed
+    pxor xmm10,xmm10
+    ptest xmm9,xmm10
+    jnz failed
+    jnc failed
+    # Enter a flat 32-bit context via IRETQ and come back through SYSENTER.
+    mov ecx,0x174
+    xor edx,edx
+    mov eax,16
+    wrmsr
+    inc ecx
+    mov eax,0x8fff0
+    wrmsr
+    inc ecx
+    lea rax,[rip+from_compat]
+    wrmsr
+    mov ecx,0xc0000101
+    mov eax,0x8080
+    wrmsr
+    mov dword ptr [0x8078],0x6a3c
+    push 24
+    push 0x8f000
+    push 2
+    push 8
+    lea rax,[rip+compat_task]
+    push rax
+    iretq
+.code32
+compat_task:
+    mov edx,-8
+    mov eax,gs:[edx]
+    inc eax
+    pushad
+    xor eax,eax
+    popad
+    push eax
+    pop ebx
+    sysenter
+.code64
+from_compat:
+    cmp rbx,0x6a3d
+    jne failed
+    cmp rsp,0x8fff0
+    jne failed
     lea rsi,[rip+passed]
     jmp output
 failed:

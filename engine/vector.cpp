@@ -101,8 +101,8 @@ bool mmxOpcode(u8 op) {
 }
 
 bool vectorOpcode(u8 op) {
-    return (op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2f) || (op >= 0x50 && op <= 0x7f) ||
-           (op >= 0xc2 && op <= 0xc6) || (op >= 0xd0 && op <= 0xfe);
+    return op == 0x38 || op == 0x3a || (op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2f) ||
+           (op >= 0x50 && op <= 0x7f) || (op >= 0xc2 && op <= 0xc6) || (op >= 0xd0 && op <= 0xfe);
 }
 } // namespace
 
@@ -171,6 +171,8 @@ struct SseOperation {
     }
 
     void execute(u8 op, u8 m, u8 imm8);
+    void packed(u8 map, u8 op, u8 imm);
+    void immediateOp(u8 op, u8 imm);
 };
 
 void Machine::vector(u8 op, const Prefix& p) {
@@ -183,10 +185,12 @@ void Machine::vector(u8 op, const Prefix& p) {
         throw Fault{6};
     if (cr0 & 8)
         throw Fault{7};
+    const bool packed = op == 0x38 || op == 0x3a;
+    const u8 sub = packed ? next() : 0;
     u8 m = next();
     auto o = decode(m, p);
     u32 a = o.reg < 0 ? seg[o.seg].base + o.offset : 0;
-    bool mmx = mmxOpcode(op) && !p.repeat && p.op32 == seg[CS].big();
+    bool mmx = (packed || mmxOpcode(op)) && !p.repeat && p.op32 == seg[CS].big();
     SseOperation sse{*this,
                      nullptr,
                      mmx ? mm : xmm,
@@ -200,7 +204,10 @@ void Machine::vector(u8 op, const Prefix& p) {
                      mmx,
                      flags,
                      mxcsr};
-    sse.execute(op, m, hasImmediate(op) ? next() : 0);
+    if (packed)
+        sse.packed(op, sub, op == 0x3a ? next() : 0);
+    else
+        sse.execute(op, m, hasImmediate(op) ? next() : 0);
     flags = u32(sse.flags);
     if (mmx) {
         mmActive = true;
@@ -219,10 +226,12 @@ void LongCpu::vector(u8 op, Pref& p) {
         throw Fault{6};
     if (cr0 & 8)
         throw Fault{7};
+    const bool packed = op == 0x38 || op == 0x3a;
+    const u8 sub = packed ? byte() : 0;
     u8 m = byte();
-    bool extra = hasImmediate(op);
+    bool extra = op == 0x3a || hasImmediate(op);
     auto o = decode(m, p, extra);
-    bool mmx = mmxOpcode(op) && !p.rep && !p.opsize;
+    bool mmx = (packed || mmxOpcode(op)) && !p.rep && !p.opsize;
     if (mmx && ((p.reg(m) > 7 && op != 0xd7 && op != 0xc5) ||
                 (o.k > 7 && op != 0x6e && op != 0x7e && op != 0xc4)))
         throw Fault{6};
@@ -231,13 +240,304 @@ void LongCpu::vector(u8 op, Pref& p) {
     SseOperation sse{
             bus,           this,          mmx ? mm : xmm, o.k, o.addr, p.reg(m), (p.rex & 8) ? 8 : 4,
             p.rep == 0xf3, p.rep == 0xf2, p.opsize,       mmx, flags,  mxcsr};
-    sse.execute(op, m, extra ? byte() : 0);
+    if (packed)
+        sse.packed(op, sub, extra ? byte() : 0);
+    else
+        sse.execute(op, m, extra ? byte() : 0);
     flags = sse.flags;
     if (mmx) {
         mmActive = true;
         tags = 255;
         fsw &= ~0x3800;
     }
+}
+
+void SseOperation::immediateOp(u8 op, u8 imm) {
+    Xmm& a = xmm[k];
+    if (op >= 8 && op <= 11) {
+        const bool scalar = op & 2;
+        const bool dbl = op & 1;
+        int mode = (imm & 4 ? (mxcsr >> 13) : imm) & 3;
+        auto roundValue = [mode](auto x) {
+            if (mode == 1)
+                return std::floor(x);
+            if (mode == 2)
+                return std::ceil(x);
+            if (mode == 3)
+                return std::trunc(x);
+            return std::nearbyint(x);
+        };
+        Xmm b = vread(!scalar ? 16 : dbl ? 8 : 4);
+        if (dbl) {
+            for (int i = 0; i < (scalar ? 1 : 2); ++i)
+                a.put<double>(i, roundValue(b.get<double>(i)));
+        } else {
+            for (int i = 0; i < (scalar ? 1 : 4); ++i)
+                a.put<float>(i, roundValue(b.get<float>(i)));
+        }
+        return;
+    }
+    if (op >= 0x0c && op <= 0x0e) {
+        const int size = op == 0x0c ? 4 : op == 0x0d ? 8 : 2;
+        const auto b = vread();
+        for (int i = 0; i < 16; ++i)
+            if (imm & (1 << (i / size)))
+                a.b[i] = b.b[i];
+        return;
+    }
+    if (op >= 0x14 && op <= 0x17) {
+        // PEXTRB/W/D/Q and EXTRACTPS. Register results narrower than
+        // a dword are zero extended, memory writes retain their exact size.
+        const int size = op == 0x14 ? 1 : op == 0x15 ? 2 : op == 0x16 ? width : 4;
+        const int off = (imm & (16 / size - 1)) * size;
+        u64 value = 0;
+        std::memcpy(&value, a.b.data() + off, size);
+        write(rm >= 0 ? std::max(4, size) : size, value);
+        return;
+    }
+    if (op == 0x20 || op == 0x22) {
+        const int size = op == 0x20 ? 1 : width;
+        const int off = (imm & (16 / size - 1)) * size;
+        u64 value = read(rm >= 0 ? std::max(4, size) : size);
+        std::memcpy(a.b.data() + off, &value, size);
+        return;
+    }
+    if (op == 0x21) {
+        auto b = vread(4);
+        a.put<u32>((imm >> 4) & 3, b.get<u32>(rm >= 0 ? imm >> 6 : 0));
+        for (int i = 0; i < 4; i++)
+            if (imm & (1 << i))
+                a.put<u32>(i, 0);
+        return;
+    }
+    if (op == 0x40 || op == 0x41) {
+        auto b = vread();
+        if (op == 0x40) {
+            float terms[4]{};
+            for (int i = 0; i < 4; i++)
+                if (imm & (16 << i))
+                    terms[i] = a.get<float>(i) * b.get<float>(i);
+            float sum = (terms[0] + terms[1]) + (terms[2] + terms[3]);
+            for (int i = 0; i < 4; i++)
+                a.put<float>(i, (imm & (1 << i)) ? sum : 0);
+        } else {
+            double sum = 0;
+            for (int i = 0; i < 2; i++)
+                if (imm & (16 << i))
+                    sum += a.get<double>(i) * b.get<double>(i);
+            for (int i = 0; i < 2; i++)
+                a.put<double>(i, (imm & (1 << i)) ? sum : 0);
+        }
+        return;
+    }
+    if (op == 0x42) {
+        Xmm b = vread(), out{};
+        for (int i = 0; i < 8; ++i) {
+            int sum = 0;
+            for (int j = 0; j < 4; ++j)
+                sum += std::abs(a.b[(imm & 4) + i + j] - b.b[(imm & 3) * 4 + j]);
+            out.put<u16>(i, sum);
+        }
+        a = out;
+        return;
+    }
+    throw Fault{6};
+}
+
+// SSSE3 has both MMX and XMM forms. Read both inputs before committing
+// the result so an aliased destination is handled like separate operands.
+void SseOperation::packed(u8 map, u8 op, u8 imm) {
+    // CRC32C uses the integer register file with a zero-extended result.
+    if (map == 0x38 && f2 && !f3 && (op == 0xf0 || op == 0xf1)) {
+        int size = op == 0xf0 ? 1 : width == 8 ? 8 : p66 ? 2 : 4;
+        u64 data = read(size);
+        u32 crc = u32(reg(k, 4));
+        for (int i = 0; i < size; ++i) {
+            crc ^= u8(data);
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78U : 0U);
+            data >>= 8;
+        }
+        putreg(k, 4, crc);
+        return;
+    }
+    if (f2 || f3)
+        throw Fault{6};
+    const int bytes = mmx ? 8 : 16;
+    Xmm& a = xmm[k];
+    Xmm out{};
+    if (map == 0x3a) {
+        if (op != 0x0f && !mmx)
+            return immediateOp(op, imm);
+        if (op != 0x0f)
+            throw Fault{6};
+        Xmm b = vread();
+        for (int i = 0; i < bytes; ++i) {
+            int pos = imm + i;
+            if (pos < bytes)
+                out.b[i] = b.b[pos];
+            else if (pos < 2 * bytes)
+                out.b[i] = a.b[pos - bytes];
+        }
+        a = out;
+        return;
+    }
+    if (mmx && op > 11 && (op < 0x1c || op > 0x1e))
+        throw Fault{6};
+    // PMOVSX / PMOVZX: use only the low source bytes, which may end
+    // at the last byte of a readable page.
+    if ((op & 0xe0) == 0x20 && (op & 15) <= 5) {
+        int idx = op & 15;
+        int from = idx <= 2 ? 1 : idx <= 4 ? 2 : 4;
+        int to = idx == 0 ? 2 : idx == 1 || idx == 3 ? 4 : 8;
+        int total = 16 / to * from;
+        Xmm src{};
+        if (total == 2 && rm < 0)
+            src.put<u16>(0, u16(read(2)));
+        else
+            src = vread(total);
+        for (int i = 0; i < 16 / to; i++) {
+            u64 value = 0;
+            std::memcpy(&value, src.b.data() + from * i, from);
+            if (!(op & 16) && (value & (1ULL << (from * 8 - 1))))
+                value |= ~0ULL << (8 * from);
+            std::memcpy(out.b.data() + to * i, &value, to);
+        }
+        a = out;
+        return;
+    }
+    Xmm b = vread();
+    switch (op) {
+        case 0:
+            for (int i = 0; i < bytes; i++)
+                out.b[i] = b.b[i] & 128 ? 0 : a.b[b.b[i] & (bytes - 1)];
+            break;
+        case 1:
+        case 2:
+        case 3:
+        case 5:
+        case 6:
+        case 7: {
+            int width = (op & 3) == 2 ? 4 : 2;
+            int half = bytes / (width * 2);
+            for (int i = 0; i < 2 * half; i++) {
+                auto& src = i < half ? a : b;
+                int lo = (i % half) * 2;
+                if (width == 4) {
+                    u32 x = src.get<u32>(lo), y = src.get<u32>(lo + 1);
+                    out.put<u32>(i, op & 4 ? x - y : x + y);
+                } else {
+                    int x = src.get<i16>(lo), y = src.get<i16>(lo + 1);
+                    int v = op & 4 ? x - y : x + y;
+                    out.put<i16>(i, (op & 3) == 3 ? clampLane<i16>(v) : i16(v));
+                }
+            }
+            break;
+        }
+        case 4:
+            for (int i = 0; i < bytes / 2; i++)
+                out.put<i16>(i, clampLane<i16>(a.b[2 * i] * b.get<i8>(2 * i) +
+                                               a.b[2 * i + 1] * b.get<i8>(2 * i + 1)));
+            break;
+        case 8:
+        case 9:
+        case 10:
+        case 0x1c:
+        case 0x1d:
+        case 0x1e: {
+            auto sign = [op](auto x, auto y) -> i64 {
+                const i64 value = op >= 0x1c ? y : x;
+                return y < 0 ? -value : y ? value : 0;
+            };
+            out = op == 8 || op == 0x1c   ? combine<i8>(a, b, sign)
+                  : op == 9 || op == 0x1d ? combine<i16>(a, b, sign)
+                                          : combine<i32>(a, b, sign);
+            break;
+        }
+        case 11:
+            out = combine<i16>(a, b, [](i16 x, i16 y) { return (i32(x) * y + 0x4000) >> 15; });
+            break;
+        case 0x17: {
+            if (mmx)
+                throw Fault{6};
+            u32 hit = 0, missing = 0;
+            for (int i = 0; i < 16; i++) {
+                hit |= a.b[i] & b.b[i];
+                missing |= ~a.b[i] & b.b[i];
+            }
+            flags = (flags & ~u64(mathFlags)) | (hit ? 0 : ZF) | (missing ? 0 : CF);
+            return;
+        }
+        case 0x10:
+        case 0x14:
+        case 0x15: {
+            int size = op == 0x10 ? 1 : op == 0x14 ? 4 : 8;
+            for (int i = 0; i < 16; i++)
+                out.b[i] = (xmm[0].b[i | (size - 1)] & 128) ? b.b[i] : a.b[i];
+            break;
+        }
+        case 0x28:
+            for (int i = 0; i < 2; ++i)
+                out.put<i64>(i, i64(a.get<i32>(i * 2)) * b.get<i32>(i * 2));
+            break;
+        case 0x2a:
+            if (rm >= 0)
+                throw Fault{6};
+            out = b;
+            break;
+        case 0x2b:
+            out = pack<u16, i32>(a, b);
+            break;
+        case 0x38:
+        case 0x39:
+        case 0x3a:
+        case 0x3b:
+        case 0x3c:
+        case 0x3d:
+        case 0x3e:
+        case 0x3f: {
+            auto choose = [op](auto x, auto y) { return op & 4 ? std::max(x, y) : std::min(x, y); };
+            switch (op & 3) {
+                case 0:
+                    out = combine<i8>(a, b, choose);
+                    break;
+                case 1:
+                    out = combine<i32>(a, b, choose);
+                    break;
+                case 2:
+                    out = combine<u16>(a, b, choose);
+                    break;
+                case 3:
+                    out = combine<u32>(a, b, choose);
+                    break;
+            }
+            break;
+        }
+        case 0x41: {
+            int index = 0;
+            for (int i = 1; i < 8; i++)
+                if (b.get<u16>(i) < b.get<u16>(index))
+                    index = i;
+            out.put<u16>(0, b.get<u16>(index));
+            out.put<u16>(1, u16(index));
+            break;
+        }
+        case 0x29:
+        case 0x37:
+            if (mmx)
+                throw Fault{6};
+            out = combine<i64>(a, b,
+                               [op](i64 x, i64 y) { return (op == 0x29 ? x == y : x > y) ? -1 : 0; });
+            break;
+        case 0x40:
+            if (mmx)
+                throw Fault{6};
+            out = combine<u32>(a, b, [](u32 x, u32 y) { return x * y; });
+            break;
+        default:
+            throw Fault{6};
+    }
+    a = out;
 }
 
 void SseOperation::execute(u8 op, u8 m, u8 imm8) {
@@ -248,6 +548,33 @@ void SseOperation::execute(u8 op, u8 m, u8 imm8) {
     const int bytes = mmx ? 8 : 16;
     int rounding = (mxcsr >> 13) & 3;
     switch (op) {
+        case 0x7c:   // HADDPS, HADDPD
+        case 0x7d:   // HSUBPS, HSUBPD
+        case 0xd0: { // ADDSUBPS, ADDSUBPD
+            if (!(f2 ^ p66) || f3)
+                throw Fault{6};
+            const Xmm b = vread(16);
+            auto calc = [&]<class T>() {
+                Xmm out{};
+                constexpr int lanes = 16 / sizeof(T);
+                for (int i = 0; i < lanes; ++i) {
+                    const Xmm& src = i < lanes / 2 ? a : b;
+                    int j = (i * 2) % lanes;
+                    T left = op == 0xd0 ? a.get<T>(i) : src.get<T>(j);
+                    T right = op == 0xd0 ? b.get<T>(i) : src.get<T>(j + 1);
+                    bool add = op == 0xd0 ? (i & 1) : op == 0x7c;
+                    out.put<T>(i, add ? left + right : left - right);
+                }
+                return out;
+            };
+            a = p66 ? calc.operator()<double>() : calc.operator()<float>();
+            return;
+        }
+        case 0xf0:
+            if (!f2 || rm >= 0)
+                throw Fault{6};
+            a = vread(16);
+            return;
         case 0x10:
         case 0x28:
         case 0x6f: {

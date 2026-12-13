@@ -14,7 +14,7 @@ constexpr u32 mask(int n) {
     return n == 4 ? 0xffffffffu : (1u << (8 * n)) - 1;
 }
 
-bool within(const Bytes& memory, u64 addr, u32 n) {
+bool within(std::span<const u8> memory, u64 addr, u32 n) {
     return addr <= memory.size() && n <= memory.size() - addr;
 }
 } // namespace
@@ -101,7 +101,7 @@ bool BlockBus::input(u16 port, int n, u32& data) {
     return false;
 }
 
-bool BlockBus::output(u16 port, int n, u32 data, int& irq, Bytes& ram) {
+bool BlockBus::output(u16 port, int n, u32 data, int& irq, std::span<u8> ram) {
     irq = -1;
     if (port == 0xcf8 && n == 4) {
         address = data & ~3u;
@@ -160,7 +160,7 @@ u32 BlockBus::Device::read(u8 reg, int n) {
     return v;
 }
 
-void BlockBus::Device::write(u8 reg, int n, u32 data, Bytes& ram) {
+void BlockBus::Device::write(u8 reg, int n, u32 data, std::span<u8> ram) {
     switch (reg) {
         case 4:
             if (n == 4)
@@ -189,7 +189,7 @@ void BlockBus::Device::write(u8 reg, int n, u32 data, Bytes& ram) {
     }
 }
 
-void BlockBus::Device::notify(Bytes& ram) {
+void BlockBus::Device::notify(std::span<u8> ram) {
     // One descriptor table and available ring fit on a page. Each completion
     // consumes one entry even if the driver gives us a malformed chain.
     const u64 base = u64(pfn) * Page;
@@ -222,7 +222,7 @@ void BlockBus::Device::notify(Bytes& ram) {
         isr |= 1;
 }
 
-u32 BlockBus::Device::request(u8* table, u16 index, Bytes& ram) {
+u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram) {
     struct Buffer {
         u8* ptr;
         u32 length;

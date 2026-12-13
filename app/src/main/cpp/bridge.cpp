@@ -33,7 +33,7 @@ struct Session {
     Machine vm;
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
-                     const std::string& cmd)
+                     const std::string& cmd, int width, int height, bool screenFirst)
         : base(dir + "/base"), config(inspect(base)),
           disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux())
                              ? dir + "/system.delta"
@@ -51,6 +51,10 @@ struct Session {
         }
         if (config.kind == Boot::Kernel && externalInitrd)
             rd = std::make_unique<Image>(dir + "/initrd");
+        if (width || height) {
+            vm.display.configure(width, height);
+            vm.screenFirst = screenFirst;
+        }
         vm.cooperative = true;
         vm.boot(base, disk, config, destination.get(), fromHard, cmd, rd.get());
     }
@@ -83,10 +87,11 @@ JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstr
 }
 
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_open(JNIEnv* e, jclass, jstring dir, jint memory,
-                                                    jboolean hard, jboolean externalInitrd, jstring cmd) {
+                                                    jboolean hard, jboolean externalInitrd, jstring cmd,
+                                                    jint width, jint height, jboolean screenFirst) {
     try {
-        return reinterpret_cast<jlong>(
-                new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd)));
+        return reinterpret_cast<jlong>(new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd),
+                                                   width, height, screenFirst));
     } catch (const std::bad_alloc&) {
         fail(e, "内存不足，请选择较小的虚拟内存");
     } catch (const std::exception& x) {
@@ -116,7 +121,36 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
 JNIEXPORT void JNICALL Java_dev_layer_vm_Core_key(JNIEnv* e, jclass, jlong key, jint scan, jint ch,
                                                   jboolean down) {
     try {
-        handle(key).vm.key(scan, ch, down);
+        auto& v = handle(key).vm;
+        if ((scan & 0x1000) && v.display.active()) {
+            if (down && (scan & 0x200))
+                v.keyboard(42, true);
+            if (down && (scan & 0x400))
+                v.keyboard(29, true);
+            v.keyboard(scan & 0x1ff, down);
+            if (!down && (scan & 0x400))
+                v.keyboard(29, false);
+            if (!down && (scan & 0x200))
+                v.keyboard(42, false);
+        } else
+            v.key(scan, ch, down);
+    } catch (const std::exception& x) {
+        fail(e, x.what());
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_pointer(JNIEnv*, jclass, jlong key) {
+    return handle(key).vm.pointer.mode();
+}
+
+JNIEXPORT void JNICALL Java_dev_layer_vm_Core_contact(JNIEnv* e, jclass, jlong key, jint event) {
+    try {
+        auto& ptr = handle(key).vm.pointer;
+        bool relative = event & (1 << 23);
+        if (ptr.mode() != (relative ? Pointer::Relative : Pointer::Absolute))
+            return;
+        int bias = relative ? 1024 : 0;
+        ptr.report((event & 2047) - bias, ((u32(event) >> 11) & 2047) - bias, event & (1 << 22));
     } catch (const std::exception& x) {
         fail(e, x.what());
     }
@@ -146,6 +180,28 @@ JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_frame(JNIEnv* e, jclass, jlo
     std::memcpy(frame.data(), &v.ram[0xb8000], 4000);
     put16(&frame[4000], v.cursorShown ? u16(v.cursor) : 65535);
     return bytes(e, frame.data(), frame.size());
+}
+
+// The worker owns the reusable Java array until a draw is queued. Only
+// copy changed scanlines. The high half of the return value is the first
+// line, and the low half is the exclusive end.
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_video(JNIEnv* e, jclass, jlong key, jintArray pixels,
+                                                    jboolean refresh) {
+    auto& d = handle(key).vm.display;
+    if (!d.active() || !pixels || (!refresh && !d.dirty()))
+        return 0;
+    if (u32(e->GetArrayLength(pixels)) != d.width() * d.height())
+        return 0;
+    const u32 top = refresh ? 0 : d.top(), end = refresh ? d.height() : d.bottom();
+    auto out = static_cast<jint*>(e->GetPrimitiveArrayCritical(pixels, nullptr));
+    if (!out)
+        return 0;
+    const u8* src = d.bytes();
+    for (u32 i = top * d.width(); i < end * d.width(); ++i)
+        out[i] = jint(le32(src + 4 * i) | 0xff000000U);
+    e->ReleasePrimitiveArrayCritical(pixels, out, 0);
+    d.clean();
+    return jint((top << 16) | end);
 }
 
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_count(JNIEnv*, jclass, jlong key) {

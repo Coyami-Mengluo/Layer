@@ -9,11 +9,11 @@ int main(int argc, char** argv) {
         if (argc < 2) {
             std::cerr << "layer-run IMAGE [--ram MiB] [--steps N] [--cmd TEXT] [--trace N] [--keys TEXT] "
                          "[--initrd FILE] [--delta FILE] [--blank FILE] [--disk] [--upon TEXT] [--expect "
-                         "TEXT] [--sample INTERVAL]\n";
+                         "TEXT] [--display WIDTHxHEIGHT] [--sample INTERVAL]\n";
             return 2;
         }
         u64 limit = 50000000, trace = UINT64_MAX, sample = 0;
-        unsigned mb = 128;
+        unsigned mb = 128, width = 0, height = 0;
         std::string keys, cmd, changes, blank, initrd;
         std::string upon, expect, stream;
         bool typed = false;
@@ -28,9 +28,20 @@ int main(int argc, char** argv) {
                 throw Error("missing value");
             if (opt == "--ram") {
                 auto amount = std::stoull(argv[i]);
-                if (amount > 1024)
+                if (amount > Memory::maxMiB)
                     throw Error("Invalid RAM size");
                 mb = unsigned(amount);
+            } else if (opt == "--display") {
+                std::string dim(argv[i]);
+                auto sep = dim.find('x');
+                if (sep == std::string::npos || sep == 0 || sep > 4 || sep + 1 >= dim.size() ||
+                    dim.size() > sep + 5 || dim.find_last_of('x') != sep ||
+                    dim.find_first_not_of("0123456789x") != std::string::npos)
+                    throw Error("Expected WIDTHxHEIGHT");
+                width = unsigned(std::stoul(dim.substr(0, sep)));
+                height = unsigned(std::stoul(dim.substr(sep + 1)));
+                if (!width || !height)
+                    throw Error("Invalid screen size");
             } else if (opt == "--steps")
                 limit = std::stoull(argv[i]);
             else if (opt == "--trace")
@@ -72,6 +83,8 @@ int main(int argc, char** argv) {
         if (!initrd.empty())
             rd = std::make_unique<Image>(initrd);
         Machine vm(mb);
+        if (width)
+            vm.display.configure(width, height);
         vm.boot(image, disk, b, writable.get(), fromHard, cmd, rd.get());
         if (!keys.empty() && upon.empty())
             vm.type(keys);

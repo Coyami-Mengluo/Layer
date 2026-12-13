@@ -111,15 +111,17 @@ void LongCpu::extended(Pref& p) {
                 throw Fault{6};
             q[CX] = ip;
             q[11] = flags & ~u64(RF);
-            ip = lstar;
+            ip = compat32 ? cstar : lstar;
+            compat32 = false;
             cs = (star >> 32) & 0xfffc;
             ss = cs + 8;
             flags = (flags & ~sysmask & ~u64(RF)) | 2;
             break;
         case 0x07:
-            cs = u16((star >> 48) + 16) | 3;
+            compat32 = !(p.rex & 8);
+            cs = u16((star >> 48) + (compat32 ? 0 : 16)) | 3;
             ss = u16((star >> 48) + 8) | 3;
-            ip = q[CX];
+            ip = compat32 ? u32(q[CX]) : q[CX];
             flags = (q[11] & 0x257fd5) | 2;
             break;
         case 0x06:
@@ -188,13 +190,32 @@ void LongCpu::extended(Pref& p) {
             q[DX] = u32(t >> 32);
             break;
         }
+        case 0x34: // SYSENTER always enters a 64-bit kernel in IA-32e.
+            if (!(sysCS & 0xfffc) || !(cr0 & 1))
+                throw Fault{13, 0};
+            compat32 = false;
+            cs = sysCS & 0xfffc;
+            ss = cs + 8;
+            ip = sysEip;
+            q[SP] = sysEsp;
+            flags &= ~u64(IF | VM);
+            break;
+        case 0x35:
+            if (!(sysCS & 0xfffc) || !(cr0 & 1) || (cs & 3))
+                throw Fault{13, 0};
+            compat32 = !(p.rex & 8);
+            cs = u16(sysCS + (compat32 ? 16 : 32)) | 3;
+            ss = cs + 8;
+            ip = linear(q[DX]);
+            q[SP] = linear(q[CX]);
+            break;
         case 0xa0:
         case 0xa8:
-            push(op == 0xa0 ? fsSel : gsSel, p.opsize ? 2 : 8);
+            push(op == 0xa0 ? fsSel : gsSel, p.opsize ? 2 : compat32 ? 4 : 8);
             break;
         case 0xa1:
         case 0xa9:
-            setSegment(op == 0xa1 ? FS : GS, pop(p.opsize ? 2 : 8));
+            setSegment(op == 0xa1 ? FS : GS, pop(p.opsize ? 2 : compat32 ? 4 : 8));
             break;
         case 0xa2:
             cpuid();
@@ -308,6 +329,15 @@ void LongCpu::extended(Pref& p) {
             int width = 1 + (op & 1);
             u64 v = read(o, width);
             putreg(p.reg(m), n, op & 8 ? u64(sx(v, width)) : v);
+            break;
+        }
+        case 0xb8: {
+            if (p.rep != 0xf3)
+                throw Fault{6};
+            const u8 m = byte();
+            const u64 value = read(decode(m, p), n);
+            flags = (flags & ~u64(mathFlags)) | (value ? 0 : ZF);
+            putreg(p.reg(m), n, std::popcount(value));
             break;
         }
         case 0xbc:

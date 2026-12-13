@@ -3,17 +3,22 @@
 #include <sstream>
 
 namespace layer {
-LongCpu::LongCpu(Machine& b, u64 entry, u64 params) : bus(b) {
+LongCpu::LongCpu(Machine& b, u64 entry, u64 params, bool android) : bus(b), androidTiming(android) {
     ip = entry;
     q[SI] = params;
     q[SP] = 0x8fff0;
     gdtr = 0x500;
     storePhysical(0x510, 8, 0x00af9b000000ffffULL);
-    // Initial identity map: the low GiB, with 2 MiB leaves. The kernel replaces it.
+    // Identity map each populated GiB with 2 MiB leaves until the kernel
+    // takes over. Each page directory has its own entry in the PDPT.
     storePhysical(0x1000, 8, 0x2003);
-    storePhysical(0x2000, 8, 0x3003);
-    for (u32 i = 0; i < 512; i++)
-        storePhysical(0x3000 + 8 * i, 8, u64(i) * 0x200000 + 0x83);
+    const unsigned count = unsigned((bus.ram.size() + 0x3fffffffULL) >> 30);
+    for (unsigned i = 0; i < count; ++i) {
+        u32 dir = 0x3000 + i * 0x1000;
+        storePhysical(0x2000 + 8 * i, 8, dir | 3);
+        for (u32 j = 0; j < 512; ++j)
+            storePhysical(dir + 8 * j, 8, (u64(i) << 30) + u64(j) * 0x200000 + 0x83);
+    }
 }
 
 void LongCpu::reset() {
@@ -29,7 +34,7 @@ void LongCpu::reset() {
 
 u64 LongCpu::loadPhysical(u32 addr, int n) const {
     if (addr > bus.ram.size() - n)
-        return mask(n);
+        return bus.display.read(addr, n) & mask(n);
     const auto* p = bus.ram.data() + addr;
     switch (n) {
         case 1:
@@ -46,8 +51,10 @@ u64 LongCpu::loadPhysical(u32 addr, int n) const {
 }
 
 void LongCpu::storePhysical(u32 addr, int n, u64 value) {
-    if (addr > bus.ram.size() - n)
+    if (addr > bus.ram.size() - n) {
+        bus.display.write(addr, n, value);
         return;
+    }
     auto* p = bus.ram.data() + addr;
     switch (n) {
         case 1:
@@ -175,7 +182,7 @@ LongCpu::Arg LongCpu::decode(u8 m, const Pref& p, int extra, bool lea) {
         addr += i32(fetch(4));
     if (p.addr)
         addr = u32(addr);
-    return {-1, addr + (lea ? 0 : base(p))};
+    return {-1, linear(addr + (lea ? 0 : base(p)))};
 }
 
 void LongCpu::szp(u64 v, int n) {
@@ -348,7 +355,7 @@ void LongCpu::strings(u8 op, const Pref& p) {
     const u64 delta = (flags & DF) ? u64(-n) : u64(n);
     int quota = 256;
     while (count && quota--) {
-        u64 i = reg(SI, a), j = reg(DI, a), src = i + base(p);
+        u64 i = reg(SI, a), j = reg(DI, a), src = linear(i + base(p));
         switch (op & 0xfe) {
             case 0x6c:
                 store(j, n, bus.input(q[DX], n));
@@ -513,9 +520,38 @@ void LongCpu::step() {
         case 0x0f:
             extended(p);
             break;
+        case 0x60:
+        case 0x61: {
+            if (!compat32)
+                throw Fault{6};
+            if (op == 0x60) {
+                u64 original = q[SP];
+                for (int i = 0; i < 8; ++i)
+                    push(i == SP ? original : q[i], w);
+            } else {
+                // Complete the stack reads before modifying registers. A page
+                // fault must be restartable without a half-restored context.
+                u64 values[8]{};
+                for (int i = 7; i >= 0; --i)
+                    if (i != SP)
+                        values[i] = mem(linear(q[SP] + (7 - i) * w), w);
+                for (int i = 0; i < 8; ++i)
+                    if (i != SP)
+                        putreg(i, w, values[i]);
+                q[SP] = u32(q[SP] + 8 * w);
+            }
+            break;
+        }
         case 0x63: {
             u8 m = byte();
             auto o = decode(m, p);
+            if (compat32) {
+                u16 old = read(o, 2), rpl = q[p.reg(m)] & 3;
+                if ((old & 3) < rpl)
+                    write(o, 2, (old & ~3) | rpl);
+                flag(ZF, (old & 3) < rpl);
+                break;
+            }
             putreg(p.reg(m), w, sx(read(o, w == 2 ? 2 : 4), w == 2 ? 2 : 4));
             break;
         }
@@ -642,7 +678,7 @@ void LongCpu::step() {
         case 0xa1:
         case 0xa2:
         case 0xa3: {
-            u64 addr = base(p) + fetch(p.addr ? 4 : 8);
+            u64 addr = linear(base(p) + fetch(p.addr ? 4 : 8));
             if (op & 2)
                 store(addr, n, reg(AX, n));
             else
@@ -717,15 +753,15 @@ void LongCpu::step() {
             u16 newCs = pop(w);
             u64 saved = pop(w), sp = pop(w);
             u16 newSs = pop(w);
-            cs = newCs;
+            farCode(newCs);
             ss = newSs;
-            ip = target;
+            ip = compat32 ? u32(target) : target;
             flags = (saved & 0x257fd5) | 2;
-            q[SP] = sp;
+            q[SP] = compat32 ? u32(sp) : sp;
             break;
         }
         case 0xd7:
-            putreg(AX, 1, mem(base(p) + ((q[BX] + (q[AX] & 255)) & mask(p.addr ? 4 : 8)), 1));
+            putreg(AX, 1, mem(linear(base(p) + ((q[BX] + (q[AX] & 255)) & mask(p.addr ? 4 : 8))), 1));
             break;
         case 0xd8:
         case 0xd9:
@@ -921,6 +957,7 @@ void LongCpu::interrupt(int number, int code, bool software) {
         ss = 0;
     q[SP] &= ~15ULL;
     cs = dest & ~3;
+    compat32 = false;
     flags &= ~u64(RF | TF | NT | VM);
     if (type == 14)
         flags &= ~u64(IF);
@@ -1093,8 +1130,15 @@ void LongCpu::run(unsigned budget) {
             if (bus.debug)
                 std::fprintf(stderr, "%llu %s\n", (unsigned long long)bus.steps, status().c_str());
             ++bus.steps;
-            ++bus.ticks;
+            // Keep the original boot clock during Linux calibration. After
+            // the first user task, give Android more instruction time per
+            // timer tick. HLT still takes the normal idle path.
+            if (androidTiming && !tickMask && (cs & 3) == 3)
+                tickMask = 63;
+            bus.ticks += (bus.steps & tickMask) == 0;
             step();
+            if (compat32)
+                ip = u32(ip);
         } catch (Fault f) {
             ip = start;
             flags = savedFlags;

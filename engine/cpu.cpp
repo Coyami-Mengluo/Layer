@@ -4,10 +4,7 @@
 #include <sstream>
 
 namespace layer {
-Machine::Machine(unsigned mib) {
-    if (mib < 4 || mib > 1024)
-        throw Error("内存应为 4 至 1024 MiB");
-    ram.resize(size_t(mib) << 20);
+Machine::Machine(unsigned mib) : storage(mib), ram(storage.view()) {
     resetTranslations();
 }
 
@@ -50,7 +47,7 @@ void Machine::resetTranslations() {
 
 u32 Machine::physical(u32 addr, int n) const {
     if (addr > ram.size() - n)
-        return mask(n);
+        return u32(display.read(addr, n)) & mask(n);
     u32 v = 0;
     std::memcpy(&v, ram.data() + addr, n);
     return v;
@@ -59,6 +56,8 @@ u32 Machine::physical(u32 addr, int n) const {
 void Machine::store(u32 addr, int n, u32 v) {
     if (addr <= ram.size() - n)
         std::memcpy(ram.data() + addr, &v, n);
+    else
+        display.write(addr, n, v);
 }
 
 u32 Machine::walk(u32 addr, bool write, bool user) {

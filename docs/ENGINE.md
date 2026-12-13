@@ -13,16 +13,20 @@
 | [分区与文件](../engine/partition.cpp) | 512 字节逻辑扇区、MBR 主分区、GPT 表与校验、裸 ext 文件系统，查找内核和 initramfs |
 | [引导与固件](../engine/firmware.cpp) | 实模式 BIOS 服务、内存表、Linux 启动参数、内核及初始内存盘装载 |
 | [16/32 位](../engine/cpu.cpp) 与 [64 位](../engine/long.cpp) | 通用寄存器、算术标志、地址变换、分页、异常及部分特权指令 |
-| [长模式系统指令](../engine/long_system.cpp)、[浮点](../engine/fpu.cpp)、[向量](../engine/vector.cpp) | 受限的 x86-64、x87、MMX、SSE 与 SSE2 指令子集 |
+| [长模式系统指令](../engine/long_system.cpp)、[浮点](../engine/fpu.cpp)、[向量](../engine/vector.cpp) | 受限的 x86-64、x87、MMX、SSE 至 SSE4.1 指令子集，另有 CRC32C 和 POPCNT |
 | [端口](../engine/ports.cpp) 和 [块设备](../engine/block.cpp) | PIC、PIT、CMOS、COM1、键盘、部分 ATA 和传统 PCI virtio-blk |
+| [物理内存](../engine/memory.cpp)、[虚拟显示](../engine/display.h)、[指针](../engine/pointer.cpp) | 零初始化的匿名内存，独立的 XRGB8888 显存和 PS/2 辅助端口 |
 | [裸机示例](../guest/) | `lab.S` 使用 BIOS、VGA 和键盘，`lab64.S` 使用直接启动协议、E820、COM1 和 IRQ4 |
 
-引擎只解释来宾指令。没有动态翻译、硬件虚拟化或系统服务依赖。内存和设备状态由每个会话各自持有。Linux 控制台使用 COM1，实际的逐字符解释和绘制由 `Terminal` 与 `ConsoleView` 完成。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主，触摸操作用于调出键盘、缩放和平移。
+引擎只解释来宾指令。没有动态翻译或硬件虚拟化。每个会话各自持有内存和设备。Linux 串口使用 COM1，由 `Terminal` 和 `ConsoleView` 处理。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
+
+启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/screen_info.h) 提供 VESA 显存，起点为 `0xe0000000`。在虚拟机线程上记录脏行并复用像素数组，界面绘制期间暂停下一次像素复制。串口继续接收输出。虚拟屏幕键盘使用独立的 PS/2 扫描码，坐标根据实际画面和缩放偏移换算。辅助端口实现与 [Linux TouchKit 驱动](https://github.com/torvalds/linux/blob/v4.19/drivers/input/mouse/touchkit_ps2.c) 兼容的单点协议和基础鼠标回退。具体手势行为还取决于来宾的[输入设备分类](https://source.android.com/docs/core/interaction/input/touch-devices)。
 
 ## 启动方式
 
 - **传统 BIOS** 会装载第一个启动扇区或 El Torito 的默认 x86 项。带有启动签名并不保证后续需要的硬件或指令已经实现。
-- **直接启动 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。运行 64 位 Linux 时会建立初始页表并映射低 1 GiB。通过串口传递系统输出，单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
+- **直接启动 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
+- **Android-x86** 检查 ISO 根目录的 `kernel`、`initrd.img`、`ramdisk.img` 和 `system.sfs` 或 `system.img`。长模式支持平坦的 32 位兼容代码段，在中断、系统调用和返回时切换解码模式。为缓解软件解释时来宾服务超时，64 位 Android-x86 在首次进入用户态后每 64 条指令推进一个虚拟时钟计数。空闲跳时独立于这个比例，来宾时间与宿主时间不一定同步。
 - **ISO** 会检查根目录和常见启动目录中的内核及配套文件。Alpine virt/standard 可使用 Live 预设。匹配 Debian 安装器内核和 `initrd.gz` 时采用文本前端。Linux 驱动就绪后，ISO 通常作为只读 `/dev/vda`，可选目标盘为 `/dev/vdb`。
 - **已安装系统** 会尝试从普通 ext2/3/4 布局的根目录或 `/boot` 加载 `vmlinuz`、`vmlinuz-*` 或 `bzImage`，并寻找相应的 initrd 或 initramfs。支持传统间接块和部分 extent 布局，不跟随符号链接。默认根分区取内核所在卷。单独的启动分区需要按实际情况自定义 `root=`。
 - **目标盘重启** 优先检查合并了磁盘改动的目标盘。找到兼容内核就作为 `/dev/vda` 直接启动，否则尝试 BIOS 路径。创建空白盘只提供空间，安装和分区需要由来宾完成。
