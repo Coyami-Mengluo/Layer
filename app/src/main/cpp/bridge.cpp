@@ -29,12 +29,13 @@ struct Session {
     Boot config;
     Disk disk;
     std::unique_ptr<Image> blank, rd;
+    std::unique_ptr<File> raw;
     std::unique_ptr<Disk> destination;
     Machine vm;
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
-                     const std::string& cmd, int width, int height, bool screenFirst, int bits)
-        : base(dir + "/base"), config(inspect(base, bits)),
+                     const std::string& cmd, int width, int height, bool screenFirst, int target)
+        : base(dir + "/base"), config(inspect(base, target)),
           disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux())
                              ? dir + "/system.delta"
                              : ""),
@@ -45,7 +46,12 @@ struct Session {
                 std::fclose(f);
             return f != nullptr;
         };
-        if (fileExists(dir + "/target")) {
+        if (fileExists(dir + "/target.raw")) {
+            if (fileExists(dir + "/target") || fileExists(dir + "/target.delta"))
+                throw Error("检测到冲突的虚拟硬盘");
+            raw = std::make_unique<File>(dir + "/target.raw", "r+b");
+            destination = std::make_unique<Disk>(Disk::PrivateBlank{*raw});
+        } else if (fileExists(dir + "/target")) {
             blank = std::make_unique<Image>(dir + "/target");
             destination = std::make_unique<Disk>(*blank, dir + "/target.delta");
         }
@@ -100,10 +106,10 @@ JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstr
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_open(JNIEnv* e, jclass, jstring dir, jint memory,
                                                     jboolean hard, jboolean externalInitrd, jstring cmd,
                                                     jint width, jint height, jboolean screenFirst,
-                                                    jint bits) {
+                                                    jint target) {
     try {
         return reinterpret_cast<jlong>(new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd),
-                                                   width, height, screenFirst, bits));
+                                                   width, height, screenFirst, target));
     } catch (const std::bad_alloc&) {
         fail(e, "内存不足，请选择较小的虚拟内存");
     } catch (const std::exception& x) {

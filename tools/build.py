@@ -57,6 +57,27 @@ def generate_guest(ndk):
     header = (BUILD / "lab64.img").read_bytes()
     if not 4096 <= len(header) <= 8192 or header[0x202:0x206] != b"HdrS":
         raise ValueError("Invalid Layer Lab 64 image")
+    run(
+        tool / ("clang" + EXE),
+        "--target=aarch64-none-elf",
+        "-c",
+        "guest/labarm.S",
+        "-o",
+        "build/labarm.o",
+    )
+    run(
+        tool / ("ld.lld" + EXE),
+        "-m",
+        "aarch64elf",
+        "-Ttext=0x40200000",
+        "--oformat=binary",
+        "build/labarm.o",
+        "-o",
+        "build/labarm.img",
+    )
+    arm = (BUILD / "labarm.img").read_bytes()
+    if len(arm) != 4096 or arm[56:60] != b"ARM\x64":
+        raise ValueError("Invalid Layer Lab ARM64 image")
 
 
 def engine(ndk, abi):
@@ -177,6 +198,7 @@ def main():
             z.write(tmp / "classes.dex", "classes.dex", zipfile.ZIP_DEFLATED)
             z.write(BUILD / "lab.bin", "assets/lab.bin", zipfile.ZIP_DEFLATED)
             z.write(BUILD / "lab64.img", "assets/lab64.bin", zipfile.ZIP_DEFLATED)
+            z.write(BUILD / "labarm.img", "assets/labarm.bin", zipfile.ZIP_DEFLATED)
             z.write(ROOT / "LICENSE", "assets/LICENSE", zipfile.ZIP_DEFLATED)
             z.write(
                 ndk / "toolchains/llvm/prebuilt" / HOST / "NOTICE",

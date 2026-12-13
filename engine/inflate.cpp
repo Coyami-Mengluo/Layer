@@ -1,22 +1,25 @@
 #include "media.h"
 #include <algorithm>
 #include <array>
+#include <span>
 
 namespace layer {
 namespace {
 // RFC 1951, raw DEFLATE. The container supplies the input bounds and the exact
 // output size. Never grow an output buffer based on a code in the bitstream.
 [[noreturn]] void invalid() {
-    throw Error("损坏的 QCOW2 压缩簇");
+    throw Error("损坏的 DEFLATE 数据");
 }
 
 class Bits {
-    const Bytes& bytes;
+    std::span<const u8> bytes;
     size_t pos = 0;
     u32 pending = 0, count = 0;
 
   public:
-    explicit Bits(const Bytes& data) : bytes(data) {}
+    explicit Bits(std::span<const u8> data) : bytes(data) {}
+
+    size_t consumed() const { return pos; }
 
     u32 take(unsigned n) {
         while (count < n) {
@@ -130,10 +133,11 @@ void dynamic(Bits& bits, Codebook& literals, Codebook& offsets) {
     literals.build(tree.data(), lit);
     offsets.build(tree.data() + lit, dist);
 }
-} // namespace
 
-Bytes inflateCluster(const Bytes& src, size_t size) {
-    if (size > 2 * 1024 * 1024 || !size)
+enum class Mode { Cluster, Exact, Prefix };
+
+Bytes inflate(std::span<const u8> src, size_t size, Mode mode) {
+    if (!size)
         invalid();
     Bits bits(src);
     Bytes dst(size);
@@ -147,10 +151,17 @@ Bytes inflateCluster(const Bytes& src, size_t size) {
         if (!type) {
             bits.align();
             unsigned n = bits.take(16);
-            if ((n ^ bits.take(16)) != 65535 || n > size - filled)
+            if ((n ^ bits.take(16)) != 65535)
                 invalid();
+            if (n > size - filled) {
+                if (mode != Mode::Prefix)
+                    invalid();
+                n = unsigned(size - filled);
+            }
             for (unsigned i = 0; i < n; i++)
                 dst[filled++] = u8(bits.take(8));
+            if (mode == Mode::Prefix && filled == size)
+                return dst;
             continue;
         }
         Codebook literals, offsets;
@@ -159,6 +170,8 @@ Bytes inflateCluster(const Bytes& src, size_t size) {
         else
             dynamic(bits, literals, offsets);
         for (;;) {
+            if (mode == Mode::Prefix && filled == size)
+                return dst;
             unsigned code = literals.read(bits);
             if (code == 256)
                 break;
@@ -177,16 +190,112 @@ Bytes inflateCluster(const Bytes& src, size_t size) {
                 invalid();
             unsigned extra = d < 4 ? 0 : d / 2 - 1;
             unsigned distance = d < 4 ? d + 1 : (((2 + (d & 1)) << extra) + 1 + bits.take(extra));
-            if (!distance || distance > filled || length > size - filled)
+            if (!distance || distance > filled)
                 invalid();
+            if (length > size - filled) {
+                if (mode != Mode::Prefix)
+                    invalid();
+                length = unsigned(size - filled);
+            }
             for (unsigned i = 0; i < length; i++) {
                 dst[filled] = dst[filled - distance];
                 ++filled;
             }
         }
     } while (!last);
-    if (filled != size)
+    if (filled != size || (mode == Mode::Exact && bits.consumed() != src.size()))
         invalid();
     return dst;
+}
+} // namespace
+
+Bytes inflateCluster(const Bytes& src, size_t size) {
+    if (size > 2 * 1024 * 1024)
+        invalid();
+    return inflate(src, size, Mode::Cluster);
+}
+
+u32 crc32(const u8* data, size_t size) {
+    static const auto table = []() {
+        std::array<u32, 256> t{};
+        for (unsigned n = 0; n < t.size(); n++) {
+            u32 value = n;
+            for (int k = 0; k < 8; k++)
+                value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
+            t[n] = value;
+        }
+        return t;
+    }();
+    u32 crc = ~0u;
+    for (size_t i = 0; i < size; i++)
+        crc = (crc >> 8) ^ table[(crc ^ data[i]) & 255];
+    return ~crc;
+}
+
+namespace {
+size_t gzipStart(const u8* p, size_t end) {
+    if (end < 10)
+        invalid();
+    u8 flags = p[3];
+    if (le16(p) != 0x8b1f || p[2] != 8 || (flags & 0xe0))
+        invalid();
+    size_t pos = 10;
+    if (flags & 4) {
+        if (end - pos < 2)
+            invalid();
+        pos += 2 + le16(p + pos);
+    }
+    for (unsigned flag : {8u, 16u})
+        if (flags & flag) {
+            while (pos < end && p[pos])
+                ++pos;
+            ++pos;
+        }
+    if (flags & 2) {
+        if (pos > end || end - pos < 2 || u16(crc32(p, pos)) != le16(p + pos))
+            invalid();
+        pos += 2;
+    }
+    if (pos >= end)
+        invalid();
+    return pos;
+}
+} // namespace
+
+// Inspect only the first 64 output bytes of a small, bounded prefix. A gzip
+// magic number alone also matches initrds. A full CRC check follows at boot.
+bool gzipArmPrefix(const u8* data, size_t size) {
+    try {
+        const size_t pos = gzipStart(data, size);
+        auto h = inflate({data + pos, size - pos}, 64, Mode::Prefix);
+        return le32(h.data() + 56) == 0x644d5241;
+    } catch (const Error&) {
+        return false;
+    }
+}
+
+// Accept Image.gz directly or inside an EFI zboot wrapper. Never execute EFI.
+Bytes inflateKernel(const Bytes& file) {
+    if (file.size() < 19 || file.size() > (128u << 20))
+        invalid();
+    auto* p = file.data();
+    size_t length = file.size();
+    if (le16(p) != 0x8b1f) {
+        if (file.size() < 64 || le32(p + 4) != 0x676d697a || le32(p + 24) != 0x70697a67)
+            throw Error("需要 gzip 格式的内核");
+        u32 start = le32(p + 8);
+        length = le32(p + 12);
+        if (start < 64 || start > file.size() || length < 19 || length > file.size() - start)
+            throw Error("zboot 数据不完整");
+        p += start;
+    }
+    size_t end = length - 8, pos = gzipStart(p, end);
+    u32 bytes = le32(p + end + 4);
+    if (bytes < 4096 || bytes > 128 * 1024 * 1024)
+        throw Error("ARM64 解压大小无效");
+    Bytes data = inflate({p + pos, end - pos}, bytes, Mode::Exact);
+    if (crc32(data.data(), data.size()) != le32(p + end))
+        throw Error("ARM64 内核校验失败");
+    return data;
 }
 } // namespace layer

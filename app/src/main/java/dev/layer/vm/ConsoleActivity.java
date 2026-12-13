@@ -46,7 +46,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         sky.setVisibility(View.GONE);
         canvas.setBackgroundColor(0xff03060d);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        display = new ConsoleView(this, this);
+        display = new ConsoleView(this, this, guest.lab64);
         serialInput = guest.direct();
         restoring = guest.sleeping();
         screenRequested = guest.hasDisplay()
@@ -388,15 +388,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             if (mem.availMem - mem.threshold < ((long) guest.ram << 20) + 12L * w * h)
                 throw new IOException("可用内存不足，请调低虚拟机内存");
             String args = guest.fromDisk && guest.bootMode() == 0 ? "" : guest.params;
-            handle =
-                    Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk, guest.externalInitrd,
-                            args, w, h, guest.output == Guest.SCREEN, guest.dual ? guest.bits : 0);
+            handle = Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk,
+                    guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN, guest.target());
             int[] video = w > 0 ? new int[w * h] : null;
             boolean seenScreen = false;
             serialInput = Core.display(handle) == 1;
             Pacer pacer = new Pacer(guest.maxMips);
             int batch = pacer.batch(serialInput);
-            Terminal serial = new Terminal();
+            Terminal serial = new Terminal(guest.columns);
             boolean restored = guest.sleeping();
             if (restored) {
                 int bits = Hibernation.load(guest, handle, serial);

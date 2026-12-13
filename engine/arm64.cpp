@@ -1,0 +1,331 @@
+#include "arm64.h"
+#include "vm.h"
+#include <algorithm>
+#include <cstdio>
+#include <sstream>
+
+namespace layer {
+std::string Arm64::status() const {
+    std::ostringstream out;
+    out << std::hex << "A64 PC=" << here << " op=" << last << " PSTATE=" << ps << " elr=" << elr
+        << " esr=" << esr << " far=" << far << " SP=" << regsp(31) << " LR=" << x[30];
+    for (unsigned i = 0; i < 31; i++)
+        out << " x" << std::dec << i << "=" << std::hex << x[i];
+    return out.str();
+}
+
+void Arm64::unsupported(const char* reason) const {
+    std::ostringstream s;
+    s << "ARM64 · " << reason << " @ " << std::hex << here << " (" << last << ")";
+    throw Error(s.str());
+}
+
+void Arm64::flags(u64 a, u64 b, u64 result, bool wide) {
+    u64 bit = wide ? 1ULL << 63 : 1ULL << 31;
+    ps = (ps & ~NZCV) | ((result & bit) ? N : 0) | ((wide ? result : u32(result)) ? 0 : Z) |
+         ((((a & b) | ((a | b) & ~result)) & bit) ? C : 0) | (((~(a ^ b) & (a ^ result)) & bit) ? V : 0);
+}
+
+bool Arm64::cond(unsigned c) const {
+    bool n = ps & N, z = ps & Z, carry = ps & C, v = ps & V, valid;
+    switch (c >> 1) {
+        case 0:
+            valid = z;
+            break;
+        case 1:
+            valid = carry;
+            break;
+        case 2:
+            valid = n;
+            break;
+        case 3:
+            valid = v;
+            break;
+        case 4:
+            valid = carry && !z;
+            break;
+        case 5:
+            valid = n == v;
+            break;
+        case 6:
+            valid = n == v && !z;
+            break;
+        default:
+            return true;
+    }
+    return valid != bool(c & 1);
+}
+
+void Arm64::step(u32 i) {
+    unsigned d = i & 31, n = (i >> 5) & 31, rm = (i >> 16) & 31, ra = (i >> 10) & 31,
+             cls = (i >> 25) & 15;
+    bool wide = i >> 31, sub = i & (1u << 30), update = i & (1u << 29);
+    unsigned width = wide ? 64 : 32, opcode = (i >> 29) & 3;
+    auto reg = [&](unsigned r) { return wide ? get(r) : u32(get(r)); };
+    auto shift = [&](u64 v, unsigned kind, unsigned amount) -> u64 {
+        amount &= width - 1;
+        switch (kind) {
+            case 0:
+                return v << amount;
+            case 1:
+                return v >> amount;
+            case 2:
+                return wide ? u64(i64(v) >> amount) : u32(i32(v) >> amount);
+            default:
+                return wide ? std::rotr(v, int(amount)) : std::rotr(u32(v), int(amount));
+        }
+    };
+    auto arithmetic = [&](u64 a, u64 b, bool carry, bool useSp) {
+        if (sub)
+            b = ~b;
+        u64 result = a + b + carry;
+        if (update)
+            flags(a, b, result, wide);
+        if (useSp && !update)
+            setsp(d, result, wide);
+        else
+            set(d, result, wide);
+    };
+    auto logical = [&](u64 b, bool useSp) {
+        u64 a = reg(n);
+        u64 result = opcode == 1 ? (a | b) : opcode == 2 ? (a ^ b) : (a & b);
+        if (opcode == 3)
+            ps = (ps & ~NZCV) | ((result & (1ULL << (width - 1))) ? N : 0) |
+                 ((result & mask(width)) ? 0 : Z);
+        if (useSp && opcode != 3)
+            setsp(d, result, wide);
+        else
+            set(d, result, wide);
+    };
+    if ((cls & 5) == 4) {
+        memory(i);
+        return;
+    }
+    if ((cls & 5) == 5 && cls != 5 && cls != 13) {
+        vector(i);
+        return;
+    }
+    if (cls == 10 || cls == 11) {
+        if ((i & 0x7c000000) == 0x14000000) {
+            if (wide)
+                x[30] = pc;
+            pc = here + sign(i, 26) * 4;
+        } else if ((i & 0xff000000) == 0x54000000) {
+            if (cond(i & 15))
+                pc = here + sign(i >> 5, 19) * 4;
+        } else if ((i & 0x7e000000) == 0x34000000) {
+            if (bool(reg(d)) == bool(i & (1 << 24)))
+                pc = here + sign(i >> 5, 19) * 4;
+        } else if ((i & 0x7e000000) == 0x36000000) {
+            unsigned bit = (wide ? 32 : 0) | ((i >> 19) & 31);
+            if (bool(get(d) & (1ULL << bit)) == bool(i & (1 << 24)))
+                pc = here + sign(i >> 5, 14) * 4;
+        } else if ((i & 0xff9ffc1f) == 0xd61f0000) {
+            auto dest = get(n);
+            if (((i >> 21) & 3) == 1)
+                x[30] = pc;
+            pc = dest;
+        } else
+            system(i);
+        return;
+    }
+    if (cls == 8 || cls == 9) {
+        unsigned s = (i >> 10) & 63, r = (i >> 16) & 63;
+        switch ((i >> 23) & 7) {
+            case 0:
+            case 1: {
+                i64 off = sign((((i >> 5) & 0x7ffff) << 2) | opcode, 21);
+                set(d, wide ? (here & pageMask) + off * 4096 : here + off);
+                break;
+            }
+            case 2:
+                arithmetic(regsp(n), u64((i >> 10) & 4095) << ((i & (1 << 22)) ? 12 : 0), sub, true);
+                break;
+            case 4: {
+                unsigned val = ((i >> 16) & 64) | (~s & 63);
+                if (val < 2)
+                    unsupported("logical mask");
+                unsigned bits = 1u << (31 - std::countl_zero(val));
+                r &= bits - 1;
+                u64 pat = mask((s & (bits - 1)) + 1);
+                for (unsigned k = bits; k < width; k *= 2)
+                    pat |= pat << k;
+                logical(shift(pat, 3, r), true);
+                break;
+            }
+            case 5: {
+                unsigned amt = ((i >> 21) & 3) * 16;
+                u64 val = u64((i >> 5) & 65535) << amt;
+                if (opcode == 0)
+                    val = ~val;
+                else if (opcode == 3)
+                    val |= get(d) & ~(65535ULL << amt);
+                set(d, val, wide);
+                break;
+            }
+            case 6: {
+                if (r >= width || s >= width)
+                    unsupported("bitfield");
+                unsigned pos = r <= s ? 0 : width - r;
+                unsigned len = r <= s ? s - r + 1 : s + 1;
+                u64 part = (reg(n) >> (r <= s ? r : 0)) & mask(len);
+                u64 value = (opcode == 0 ? u64(sign(part, len)) : part) << pos;
+                if (opcode == 1)
+                    value |= get(d) & ~(mask(len) << pos);
+                set(d, value, wide);
+                break;
+            }
+            case 7:
+                if (s >= width)
+                    unsupported("extract");
+                set(d, (reg(rm) >> s) | (s ? reg(n) << (width - s) : 0), wide);
+                break;
+            default:
+                unsupported("data immediate");
+        }
+        return;
+    }
+    if (cls == 5) {
+        unsigned amount = (i >> 10) & 63, kind = (i >> 22) & 3;
+        if (!(i & (1 << 24))) {
+            u64 b = shift(reg(rm), kind, amount);
+            logical((i & (1 << 21)) ? ~b : b, false);
+        } else if (i & (1 << 21)) {
+            unsigned bits = 8 << ((i >> 13) & 3);
+            u64 value = (i & (1 << 15)) ? u64(sign(get(rm), bits)) : get(rm) & mask(bits);
+            arithmetic(regsp(n), value << ((i >> 10) & 7), sub, true);
+        } else
+            arithmetic(reg(n), shift(reg(rm), kind, amount), sub, false);
+        return;
+    }
+    if (cls == 13) {
+        u64 a = reg(n), b = reg(rm);
+        unsigned c = (i >> 12) & 15;
+        unsigned kind = (i >> 21) & 7;
+        if (i & (1 << 24)) {
+            u64 p;
+            switch (kind) {
+                case 0:
+                    p = a * b;
+                    break;
+                case 1:
+                    p = u64(i64(i32(a)) * i32(b));
+                    break;
+                case 2:
+                    set(d, u64((__int128(i64(a)) * i64(b)) >> 64));
+                    return;
+                case 5:
+                    p = u64(u32(a)) * u32(b);
+                    break;
+                case 6:
+                    set(d, u64((static_cast<unsigned __int128>(a) * b) >> 64));
+                    return;
+                default:
+                    unsupported("multiply");
+            }
+            set(d, (i & (1 << 15)) ? reg(ra) - p : reg(ra) + p, wide);
+            return;
+        }
+        switch (kind) {
+            case 0:
+                arithmetic(a, b, ps & C, false);
+                return;
+            case 2:
+                if (cond(c)) {
+                    if (i & (1 << 11))
+                        b = rm;
+                    if (sub)
+                        b = ~b;
+                    flags(a, b, a + b + sub, wide);
+                } else
+                    ps = (ps & ~NZCV) | (d << 28);
+                return;
+            case 4:
+                set(d, cond(c) ? a : ((sub ? ~b : b) + ((i >> 10) & 1)), wide);
+                return;
+            case 6: {
+                unsigned k = (i >> 10) & 63;
+                if (!sub) {
+                    if (k == 2)
+                        set(d, b ? a / b : 0, wide);
+                    else if (k == 3) {
+                        i64 left = sign(a, width), right = sign(b, width);
+                        set(d, right == 0 ? 0 : right == -1 ? 0ULL - left : u64(left / right), wide);
+                    } else if (k >= 8 && k <= 11)
+                        set(d, shift(a, k - 8, unsigned(b)), wide);
+                    else
+                        unsupported("two source");
+                } else {
+                    u64 v = 0;
+                    switch (k) {
+                        case 0:
+                            for (unsigned j = 0; j < width; j++)
+                                v = (v << 1) | ((a >> j) & 1);
+                            break;
+                        case 1:
+                            v = ((a & 0xff00ff00ff00ff00ULL) >> 8) | ((a & 0x00ff00ff00ff00ffULL) << 8);
+                            break;
+                        case 2:
+                            v = __builtin_bswap32(u32(a)) | (u64(__builtin_bswap32(u32(a >> 32))) << 32);
+                            break;
+                        case 3:
+                            v = __builtin_bswap64(a);
+                            break;
+                        case 4:
+                            v = wide ? std::countl_zero(a) : std::countl_zero(u32(a));
+                            break;
+                        case 5:
+                            if (a & (1ULL << (width - 1)))
+                                a = ~a;
+                            v = (wide ? std::countl_zero(a) : std::countl_zero(u32(a))) - 1;
+                            break;
+                        default:
+                            unsupported("one source");
+                    }
+                    set(d, v, wide);
+                }
+                return;
+            }
+        }
+    }
+    unsupported("instruction");
+}
+
+void Arm64::run(unsigned budget) {
+    m.idleTicks = 0;
+    m.halted = false;
+    nextIrq = 0;
+    u64 codeKey = 0;
+    u32 codeEpoch = 0, codeOffset = 0;
+    try {
+        while (budget-- && !m.stopped && !m.halted) {
+            if (!(ps & 128) && m.ticks >= nextIrq)
+                checkIrq();
+            m.ticks++;
+            ++m.steps;
+            here = pc;
+            try {
+                // Reuse only the checked page offset. Re-read the opcode from RAM
+                // even when the guest modifies code. Include EL and alignment.
+                u64 key = (pc & (pageMask | 3)) | (ps & 4);
+                if (codeKey != key || codeEpoch != epoch) {
+                    codeOffset = codePage(pc);
+                    codeEpoch = epoch;
+                    codeKey = key;
+                }
+                last = le32(m.ram.data() + codeOffset + (pc & 4095));
+                pc += 4;
+                if (trace)
+                    std::fprintf(stderr, "%llu %016llx %08x %016llx %016llx %016llx %08x\n",
+                                 (unsigned long long)m.steps, (unsigned long long)here, last,
+                                 (unsigned long long)x[0], (unsigned long long)x[1],
+                                 (unsigned long long)x[2], ps);
+                step(last);
+            } catch (const Trap&) {}
+        }
+    } catch (const Error& e) {
+        m.error = e.what();
+        m.stopped = true;
+    }
+}
+} // namespace layer

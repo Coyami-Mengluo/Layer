@@ -433,6 +433,14 @@ abstract class Ui extends Activity {
                             line(c, 5 + i * 3.5f, y, 5.2f + i * 3.5f, y);
                     line(c, 8, 15.4f, 16, 15.4f);
                     break;
+                case "handset":
+                    c.drawRoundRect(5.5f, 2, 18.5f, 22, 3, 3, p);
+                    line(c, 10, 18.7f, 14, 18.7f);
+                    break;
+                case "mountain":
+                    path(c, 2, 19, 9, 5, 16.5f, 19, 2, 19);
+                    path(c, 12.6f, 11.7f, 16, 7.5f, 22, 19, 16, 19);
+                    break;
                 case "terminal":
                     path(c, 5, 6, 11, 12, 5, 18);
                     line(c, 12, 18, 20, 18);

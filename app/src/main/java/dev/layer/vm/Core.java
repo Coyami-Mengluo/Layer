@@ -1,14 +1,14 @@
 package dev.layer.vm;
 import java.io.IOException;
 
-/** Entry points into Layer's own x86 interpreter. Handles stay on the VM thread. */
+/** Handles for the Layer interpreters stay on the VM thread. */
 final class Core {
     static {
         System.loadLibrary("layer");
     }
     static native String inspect(String file) throws IOException;
     static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command,
-            int width, int height, boolean screenFirst, int bits) throws IOException;
+            int width, int height, boolean screenFirst, int target) throws IOException;
     static native void close(long handle);
     static native void sync(long handle) throws IOException;
     static native void save(long handle, String path, byte[] identity, byte[] console, long allowance)

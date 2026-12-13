@@ -28,10 +28,12 @@ struct DecodeTest {
         const u8 ops[] = {0x00, 0x01, 0x02, 0x03, 0x09, 0x10, 0x13, 0x18, 0x1b, 0x20, 0x23, 0x29, 0x31,
                           0x38, 0x3b, 0x50, 0x54, 0x58, 0x5c, 0x75, 0x7e, 0x80, 0x81, 0x83, 0x84, 0x85,
                           0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0xb9, 0xc0, 0xc1, 0xc3, 0xd0, 0xd1, 0xd2,
-                          0xd3, 0xe8, 0xe9, 0xeb, 0xf6, 0xf7, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f};
-        const u8 ext[] = {0x1f, 0x85, 0xb6, 0xb7, 0xbe, 0xbf};
+                          0xd3, 0xe8, 0xe9, 0xeb, 0xf6, 0xf7, 0x63, 0xc6, 0xc7, 0xa9, 0xa8, 0x05, 0x3c,
+                          0xb4, 0x3d, 0x34, 0x2d, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f};
+        const u8 ext[] = {0x1f, 0x85, 0xb6, 0xb7, 0xbe, 0xbf, 0x41, 0x44, 0x4c};
         unsigned checked = 0;
-        for (unsigned round = 0; round < 250000; ++round) {
+        for (unsigned round = 0; round < 500000; ++round) {
+            ref.compat32 = trial.compat32 = round & 1;
             const u32 addr = 0x10400 + (round & 15);
             auto* p = main.ram.data() + addr;
             put64(p, random());
@@ -65,20 +67,29 @@ struct DecodeTest {
                     throw std::runtime_error("decoder mismatch at round " + std::to_string(round) +
                                              " op " + std::to_string(op));
             }
-            if ((round & 1023) == 0 || round == 249999)
+            if ((round & 1023) == 0 || round == 499999)
                 if (std::memcmp(main.ram.data(), fast.ram.data(), main.ram.size()))
                     throw std::runtime_error("decoder memory mismatch " + std::to_string(round));
         }
+        // These identical bytes start with REX.W in long mode and DEC EAX
+        // in compatibility mode. No write to the page between the two runs.
+        trial.compat32 = false;
+        trial.ip = 0x10400;
+        put64(fast.ram.data() + trial.ip, 0xd88948);
+        trial.q[3] = 1234;
+        if (!trial.cached() || trial.q[0] != 1234 || trial.ip != 0x10403)
+            throw std::runtime_error("long mode REX");
+        trial.ip = 0x10400;
         trial.compat32 = true;
-        if (trial.cached())
+        if (!trial.cached() || trial.q[0] != 1233 || trial.ip != 0x10401)
             throw std::runtime_error("compatibility mode reused long decode");
         trial.compat32 = false;
         trial.ip = 0x10ffe;
         if (trial.cached())
             throw std::runtime_error("instruction at page boundary");
-        if (checked < 140000)
+        if (checked < 330000)
             throw std::runtime_error("insufficient coverage");
-        std::cout << checked << " paired x86-64 instruction checks OK\n";
+        std::cout << checked << " paired x86-64 and compatibility-mode instruction checks OK\n";
     }
 };
 } // namespace layer
@@ -123,6 +134,32 @@ void bootLab(const std::string& name) {
     vm.type("\033");
     vm.run(100000);
     require(vm.stopped && vm.error.empty(), "clean poweroff");
+}
+
+void checkPrivateTarget() {
+    const Bytes mark = {0x51, 0x46, 0x49, 0xfb, 0x7f, 0x80};
+    {
+        File blank("test.raw", "w+b");
+        bad([&] { Disk disk(Disk::PrivateBlank{blank}); }, "no zero-length target");
+        Bytes zeros(8192, 0);
+        blank.write(0, zeros.data(), zeros.size());
+        Disk disk(Disk::PrivateBlank{blank});
+        require(disk.size() == 8192 && disk.writable(), "sparse target geometry");
+        disk.write(0, mark.data(), mark.size());
+        disk.write(4093, mark.data(), mark.size());
+        disk.write(8191, mark.data(), 1);
+        bad([&] { disk.write(8191, mark.data(), 2); }, "private disk end");
+        bad([&] { disk.read(UINT64_MAX, zeros.data(), 2); }, "private disk overflow");
+        disk.sync();
+    }
+    File reopened("test.raw", "r+b");
+    Disk d(Disk::PrivateBlank{reopened});
+    Bytes bytes(8192);
+    d.read(0, bytes.data(), bytes.size());
+    require(std::equal(mark.begin(), mark.end(), bytes.begin()) &&
+                    std::equal(mark.begin(), mark.end(), bytes.begin() + 4093) &&
+                    bytes.back() == mark.front() && d.size() == 8192,
+            "persistent raw target ignores guest file signature");
 }
 
 void checkOverlay() {
@@ -597,15 +634,224 @@ void checkLong() {
     require(legacy.halted && legacy.serial == "LAYER32 OK", "32-bit register and SIMD checks");
 }
 
+void checkArmInput() {
+    for (bool keyboard : {true, false}) {
+        VirtInput t;
+        Bytes mem(8192);
+        const u32 base = Arm64::base;
+        t.attachMmio(keyboard, base);
+        auto write = [&](u32 a, u32 v) { t.mmioWrite(a, 4, v, mem); };
+        auto read = [&](u32 a) { return t.mmioRead(a, 4); };
+        require(read(0) == 0x74726976 && read(4) == 2 && read(8) == 18, "MMIO input identification");
+        t.mmioWrite(0x100, 1, 0x11, mem);
+        t.mmioWrite(0x101, 1, 1, mem);
+        require(t.mmioRead(0x102, 1) == (keyboard ? 16 : 42), "separate input capabilities");
+        auto setup = [&](u32 start) {
+            write(0x70, 0);
+            write(0x70, 3);
+            write(0x14, 1);
+            write(0x24, 1);
+            write(0x20, 1);
+            write(0x70, 11);
+            write(0x30, 0);
+            require(read(0x10) == 1 && read(0x34) == 64, "MMIO version and ring capacity");
+            write(0x38, 8);
+            write(0x80, start);
+            write(0x90, base + 2048);
+            write(0xa0, base + 3072);
+            write(0x44, 1);
+            write(0x70, 15);
+            require(t.active(), "MMIO input ready");
+            for (unsigned i = 0; i < 8; i++) {
+                auto* d = mem.data() + 1024 + 16 * i;
+                put64(d, base + 4096 + i * 8);
+                put32(d + 8, 8);
+                put16(d + 12, 2);
+                put16(mem.data() + 2052 + 2 * i, i);
+            }
+            put16(mem.data() + 2050, 8);
+        };
+        auto press = [&](bool down) {
+            if (keyboard)
+                t.key(0x148, down, mem);
+            else
+                t.contact(810, 690, down, mem);
+        };
+        setup(base + 1024);
+        press(true);
+        press(false);
+        auto* report = mem.data() + 4096;
+        require(read(0x60) == 1 && read(0x60) == 1, "MMIO interrupt is level-triggered");
+        require(le16(report) == 1 && le16(report + 2) == (keyboard ? 103 : 0x14a) &&
+                        le32(report + 4) == 1,
+                "MMIO press");
+        require(le32(report + (keyboard ? 16 : 32) + 4) == 0 &&
+                        le16(mem.data() + 3074) == (keyboard ? 4 : 8),
+                "MMIO release");
+        if (!keyboard)
+            require(le32(report + 12) == 810 && le32(report + 20) == 690, "MMIO coordinates");
+        write(0x64, 1);
+        require(!read(0x60), "MMIO input ack");
+        if (keyboard) {
+            // Empty the ring, then paste 1000 shifted characters with the
+            // guest stopped. Each character needs 4 EV_KEY/SYN pairs.
+            t.key(30, true, mem);
+            t.key(30, false, mem);
+            require(le16(mem.data() + 3074) == 8, "driver owns keyboard ring");
+            for (int n = 0; n < 1000; ++n) {
+                t.key(42, true, mem);
+                t.key(12 + n % 2, true, mem);
+                t.key(12 + n % 2, false, mem);
+                t.key(42, false, mem);
+            }
+            for (int n = 0; n < 1000; ++n) {
+                const u16 end = u16(16 + 8 * n);
+                put16(mem.data() + 2050, end);
+                write(0x50, 0);
+                require(le16(mem.data() + 3074) == end, "keyboard backlog drained without loss");
+                for (int i = 0; i < 4; ++i) {
+                    const auto* ev = report + 16 * i;
+                    require(le16(ev) == 1 && le16(ev + 2) == (i == 0 || i == 3 ? 42 : 12 + n % 2) &&
+                                    le32(ev + 4) == unsigned(i < 2) && !le64(ev + 8),
+                            "preserve modifier and key transitions across refills");
+                }
+            }
+        }
+        setup(base - 16);
+        press(true);
+        require(!t.active() && (read(0x70) & 64), "MMIO below RAM rejected");
+        setup(base + 1024);
+        put64(mem.data() + 1024, UINT64_MAX);
+        press(true);
+        require(!t.active(), "MMIO overflow rejected");
+    }
+}
+
+void checkArm() {
+    checkArmInput();
+    {
+        Image check("armcheck.img");
+        Disk disk(check);
+        auto cpu = std::make_unique<Machine>(64);
+        cpu->display.configure(640, 480);
+        cpu->boot(check, disk, inspect(check));
+        cpu->run(170);
+        require(!cpu->stopped && cpu->ticks > 0 && cpu->ticks < Arm64::hz,
+                "ARM64 guest state before RTC alarm");
+        cpu->saveState("arm-video.lyr", Bytes(32, 5), {});
+        cpu.reset();
+        auto copy = std::make_unique<Machine>(64);
+        copy->display.configure(640, 480);
+        copy->boot(check, disk, inspect(check));
+        copy->loadState("arm-video.lyr", Bytes(32, 5));
+        copy->run(800);
+        require(copy->stopped && copy->error.empty() && copy->serial == "OK",
+                "ARM64 SIMD, RTC, GIC timer, atomics, MMU, EL0 faults, ERET and SVC");
+        require(copy->display.read(Display::base + 4093, 8) == 0x1122334455667788ULL,
+                "ARM64 unaligned framebuffer and resume");
+    }
+    const Bytes identity(32, 0xa7);
+    for (auto file : {"labarm.img", "arm-zboot.iso", "arm-disk.qcow2", "Image.gz", "arm-gzip.iso",
+                      "arm-gzip.qcow2"}) {
+        Image image(file);
+        auto config = inspect(image);
+        require(config.kind == Boot::Kernel && config.arm64 && config.longKernel &&
+                        config.choices == Boot::Aarch64 && config.description().ends_with("\n4\n4\n0\n0"),
+                std::string("ARM64 media detection in ") + file);
+        require(config.compressedArm ==
+                        (std::string(file) != "labarm.img" && std::string(file) != "arm-disk.qcow2"),
+                "raw and compressed ARM64");
+        Disk disk(image);
+        auto first = std::make_unique<Machine>(93);
+        first->cooperative = true;
+        first->boot(image, disk, config);
+        first->run(10000);
+        require(first->halted && !first->stopped &&
+                        first->serial.find("EL1  /  93 MiB") != std::string::npos,
+                "ARM64 FDT and WFI on PL011");
+        first->type("add 429496");
+        first->run(10000);
+        first->type("7296 1\r");
+        first->saveState("arm.lyr", identity, Bytes{4, 8});
+        const u64 savedSteps = first->steps;
+        first.reset();
+        auto second = std::make_unique<Machine>(93);
+        second->cooperative = true;
+        second->boot(image, disk, config);
+        require(second->loadState("arm.lyr", identity) == Bytes{4, 8} && savedSteps == second->steps,
+                "ARM64 checkpoint");
+        second->type("add 18446744073709551615 1\recho pass\rexit\r");
+        second->run(40000);
+        require(second->stopped && second->error.empty() &&
+                        second->serial.find("\r\n4294967297\r\n") != std::string::npos &&
+                        second->serial.find("\r\n0\r\n") != std::string::npos &&
+                        second->serial.find("\r\npass\r\n") != std::string::npos,
+                "AArch64 arithmetic, input and power off");
+        Image x86("direct32.bin");
+        Disk normal(x86);
+        auto wrong = std::make_unique<Machine>(93);
+        wrong->boot(x86, normal, inspect(x86));
+        bad([&] { wrong->loadState("arm.lyr", identity); }, "cannot restore ARM64 into i686");
+    }
+    Image data("data.gz");
+    require(!inspect(data).bootable(), "generic gzip is not an ARM64 Image");
+    Image gzip("Image.gz");
+    auto stream = gzip.read(0, gzip.size());
+    require(gzipArmPrefix(stream.data(), stream.size()) && inflateKernel(stream).size() == 4096,
+            "standalone compressed Image");
+    for (size_t n = 0; n < 16; ++n)
+        require(!gzipArmPrefix(stream.data(), n), "short gzip headers");
+    stream[stream.size() - 8] ^= 1;
+    bad([&] { inflateKernel(stream); }, "reject gzip CRC mismatch after header detection");
+    stream[3] = 4;
+    put16(stream.data() + 10, UINT16_MAX);
+    require(!gzipArmPrefix(stream.data(), stream.size()), "oversized gzip extra data");
+    Image corrupt("arm-zboot.iso");
+    const auto boot = inspect(corrupt);
+    auto wrapped = corrupt.read(boot.linuxImage.start, boot.linuxImage.bytes);
+    require(inflateKernel(wrapped).size() == 4096, "gzip kernel size");
+    for (unsigned int test : {0u, 1u, 2u, 3u, 4u, 5u}) {
+        auto copy = wrapped;
+        u32 offset = le32(copy.data() + 8), size = le32(copy.data() + 12);
+        switch (test) {
+            case 0:
+                put32(copy.data() + 8, UINT32_MAX);
+                break;
+            case 1:
+                put32(copy.data() + 12, UINT32_MAX);
+                break;
+            case 2:
+                put32(copy.data() + offset + size - 4, UINT32_MAX);
+                break;
+            case 3:
+                copy[offset + size - 8] ^= 1;
+                break;
+            case 4:
+                copy[offset + 3] |= 0x80;
+                break;
+            case 5:
+                copy.resize(offset + size - 1);
+                break;
+        }
+        bad([&]() { inflateKernel(copy); }, "damaged compressed kernel");
+    }
+    for (auto name : {"arm-bad-size.img", "arm-bad-start.img", "arm-16k.img", "arm-be.img"}) {
+        Image image(name);
+        Disk disk(image);
+        Machine cpu(64);
+        bad([&] { cpu.boot(image, disk, inspect(image)); }, "invalid ARM64 placement or page size");
+    }
+}
+
 void checkDual() {
     for (auto path : {"dual.iso", "dual.qcow2", "nested.iso", "hybrid.iso"}) {
         Image img(path);
         Disk disk(img);
-        for (unsigned bits : {0u, 32u, 64u}) {
-            auto boot = inspect(img, bits);
-            const bool large = bits != 32;
-            require(boot.dual && boot.kind == Boot::Kernel && boot.longKernel == large &&
-                            boot.description().ends_with("\ndual"),
+        for (unsigned target : {Boot::Auto, Boot::I386, Boot::Amd64, Boot::Any64}) {
+            auto boot = inspect(img, target);
+            bool large = target != Boot::I386;
+            require(boot.choices == (Boot::I386 | Boot::Amd64) && boot.kind == Boot::Kernel &&
+                            boot.longKernel == large && boot.description().ends_with("\n3\n0\n0"),
                     "dual architecture header");
             auto rd = img.read(boot.initrd.start, boot.initrd.bytes);
             require(std::string(rd.begin(), rd.end()) == (large ? "rd64" : "rd32"), "paired initrd");
@@ -616,9 +862,36 @@ void checkDual() {
                     "selected kernel boot");
         }
     }
+    Image many("triple.iso");
+    for (unsigned target : {Boot::Auto, Boot::I386, Boot::Amd64, Boot::Aarch64, Boot::Any64}) {
+        auto boot = inspect(many, target);
+        unsigned selected = target == Boot::Auto || target == Boot::Any64 ? Boot::Amd64 : target;
+        require(boot.choices == 7 && boot.architecture() == selected,
+                "select one of three Linux architectures");
+        auto rd = many.read(boot.initrd.start, boot.initrd.bytes);
+        require(std::string(rd.begin(), rd.end()) == (selected == Boot::Aarch64 ? "rdarm"
+                                                      : selected == Boot::Amd64 ? "rd64"
+                                                                                : "rd32"),
+                "triple ISO initramfs pairing");
+        Machine vm(64);
+        Disk disk(many);
+        vm.boot(many, disk, boot);
+        if (boot.arm64)
+            vm.type("exit\r");
+        vm.run(50000);
+        require(boot.arm64 ? vm.stopped && vm.error.empty() &&
+                                     vm.serial.find("EL1  /  64 MiB") != std::string::npos
+                           : vm.halted && vm.serial == (boot.longKernel ? "LAYER64 OK" : "LAYER32 OK"),
+                "three guest architectures executed");
+    }
+    Image mixed("mixed.iso");
+    require(inspect(mixed).arm64 && inspect(mixed).choices == 5 && inspect(mixed, Boot::Any64).arm64 &&
+                    inspect(mixed, Boot::I386).architecture() == Boot::I386,
+            "mixed x86 and ARM default");
+    bad([&]() { inspect(mixed, Boot::Amd64); }, "no x86-64 on an ARM64 image");
     Image only("direct32.bin");
-    require(!inspect(only, 32).dual, "single architecture detection");
-    bad([&]() { inspect(only, 64); }, "reject missing architecture");
+    require(inspect(only, Boot::I386).choices == Boot::I386, "single architecture detection");
+    bad([&]() { inspect(only, Boot::Any64); }, "reject missing architecture");
     bad([&]() { inspect(only, 7); }, "reject invalid mode");
     auto reason = [](const char* name) {
         Image test(name);
@@ -720,6 +993,7 @@ int main(int argc, char** argv) {
              {"lab.img", "v2.qcow2", "v3.qcow2", "cd.iso", "cd.qcow2", "fixed.qcow2", "compressed.qcow2"})
             bootLab(file);
         std::cout << "IMG, QCOW2, El Torito, VGA and keyboard OK\n";
+        checkPrivateTarget();
         checkOverlay();
         checkVirtio();
         std::cout << "Copy-on-write and virtio-blk OK\n";
@@ -732,7 +1006,9 @@ int main(int argc, char** argv) {
         std::cout << "Suspend, restore and damaged records OK\n";
         checkInstalled();
         checkDual();
-        std::cout << "Dual Linux media and architecture detection OK\n";
+        checkArm();
+        std::cout << "ARM64 Image, gzip, FDT, arithmetic, UART and checkpoint OK\n";
+        std::cout << "Multiple architectures and Linux kernel selection OK\n";
         std::cout << "Direct x86 and x86-64 boot OK\n";
         for (int i = 1; i < argc; i++) {
             try {

@@ -5,14 +5,15 @@ namespace layer {
 // bounded parser reads at most one REX, one opcode pair, ModR/M, SIB,
 // one displacement and one immediate. Only cache lengths up to 8 bytes.
 // Decoded forms of common integer operations. The general interpreter
-// handles page boundaries, compatibility mode and uncommon encodings.
-void LongCpu::Cached::parse(const u8* ptr, u64 raw) {
+// handles page boundaries, segment prefixes and uncommon encodings.
+void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
     *this = Cached{};
     bytes = raw;
+    compat = compat32;
     const u8* p = ptr;
     u8 op = *p++;
     Pref pref;
-    if ((op & 0xf0) == 0x40) {
+    if (!compat && (op & 0xf0) == 0x40) {
         pref.rex = op;
         prefix = true;
         op = *p++;
@@ -24,7 +25,16 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw) {
         return i32(v);
     };
     u8 k = (op & 7) | pref.B();
-    if ((op & 0xf0) == 0x70) {
+    if (compat && (op & 0xf0) == 0x40) {
+        kind = IncDec;
+        a = k;
+        fn = (op & 8) ? 5 : 0;
+        width = 4;
+    } else if ((op < 0x40 && (op & 6) == 4) || (op & 0xfe) == 0xa8) {
+        kind = op < 0x40 ? Immediate : TestBits;
+        fn = op >> 3;
+        value = op & 1 ? dword() : i8(*p++);
+    } else if ((op & 0xf0) == 0x70) {
         kind = Cond;
         fn = op & 15;
         value = i8(*p++);
@@ -38,9 +48,10 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw) {
         kind = Return;
     } else if (op == 0x90 && !k) {
         kind = Nop;
-    } else if ((op & 0xf8) == 0xb8 && pref.size() == 4) {
+    } else if ((op & 0xf0) == 0xb0 && (!(op & 8) || pref.size() == 4)) {
         a = k;
-        value = dword();
+        width = (op & 8) ? 4 : 1;
+        value = (op & 8) ? dword() : *p++;
         kind = Literal;
     } else if (op == 0x0f && (*p & 0xf0) == 0x80) {
         fn = *p++ & 15;
@@ -66,7 +77,7 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw) {
                     disp = dword();
                 }
             } else if (!mod && rm == 5) {
-                b = 17; // RIP-relative
+                b = compat ? 16 : 17; // Absolute in 32-bit code, RIP-relative in 64-bit code.
                 disp = dword();
             }
             if (mod == 1)
@@ -90,27 +101,41 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw) {
             fn = (ext & 8) | (mod == 3);
         } else if (op == 0x0f && ext == 0x1f) {
             kind = Nop;
-        } else if (mod == 3) {
-            if (op < 0x40 && (op & 7) < 4) {
+        } else if (op == 0x0f && (ext & 0xf0) == 0x40) {
+            kind = MoveIf;
+            fn = ext & 15;
+            big = mod == 3;
+        } else if (op == 0x63 && !compat) {
+            kind = Extend;
+            width = 4;
+            big = pref.size();
+            fn = 8 | (mod == 3);
+        } else if (op < 0x40 && (op & 7) < 4) {
+            fn = op >> 3;
+            if (mod == 3) {
                 kind = Binary;
-                fn = op >> 3;
                 if (!(op & 2))
                     std::swap(a, b);
-            } else if (op == 0x83 || op == 0x81 || op == 0x80) {
-                kind = Immediate;
-                a = b;
-                value = op == 0x81 ? dword() : i8(*p++);
-            } else if (op == 0x84 || op == 0x85) {
-                kind = Test;
-            } else if ((op == 0xf6 || op == 0xf7) && fn == 0) {
-                kind = TestBits;
-                a = b;
-                value = op & 1 ? dword() : i8(*p++);
-            } else if ((op & 0xfc) == 0xd0 || (op & 0xfe) == 0xc0) {
-                kind = Shift;
-                a = b;
-                value = op < 0xd0 ? *p++ : op & 2 ? -1 : 1;
-            }
+            } else
+                kind = (op & 2) ? BinaryFromMem : BinaryToMem;
+        } else if (op == 0x83 || op == 0x81 || op == 0x80) {
+            kind = mod == 3 ? Immediate : ImmediateMem;
+            a = b;
+            value = op == 0x81 ? dword() : i8(*p++);
+        } else if (op == 0x84 || op == 0x85) {
+            kind = mod == 3 ? Test : TestMem;
+        } else if ((op == 0xf6 || op == 0xf7) && fn == 0) {
+            kind = mod == 3 ? TestBits : TestBitsMem;
+            a = b;
+            value = op & 1 ? dword() : i8(*p++);
+        } else if ((op & 0xfe) == 0xc6 && fn == 0) {
+            a = b;
+            value = op & 1 ? dword() : i8(*p++);
+            kind = mod == 3 ? Literal : StoreLiteral;
+        } else if (mod == 3 && ((op & 0xfc) == 0xd0 || (op & 0xfe) == 0xc0)) {
+            kind = Shift;
+            a = b;
+            value = op < 0xd0 ? *p++ : op & 2 ? -1 : 1;
         }
     }
     length = u8(p - ptr);

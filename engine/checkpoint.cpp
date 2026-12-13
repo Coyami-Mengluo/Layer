@@ -155,24 +155,44 @@ class Checkpoint {
             c.reset();
     }
 
-    void touchscreen(Tablet& t) {
+    void armState(Arm64& c) {
+        fields(c.x, c.sp, c.pc, c.here, c.ps, c.fpcr, c.fpsr, c.last);
+        for (auto& v : c.vec)
+            fields(v.lo, v.hi);
+        fields(c.vbar, c.elr, c.spsr, c.far, c.esr, c.par, c.context, c.tpidr, c.cpacr, c.mair, c.sctlr,
+               c.tcr, c.ttbr);
+        fields(c.exclusive, c.exclusiveSize, c.cntkctl);
+        for (auto& t : c.timers)
+            fields(t.ctl, t.compare);
+        for (auto& d : c.disks)
+            fields(d.desc, d.driver, d.device, d.bank, d.driverBank, d.high, d.selector, d.count,
+                   d.ready);
+        buffer(c.input, 4096);
+        fields(c.uart, c.dist, c.ctl, c.pmr, c.gicCfg, c.enable, c.pending, c.active, c.group,
+               c.priority);
+        requireState((c.ps & 15) == 0 || (c.ps & 15) == 4 || (c.ps & 15) == 5);
+        if (reading)
+            c.invalidate();
+    }
+
+    void inputState(VirtInput& t) {
         bool attached = t.present;
         fields(t.present, t.bar, t.command, t.line, t.isr, t.status, t.select, t.subselect, t.deviceBank,
                t.driverBank, t.accepted, t.current, t.pressed);
         requireState((!t.present || attached) && !(t.bar & 0xfff) && t.line >= 9 && t.line <= 11);
         for (auto& q : t.queues) {
             fields(q.desc, q.avail, q.used, q.size, q.last, q.end, q.enabled);
-            requireState(q.size && q.size <= Tablet::capacity && !(q.size & (q.size - 1)));
+            requireState(q.size && q.size <= VirtInput::capacity && !(q.size & (q.size - 1)));
         }
-        requireState(!t.queues[0].enabled || t.queues[0].size >= 4);
+        requireState(!t.queues[0].enabled || t.queues[0].size >= (t.keys ? 2 : 4));
         u16 count = u16(t.pending.size());
         field(count);
-        requireState(count <= Tablet::backlog);
+        requireState(count <= (t.keys ? VirtInput::keyBacklog : VirtInput::backlog));
         if (reading)
             t.pending.resize(count);
         for (auto& p : t.pending) {
             fields(p.x, p.y, p.down);
-            requireState(p.x <= 2047 && p.y <= 2047);
+            requireState(t.keys ? (p.x > 0 && p.x <= 111 && !p.y) : (p.x <= 2047 && p.y <= 2047));
         }
     }
 
@@ -221,9 +241,11 @@ class Checkpoint {
     void transfer(Machine& v, const Bytes& identity, Bytes& console) {
         // File starts with "LYRS", followed by a little-endian version.
         expect(u32(0x5352594c));
-        u32 version = 2;
+        // ARM v3 stores the CPU and keyboard. v4 adds the real-time clock.
+        // x86 continues to write v2. Never restore into a different CPU.
+        u32 version = v.arm ? 4 : 2;
         field(version);
-        if (version != 1 && version != 2)
+        if (v.arm ? (version != 3 && version != 4) : (version != 1 && version != 2))
             throw Error("休眠版本不兼容");
         requireState(identity.size() == 32);
         for (u8 b : identity)
@@ -255,10 +277,22 @@ class Checkpoint {
         if (v.longCpu)
             longMode(*v.longCpu);
         devices(v);
-        if (version == 2)
-            touchscreen(v.blocks.tablet);
+        if (version >= 2)
+            inputState(v.blocks.tablet);
         else
             v.blocks.tablet.attach(false);
+        if (v.arm) {
+            armState(*v.arm);
+            inputState(v.arm->keyboard);
+            Arm64& a = *v.arm;
+            if (version >= 4) {
+                fields(a.rtcLoad, a.rtcMatch, a.rtcStart, a.rtcDeadline, a.rtcEnabled);
+                requireState(a.rtcStart <= v.ticks);
+            } else {
+                a.rtcLoad = u32(v.bootTime);
+                a.scheduleAlarm(false);
+            }
+        }
         buffer(v.serial, 131072);
         buffer(console, 65536);
         field(v.display.written);

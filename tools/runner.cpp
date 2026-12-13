@@ -9,14 +9,15 @@ int main(int argc, char** argv) {
         if (argc < 2) {
             std::cerr << "layer-run IMAGE [--ram MiB] [--steps N] [--cmd TEXT] [--trace N] [--keys TEXT] "
                          "[--initrd FILE] [--delta FILE] [--blank FILE] [--disk] [--upon TEXT] [--expect "
-                         "TEXT] [--display WIDTHxHEIGHT] [--bits 32|64] [--sample INTERVAL]\n";
+                         "TEXT] [--display WIDTHxHEIGHT] [--bits 32|64] [--arch x86|x86_64|arm64] "
+                         "[--sample INTERVAL]\n";
             return 2;
         }
         u64 limit = 50000000, trace = UINT64_MAX, sample = 0;
-        unsigned mb = 128, width = 0, height = 0, bits = 0;
-        std::string keys, cmd, changes, blank, initrd;
-        std::string upon, expect, stream;
-        bool typed = false;
+        unsigned mb = 128, width = 0, height = 0, arch = Boot::Auto;
+        std::string cmd, changes, blank, initrd, expect, stream;
+        std::vector<std::string> upon, keys;
+        size_t sent = 0;
         bool fromHard = false, custom = false;
         for (int i = 2; i < argc; i++) {
             std::string opt = argv[i];
@@ -35,7 +36,21 @@ int main(int argc, char** argv) {
                 std::string mode(argv[i]);
                 if (mode != "32" && mode != "64")
                     throw Error("Expected --bits 32 or 64");
-                bits = mode == "32" ? 32 : 64;
+                if (arch)
+                    throw Error("Choose one of --arch or --bits");
+                arch = mode == "32" ? Boot::I386 : Boot::Any64;
+            } else if (opt == "--arch") {
+                if (arch)
+                    throw Error("Choose one of --arch or --bits");
+                std::string name(argv[i]);
+                if (name == "x86" || name == "i386" || name == "i686")
+                    arch = Boot::I386;
+                else if (name == "amd64" || name == "x86_64" || name == "x86-64")
+                    arch = Boot::Amd64;
+                else if (name == "arm64" || name == "aarch64")
+                    arch = Boot::Aarch64;
+                else
+                    throw Error("Expected --arch x86, x86_64 or arm64");
             } else if (opt == "--display") {
                 std::string dim(argv[i]);
                 auto sep = dim.find('x');
@@ -54,9 +69,9 @@ int main(int argc, char** argv) {
             else if (opt == "--sample")
                 sample = std::stoull(argv[i]);
             else if (opt == "--keys")
-                keys = argv[i];
+                keys.emplace_back(argv[i]);
             else if (opt == "--upon")
-                upon = argv[i];
+                upon.emplace_back(argv[i]);
             else if (opt == "--expect")
                 expect = argv[i];
             else if (opt == "--cmd") {
@@ -71,8 +86,10 @@ int main(int argc, char** argv) {
             else
                 throw Error("unknown option");
         }
+        if (upon.size() != keys.size() && !(upon.empty() && keys.size() == 1))
+            throw Error("Pair each --upon with a --keys argument");
         Image image(argv[1]);
-        Boot b = inspect(image, bits);
+        Boot b = inspect(image, arch);
         std::cerr << b.format << " " << b.detail << "\n";
         if (!b.bootable())
             return 2;
@@ -92,7 +109,7 @@ int main(int argc, char** argv) {
             vm.display.configure(width, height);
         vm.boot(image, disk, b, writable.get(), fromHard, cmd, rd.get());
         if (!keys.empty() && upon.empty())
-            vm.type(keys);
+            vm.type(keys.front());
         auto t = std::chrono::steady_clock::now();
         u64 last = 0, next = sample;
         while (!vm.stopped && !vm.waiting && vm.steps < limit) {
@@ -114,11 +131,13 @@ int main(int argc, char** argv) {
             }
             if (stream.size() > 262144)
                 stream.erase(0, stream.size() - 131072);
-            if (!typed && !upon.empty() && stream.find(upon) != std::string::npos) {
-                vm.type(keys);
-                typed = true;
+            // A login program may flush the tty before presenting a shell.
+            // Each subsequent prompt must come from newly received output.
+            if (sent < upon.size() && stream.find(upon[sent]) != std::string::npos) {
+                vm.type(keys[sent++]);
+                stream.clear();
             }
-            if (!expect.empty() && stream.find(expect) != std::string::npos)
+            if (sent == upon.size() && !expect.empty() && stream.find(expect) != std::string::npos)
                 break;
             if (vm.steps == last && vm.halted)
                 break;
@@ -126,7 +145,7 @@ int main(int argc, char** argv) {
         }
         if (!vm.linuxBoot)
             std::cout << "\n" << vm.screen();
-        bool matched = !expect.empty() && stream.find(expect) != std::string::npos;
+        bool matched = sent == upon.size() && !expect.empty() && stream.find(expect) != std::string::npos;
         std::cerr << (matched             ? "MATCH"
                       : !vm.error.empty() ? "ERROR"
                       : vm.waiting        ? "INPUT"
@@ -137,7 +156,7 @@ int main(int argc, char** argv) {
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count() << "s "
                   << vm.error << "\n"
                   << vm.status() << "\n";
-        return vm.error.empty() && (expect.empty() || stream.find(expect) != std::string::npos) ? 0 : 1;
+        return vm.error.empty() && sent == upon.size() && (expect.empty() || matched) ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
         return 2;

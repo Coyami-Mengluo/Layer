@@ -4,11 +4,14 @@
 #include <span>
 
 namespace layer {
-// Modern PCI virtio-input, split rings, one direct contact. All submitted
-// addresses are guest physical addresses. There is no host input device.
-class Tablet {
+// Modern virtio-input split rings. x86 uses PCI, AArch64 uses MMIO.
+// Queues carry guest physical addresses. Only Layer UI events are submitted.
+class VirtInput {
     friend class Checkpoint;
     static constexpr u16 capacity = 64, backlog = 64;
+    // A paste can arrive in one host batch, while the driver owns all 64
+    // descriptors. Keep key transitions in order, separately from motion.
+    static constexpr u16 keyBacklog = 8192;
 
     struct Queue {
         u64 desc = 0, avail = 0, used = 0;
@@ -22,6 +25,9 @@ class Tablet {
     };
 
     static constexpr u32 notify = 0x100, interrupt = 0x200, config = 0x300;
+    // These are board properties, reconstructed at cold boot before restoring state.
+    u64 ramBase = 0;
+    bool keys = false;
     bool present = false;
     u32 bar = 0xd1000000;
     u16 command = 6;
@@ -45,6 +51,16 @@ class Tablet {
 
   public:
     void attach(bool enabled) { present = enabled; }
+
+    void attachMmio(bool keyboard, u64 base) {
+        present = true;
+        keys = keyboard;
+        ramBase = base;
+    }
+
+    u32 mmioRead(u32 offset, unsigned width) const;
+    void mmioWrite(u32 offset, unsigned width, u32 value, std::span<u8> memory);
+    void key(int scan, bool down, std::span<u8> memory);
 
     bool available() const { return present; }
 

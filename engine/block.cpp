@@ -202,20 +202,35 @@ void BlockBus::Device::notify(std::span<u8> ram) {
         status |= 0x80;
         return;
     }
-    auto* table = ram.data() + base;
-    auto* avail = table + QueueSize * 16;
-    auto* done = table + Page;
+    static_assert(QueueSize == capacity);
+    submit(ram, 0, base, base + QueueSize * 16, base + Page, QueueSize);
+}
+
+void BlockBus::Device::submit(std::span<u8> ram, u64 origin, u64 desc, u64 driver, u64 device,
+                              unsigned count) {
+    desc -= origin;
+    driver -= origin;
+    device -= origin;
+    if (!disk || !count || count > capacity || (count & (count - 1)) || (desc & 15) || (driver & 1) ||
+        (device & 3) || !within(ram, desc, count * 16) || !within(ram, driver, 4 + count * 2) ||
+        !within(ram, device, 4 + count * 8)) {
+        status |= 0x80;
+        return;
+    }
+    auto* table = ram.data() + desc;
+    auto* avail = ram.data() + driver;
+    auto* done = ram.data() + device;
     u16 pending = u16(le16(avail + 2) - last);
-    if (pending > QueueSize) {
+    if (pending > count) {
         status |= 0x80;
         return;
     }
     if (!pending)
         return;
     for (unsigned job = 0; job < pending; job++) {
-        u16 index = le16(avail + 4 + 2 * (last % QueueSize));
-        u32 written = request(table, index, ram);
-        auto* element = done + 4 + 8 * (used % QueueSize);
+        u16 index = le16(avail + 4 + 2 * (last % count));
+        u32 written = request(table, index, ram, origin, count);
+        auto* element = done + 4 + 8 * (used % count);
         put32(element, index);
         put32(element + 4, written);
         ++used;
@@ -226,7 +241,7 @@ void BlockBus::Device::notify(std::span<u8> ram) {
         isr |= 1;
 }
 
-u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram) {
+u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram, u64 origin, unsigned limit) {
     struct Buffer {
         u8* ptr;
         u32 length;
@@ -239,11 +254,11 @@ u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram) {
     // Snapshot and bound the whole chain before any DMA. Guest buffers may
     // alias each other, the descriptor table or the completion ring.
     for (;;) {
-        if (index >= QueueSize || seen[index])
+        if (index >= limit || seen[index])
             return 0;
         seen[index] = true;
         const u8* desc = table + 16 * index;
-        u64 addr = le64(desc);
+        u64 addr = le64(desc) - origin;
         u32 len = le32(desc + 8);
         u16 flags = le16(desc + 12);
         if ((flags & ~(NEXT | WRITE)) || !within(ram, addr, len))

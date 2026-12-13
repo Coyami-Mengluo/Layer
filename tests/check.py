@@ -1,6 +1,8 @@
 """Offline checks. Uses only a C++20 compiler, NDK assembly tools and the JDK."""
 
 import argparse
+import binascii
+import gzip
 import hashlib
 import os
 import platform
@@ -79,6 +81,49 @@ def fixtures(tmp):
     run(sys.executable, "-B", ROOT / "tools/build.py", "--guest-only")
     lab = (BUILD / "lab.img").read_bytes()
     (tmp / "lab64.img").write_bytes((BUILD / "lab64.img").read_bytes())
+    run(
+        tool / ("clang" + EXE),
+        "--target=aarch64-none-elf",
+        "-c",
+        ROOT / "tests/guestArm.S",
+        "-o",
+        tmp / "arm.o",
+    )
+    run(
+        tool / ("ld.lld" + EXE),
+        "-m",
+        "aarch64elf",
+        "-Ttext=0",
+        "--oformat=binary",
+        tmp / "arm.o",
+        "-o",
+        tmp / "armcheck.img",
+    )
+    arm = (BUILD / "labarm.img").read_bytes()
+    (tmp / "labarm.img").write_bytes(arm)
+    (tmp / "arm-disk.qcow2").write_bytes(qcow2(linux_disk(arm)))
+    compressed_arm = gzip.compress(arm, mtime=0)
+    (tmp / "Image.gz").write_bytes(compressed_arm)
+    (tmp / "arm-gzip.iso").write_bytes(install_iso({"boot": {"Image.gz": compressed_arm}}))
+    # A stored DEFLATE block, extra data, original filename, comment and FHCRC.
+    stored = gzip.compress(arm, compresslevel=0, mtime=0)
+    header = stored[:3] + b"\x1e" + stored[4:10] + b"\x02\x00ABImage\x00test\x00"
+    header += struct.pack("<H", binascii.crc32(header) & 0xFFFF)
+    (tmp / "arm-gzip.qcow2").write_bytes(qcow2(linux_disk(header + stored[10:])))
+    (tmp / "data.gz").write_bytes(gzip.compress(bytes(4096), compresslevel=0, mtime=0))
+    wrapper = bytearray(4096)
+    struct.pack_into("<2s2x4sII8x4s", wrapper, 0, b"MZ", b"zimg", 4096, len(compressed_arm), b"gzip")
+    struct.pack_into("<I4sH", wrapper, 60, 64, b"PE\0\0", 0xAA64)
+    (tmp / "arm-zboot.iso").write_bytes(install_iso({"boot": {"vmlinuz_virt": wrapper + compressed_arm}}))
+    for name, offset, value in (
+        ("bad-size", 16, 2**64 - 1),
+        ("bad-start", 8, 2**64 - 4),
+        ("16k", 24, 4),
+        ("be", 24, 3),
+    ):
+        data = bytearray(arm)
+        struct.pack_into("<Q", data, offset, value)
+        (tmp / f"arm-{name}.img").write_bytes(data)
     cd = eltorito(lab)
     v3 = qcow2(lab)
     for name, data in {
@@ -105,6 +150,11 @@ def fixtures(tmp):
         }
     }
     (tmp / "nested.iso").write_bytes(install_iso(branches))
+    arm_branch = {"arm64": {"image": arm, "initrd.img": b"rdarm"}}
+    (tmp / "triple.iso").write_bytes(install_iso({"boot": {**branches["boot"], **arm_branch}}))
+    (tmp / "mixed.iso").write_bytes(
+        install_iso({"boot": {"i386": branches["boot"]["i386"], **arm_branch}})
+    )
     (tmp / "dual.qcow2").write_bytes(qcow2(install_iso(files)))
     uefi = {"efi": {"boot": {"bootx64.efi": pe_header(0x8664)}}}
     win = {"bootmgr": b"test", "sources": {"boot.wim": b"MSWIM\0\0\0"}}
@@ -199,14 +249,25 @@ def digest(path):
 
 def guest_test(runner, path, arch, full, tmp):
     base = digest(path)
-    ram = {"debian": 1024, "android9": 768, "x86_64": 384, "cirros": 384}.get(arch, 256)
+    ram = {
+        "aarch64": 384,
+        "debian": 1024,
+        "debian-arm64": 1024,
+        "android9": 768,
+        "x86_64": 384,
+        "cirros": 384,
+        "cirros-arm64": 384,
+    }.get(arch, 256)
     cmd = [runner, path, "--ram", ram]
-    if arch == "cirros":
+    cirros = arch in ("cirros", "cirros-arm64")
+    if cirros:
         # Cold boot generates host keys and waits for metadata without a NIC.
         # The work before the login prompt varies significantly between boots.
-        cmd += ["--steps", 30000000000, "--delta", tmp / "cirros.delta", "--expect", "cirros login:"]
+        cmd += ["--steps", 36000000000, "--delta", tmp / f"{arch}.delta", "--expect", "cirros login:"]
         expected = [b"cirros login:", b"initramfs loading root"]
-    elif arch == "debian":
+        if arch == "cirros-arm64":
+            expected.append(b"console=ttyAMA0")
+    elif arch in ("debian", "debian-arm64"):
         cmd += ["--steps", 11000000000, "--expect", "English [*]"]
         expected = [b"DEBIAN_FRONTEND=text", b"Select a language", b"Language:", b"English"]
     elif arch == "android9":
@@ -243,10 +304,16 @@ def guest_test(runner, path, arch, full, tmp):
             "login:",
             "--keys",
             "root\r",
-            "--expect",
+            "--upon",
             "localhost:~#",
+            "--keys",
+            "uname -m\recho Layer'Live'OK\r",
+            "--expect",
+            "LayerLiveOK",
         ]
-        expected = [b"Welcome to Alpine Linux", arch.encode(), b"localhost:~#"]
+        expected = [b"Welcome to Alpine Linux", arch.encode(), b"localhost:~#", b"LayerLiveOK"]
+        if arch == "aarch64":
+            expected += [b"rtc-pl031", b"setting system clock to"]
     else:
         line = "/bin/busybox uname -m\r/bin/busybox echo Layer'Boot'OK\r"
         cmd += [
@@ -264,7 +331,7 @@ def guest_test(runner, path, arch, full, tmp):
         expected = [b"Run /bin/sh", arch.encode(), b"LayerBootOK"]
     print(f"Running {path.name} ({arch})", flush=True)
     result = run(*cmd, stdout=subprocess.PIPE, timeout=1200)
-    if arch == "cirros":
+    if cirros:
         if b"copying initramfs" not in result.stdout or any(
             part not in result.stdout for part in expected
         ):
@@ -285,13 +352,18 @@ def main():
     parser.add_argument("--runner-only", action="store_true")
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine64", type=Path)
+    parser.add_argument("--alpine-arm64", type=Path)
     parser.add_argument("--freedos", type=Path)
     parser.add_argument(
         "--android9", type=Path, help="Android-x86 9.0-r2 x86_64 ISO debug terminal and LFB"
     )
     parser.add_argument("--cirros", type=Path, help="Boot and reboot a CirrOS x86-64 0.6.3 QCOW2")
+    parser.add_argument("--cirros-arm64", type=Path, help="Boot and reboot a CirrOS arm64 0.6.3 QCOW2")
     parser.add_argument(
         "--debian", type=Path, help="Start the Debian 13 amd64 text installer from mini.iso"
+    )
+    parser.add_argument(
+        "--debian-arm64", type=Path, help="Start the Debian 13 arm64 text installer from mini.iso"
     )
     parser.add_argument(
         "--full", action="store_true", help="Boot an Alpine virt Live ISO through local login"
@@ -304,9 +376,12 @@ def main():
             args.runner_only,
             args.alpine32,
             args.alpine64,
+            args.alpine_arm64,
             args.freedos,
             args.cirros,
+            args.cirros_arm64,
             args.debian,
+            args.debian_arm64,
             args.android9,
         )
     ):
@@ -326,8 +401,11 @@ def main():
             (args.android9, "android9"),
             (args.alpine32, "i686"),
             (args.alpine64, "x86_64"),
+            (args.alpine_arm64, "aarch64"),
             (args.cirros, "cirros"),
+            (args.cirros_arm64, "cirros-arm64"),
             (args.debian, "debian"),
+            (args.debian_arm64, "debian-arm64"),
         ):
             if path:
                 guest_test(runner, path.resolve(), arch, args.full, tmp)

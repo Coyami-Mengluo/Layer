@@ -23,9 +23,9 @@ void Machine::contact(int x, int y, bool down) {
     if (directTouch()) {
         auto& tablet = blocks.tablet;
         tablet.contact(x, y, down, ram);
-        if (tablet.irq() >= 0)
+        if (!arm && tablet.irq() >= 0)
             irq(tablet.irq());
-    } else {
+    } else if (!arm) {
         pointer.report(x, y, down);
     }
 }
@@ -138,6 +138,11 @@ bool Machine::key(int scan, int ascii, bool down) {
         return false;
     if (down)
         waiting = false;
+    if (arm) {
+        if (down && ascii > 0)
+            arm->type(std::string(1, char(ascii)));
+        return true;
+    }
     if (linuxBoot) {
         if (down && ascii > 0 && comIn.size() < 4096) {
             comIn.push_back(u8(ascii));
@@ -151,9 +156,14 @@ bool Machine::key(int scan, int ascii, bool down) {
     return true;
 }
 
-// The kernel's i8042 driver expects translated set 1 scan codes. A key
-// on the virtual display must never be duplicated on the serial port.
+// Screen input is distinct from the serial port. x86 uses i8042 set 1
+// codes. The ARM board translates them to virtio keyboard events.
 void Machine::keyboard(int scan, bool down) {
+    if (arm) {
+        if (!stopped)
+            arm->key(scan, down);
+        return;
+    }
     if (!(scan & 127) || stopped || rawKeys.size() >= 4094)
         return;
     if (scan & 0x100)

@@ -193,6 +193,14 @@ class LongCpu {
             Extend,
             Lea,
             Binary,
+            BinaryFromMem,
+            BinaryToMem,
+            ImmediateMem,
+            TestMem,
+            TestBitsMem,
+            StoreLiteral,
+            MoveIf,
+            IncDec,
             Immediate,
             Shift,
             Test,
@@ -211,8 +219,8 @@ class LongCpu {
         i32 disp = 0, value = 0;
         Kind kind = Slow;
         u8 length = 0, width = 0, big = 0, a = 0, b = 0, fn = 0, index = 16, scale = 0;
-        bool prefix = false;
-        void parse(const u8* p, u64 raw);
+        bool prefix = false, compat = false;
+        void parse(const u8* p, u64 raw, bool compat32);
     };
 
     static constexpr unsigned slots = 16384;

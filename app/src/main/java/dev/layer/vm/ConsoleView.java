@@ -20,6 +20,7 @@ final class ConsoleView extends View {
     private Bitmap screen;
     private final int[] pixels = new int[64000], table = new int[256];
     private final char[] line = new char[80];
+    private final boolean compactLab;
     private final RectF targetBox = new RectF();
     private byte[] frame;
     private int mode;
@@ -37,8 +38,9 @@ final class ConsoleView extends View {
     private static final String EXT = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐"
             + "└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
 
-    ConsoleView(Context c, Send target) {
+    ConsoleView(Context c, Send target, boolean compactLab) {
         super(c);
+        this.compactLab = compactLab;
         this.target = target;
         touch = new Touch(target::contact);
         held = touch::hold;
@@ -86,7 +88,8 @@ final class ConsoleView extends View {
             @Override
             public boolean onDoubleTap(android.view.MotionEvent e) {
                 zoom = zoom > 1 ? 1 : 2;
-                dx = dy = 0;
+                dx = zoom == 1 ? 0 : getWidth() / 2f - e.getX();
+                dy = zoom == 1 ? 0 : getHeight() / 2f - e.getY();
                 invalidate();
                 return true;
             }
@@ -257,8 +260,26 @@ final class ConsoleView extends View {
             return;
         boolean graphics = mode == 2 || mode == 3;
         Bitmap picture = mode == 3 ? screen : raster;
-        float w = graphics ? picture.getWidth() : 1120, h = graphics ? picture.getHeight() : 700;
+        int columns = mode == 1 ? (frame.length - 2) / (2 * Terminal.ROWS) : 80;
+        int rows = Terminal.ROWS, visibleColumns = columns, pos = 2 * rows * columns;
+        int cursor = graphics ? 65535 : (frame[pos] & 255) | ((frame[pos + 1] & 255) << 8);
+        // The built-in Lab is a line-oriented demo. Fit the occupied area
+        // without changing the serial grid, the saved state or guest output.
+        if (compactLab && mode == 1) {
+            visibleColumns = 44;
+            rows = 12;
+            for (int i = 0; i < columns * Terminal.ROWS; i++) {
+                if (i == cursor || frame[i * 2] > 32 || (frame[i * 2 + 1] & 240) != 0) {
+                    visibleColumns = Math.max(visibleColumns, i % columns + 1);
+                    rows = Math.max(rows, i / columns + 1);
+                }
+            }
+        }
+        float w = graphics ? picture.getWidth() : visibleColumns * 14;
+        float h = graphics ? picture.getHeight() : rows * 28;
         float s = zoom * Math.min(getWidth() / w, getHeight() / h);
+        if (compactLab && mode == 1)
+            s *= .92f;
         float mx = Math.max(0, (s * w - getWidth()) / 2), my = Math.max(0, (s * h - getHeight()) / 2);
         dx = Math.min(mx, Math.max(-mx, dx));
         dy = Math.min(my, Math.max(-my, dy));
@@ -273,12 +294,12 @@ final class ConsoleView extends View {
             c.drawBitmap(picture, null, targetBox, bg);
         } else {
             c.clipRect(0, 0, w, h);
-            for (int y = 0; y < 25; y++) {
+            for (int y = 0; y < rows; y++) {
                 int start = 0;
-                while (start < 80) {
-                    int index = (y * 80 + start) * 2, style = frame[index + 1] & 255, end = start;
-                    while (end < 80 && (frame[2 * (y * 80 + end) + 1] & 255) == style) {
-                        int ch = frame[2 * (y * 80 + end)] & 255;
+                while (start < columns) {
+                    int index = (y * columns + start) * 2, style = frame[index + 1] & 255, end = start;
+                    while (end < columns && (frame[2 * (y * columns + end) + 1] & 255) == style) {
+                        int ch = frame[2 * (y * columns + end)] & 255;
                         line[end] = ch < 32 ? ' '
                                 : ch < 127  ? (char) ch
                                 : ch == 127 ? '⌂'
@@ -294,9 +315,8 @@ final class ConsoleView extends View {
                     start = end;
                 }
             }
-            int cursor = (frame[4000] & 255) | ((frame[4001] & 255) << 8);
-            if (cursor < 2000) {
-                int x = (cursor % 80) * 14, y = (cursor / 80) * 28;
+            if (cursor < columns * rows) {
+                int x = (cursor % columns) * 14, y = (cursor / columns) * 28;
                 bg.setColor(0xffddf5ff);
                 c.drawRect(x, y + 24, x + 14, y + 27, bg);
             }

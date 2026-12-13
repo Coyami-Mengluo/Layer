@@ -10,6 +10,56 @@ final class Prism extends View {
     private final Path tile = new Path(), side = new Path(), glint = new Path();
     private final boolean mark;
     private final int family;
+    private static final int ALPINE = 10, ANDROID = 11, INSTALLER = 12;
+
+    static int familyOf(Guest g) {
+        if (g.androidX86)
+            return ANDROID;
+        if (g.debianInstaller)
+            return INSTALLER;
+        if (g.alpine)
+            return ALPINE;
+        return g.kind;
+    }
+
+    static String symbol(Guest g) {
+        if (g.lab())
+            return "stack";
+        switch (familyOf(g)) {
+            case ANDROID:
+                return "handset";
+            case ALPINE:
+                return "mountain";
+            case INSTALLER:
+                return "download";
+            case Guest.LINUX:
+                return "terminal";
+            case Guest.FLOPPY:
+                return "screen";
+            default:
+                return "disk";
+        }
+    }
+
+    static int[] tint(Guest g) {
+        if (g.lab())
+            return new int[] {0xff68deff, 0xff635afa};
+        switch (familyOf(g)) {
+            case ANDROID:
+                return new int[] {0xff70d9bc, 0xff10877f};
+            case ALPINE:
+                return new int[] {0xff7bcdfa, 0xff346ab4};
+            case INSTALLER:
+                return new int[] {0xffef97b4, 0xffa04c7c};
+            case Guest.LINUX:
+                return new int[] {0xfff6b783, 0xffce626f};
+            case Guest.FLOPPY:
+                return new int[] {0xff89a2ff, 0xff4943b6};
+            default:
+                return new int[] {0xff67e2eb, 0xff157cad};
+        }
+    }
+
     private final Shader[] faces = new Shader[3], sides = new Shader[3];
     private final Shader halo, base, lip, streak;
 
@@ -37,14 +87,33 @@ final class Prism extends View {
         side.lineTo(96.5f, 1);
         side.lineTo(0, 45);
         side.close();
-        int[][] colors = family == Guest.LINUX
-                ? new int[][] {{0xe7754eff, 0xba6128d6, 0xefaa73ff}, {0xefdc619a, 0xbde02a69, 0xfffd889b},
-                          {0xffffefcb, 0xe3fca376, 0xfff6759e}}
-                : family == Guest.HARD || family == Guest.CD
-                ? new int[][] {{0xe7535bff, 0xbb243ccf, 0xff529aff}, {0xe75bf5dc, 0xbb009eb5, 0xff23f4ee},
-                          {0xffecfff9, 0xe373f8de, 0xff53b9e6}}
-                : new int[][] {{0xe49b9bce, 0xc4434290, 0xff9590c1}, {0xea71bddb, 0xc33e65ac, 0xff7796cf},
-                          {0xffd4f3fa, 0xd875b8de, 0xff98acd4}};
+        int[][] colors;
+        switch (family) {
+            case ANDROID:
+                colors = new int[][] {{0xe3529fcd, 0xc0396194, 0xff85badd},
+                        {0xef6adac4, 0xbd16877a, 0xffa6f2dc}, {0xffccf6ee, 0xe345b6a6, 0xff86d6b8}};
+                break;
+            case ALPINE:
+                colors = new int[][] {{0xe57d93e2, 0xc0424b97, 0xff879ee3},
+                        {0xef79c6f8, 0xc34578bd, 0xff98c2ed}, {0xffdaf4ff, 0xdd63b1e1, 0xff9edaf4}};
+                break;
+            case INSTALLER:
+                colors = new int[][] {{0xe58f70bd, 0xc0433b84, 0xffa390cf},
+                        {0xefda87bc, 0xbd954777, 0xffefbdd3}, {0xffffdce7, 0xe3d57c98, 0xfff2a8ad}};
+                break;
+            case Guest.LINUX:
+                colors = new int[][] {{0xe59c81c7, 0xc05c498f, 0xffb7a2de},
+                        {0xefda8f99, 0xbdba5367, 0xffe9a1ad}, {0xffffecd6, 0xe4eb996c, 0xffe98a94}};
+                break;
+            case Guest.HARD:
+            case Guest.CD:
+                colors = new int[][] {{0xe7535bff, 0xbb243ccf, 0xff529aff},
+                        {0xe75bf5dc, 0xbb009eb5, 0xff23f4ee}, {0xffecfff9, 0xe373f8de, 0xff53b9e6}};
+                break;
+            default:
+                colors = new int[][] {{0xe49b9bce, 0xc4434290, 0xff9590c1},
+                        {0xea71bddb, 0xc33e65ac, 0xff7796cf}, {0xffd4f3fa, 0xd875b8de, 0xff98acd4}};
+        }
         for (int i = 0; i < 3; i++) {
             faces[i] = new LinearGradient(
                     -70, -33, 42, 48, colors[i], new float[] {0, .59f, 1}, Shader.TileMode.CLAMP);
@@ -145,7 +214,26 @@ final class Prism extends View {
             p.setStrokeCap(Paint.Cap.ROUND);
             p.setStrokeJoin(Paint.Join.ROUND);
             p.setStrokeWidth(5);
-            if (family == Guest.LINUX) {
+            if (family == ANDROID) {
+                c.drawRoundRect(-16, -27, 16, 27, 7, 7, p);
+                c.drawLine(-5, 19, 5, 19, p);
+            } else if (family == ALPINE) {
+                glint.reset();
+                glint.moveTo(-34, 18);
+                glint.lineTo(-10, -21);
+                glint.lineTo(15, 18);
+                glint.close();
+                glint.moveTo(4, 1);
+                glint.lineTo(15, -13);
+                glint.lineTo(35, 18);
+                glint.lineTo(15, 18);
+                c.drawPath(glint, p);
+            } else if (family == INSTALLER) {
+                c.drawLine(0, -25, 0, 8, p);
+                c.drawLine(-14, -4, 0, 10, p);
+                c.drawLine(14, -4, 0, 10, p);
+                c.drawLine(-24, 23, 24, 23, p);
+            } else if (family == Guest.LINUX) {
                 glint.reset();
                 glint.moveTo(-24, -16);
                 glint.lineTo(-7, 1);

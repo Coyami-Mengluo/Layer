@@ -6,8 +6,9 @@ import java.util.Arrays;
 
 /** A bounded VT-style text console for the guest's first serial port. */
 final class Terminal {
-    static final int COLS = 80, ROWS = 25, SCREEN = COLS * ROWS;
-    final byte[] cells = new byte[SCREEN * 2 + 2];
+    static final int DEFAULT_COLS = 80, ROWS = 25;
+    final int columns, screen;
+    final byte[] cells;
     private int x, y, saveX, saveY, style = 7, state, len;
     private final char[] command = new char[72];
     private static final int[] colors = {0, 4, 2, 6, 1, 5, 3, 7};
@@ -15,11 +16,24 @@ final class Terminal {
     boolean visible = true, requestedCursor = false;
 
     Terminal() {
-        erase(0, SCREEN);
+        this(DEFAULT_COLS);
+    }
+
+    static boolean validColumns(int n) {
+        return n == 40 || n == 60 || n == DEFAULT_COLS;
+    }
+
+    Terminal(int columns) {
+        if (!validColumns(columns))
+            throw new IllegalArgumentException("串口列数无效");
+        this.columns = columns;
+        screen = columns * ROWS;
+        cells = new byte[screen * 2 + 2];
+        erase(0, screen);
     }
 
     private void erase(int start, int end) {
-        for (int i = Math.max(0, start); i < Math.min(SCREEN, end); i++) {
+        for (int i = Math.max(0, start); i < Math.min(screen, end); i++) {
             cells[2 * i] = 32;
             cells[2 * i + 1] = (byte) style;
         }
@@ -30,8 +44,8 @@ final class Terminal {
             y++;
             return;
         }
-        System.arraycopy(cells, COLS * 2, cells, 0, (SCREEN - COLS) * 2);
-        erase(SCREEN - COLS, SCREEN);
+        System.arraycopy(cells, columns * 2, cells, 0, (screen - columns) * 2);
+        erase(screen - columns, screen);
     }
 
     private int param(int index, int fallback) {
@@ -48,7 +62,7 @@ final class Terminal {
     }
 
     private void csi(int letter) {
-        int n = param(0, 1), k = param(0, 0), cursor = Math.min(SCREEN - 1, y * COLS + x);
+        int n = param(0, 1), k = param(0, 0), cursor = y * columns + Math.min(columns - 1, x);
         switch (letter) {
             case 'A':
                 y -= n;
@@ -82,19 +96,19 @@ final class Terminal {
                 y = n - 1;
                 break;
             case 'J':
-                erase(k == 0 ? cursor : 0, k == 1 ? cursor + 1 : SCREEN);
+                erase(k == 0 ? cursor : 0, k == 1 ? cursor + 1 : screen);
                 break;
             case 'K':
-                erase(k == 0 ? cursor : y * COLS, k == 1 ? cursor + 1 : (y + 1) * COLS);
+                erase(k == 0 ? cursor : y * columns, k == 1 ? cursor + 1 : (y + 1) * columns);
                 break;
             case 'X':
-                erase(cursor, Math.min(cursor + n, (y + 1) * COLS));
+                erase(cursor, Math.min(cursor + n, (y + 1) * columns));
                 break;
             case 'P': {
-                int off = Math.min(n, (y + 1) * COLS - cursor);
-                System.arraycopy(
-                        cells, 2 * (cursor + off), cells, 2 * cursor, 2 * ((y + 1) * COLS - cursor - off));
-                erase((y + 1) * COLS - off, (y + 1) * COLS);
+                int off = Math.min(n, (y + 1) * columns - cursor);
+                System.arraycopy(cells, 2 * (cursor + off), cells, 2 * cursor,
+                        2 * ((y + 1) * columns - cursor - off));
+                erase((y + 1) * columns - off, (y + 1) * columns);
                 break;
             }
             case 'h':
@@ -144,7 +158,7 @@ final class Terminal {
                         style &= 15;
                 }
         }
-        x = Math.min(COLS - 1, Math.max(0, x));
+        x = Math.min(columns - 1, Math.max(0, x));
         y = Math.min(ROWS - 1, Math.max(0, y));
     }
 
@@ -192,25 +206,25 @@ final class Terminal {
             else if (v == 8)
                 x = Math.max(0, x - 1);
             else if (v == 9)
-                x = Math.min(COLS - 1, (x + 8) & ~7);
+                x = Math.min(columns - 1, (x + 8) & ~7);
             else if (v >= 32 && v != 127) {
-                if (x >= COLS) {
+                if (x >= columns) {
                     x = 0;
                     advance();
                 }
-                int i = 2 * (COLS * y + x++);
+                int i = 2 * (columns * y + x++);
                 cells[i] = v < 128 ? b : (byte) '?';
                 cells[i + 1] = (byte) style;
             }
         }
-        int pos = visible ? y * COLS + Math.min(COLS - 1, x) : 65535;
-        cells[SCREEN * 2] = (byte) pos;
-        cells[SCREEN * 2 + 1] = (byte) (pos >> 8);
+        int pos = visible ? y * columns + Math.min(columns - 1, x) : 65535;
+        cells[screen * 2] = (byte) pos;
+        cells[screen * 2 + 1] = (byte) (pos >> 8);
     }
 
     String queryReply() {
         requestedCursor = false;
-        return "\033[" + (y + 1) + ";" + (Math.min(COLS - 1, x) + 1) + "R";
+        return "\033[" + (y + 1) + ";" + (Math.min(columns - 1, x) + 1) + "R";
     }
 
     byte[] copy() {
@@ -251,8 +265,8 @@ final class Terminal {
         state = b.get() & 255;
         len = b.get() & 255;
         int bits = b.get() & 255;
-        if (x > COLS || y >= ROWS || saveX > COLS || saveY >= ROWS || state > 3 || len > command.length
-                || bits > 31)
+        if (x > columns || y >= ROWS || saveX > columns || saveY >= ROWS || state > 3
+                || len > command.length || bits > 31)
             throw new IOException("终端休眠记录损坏");
         bold = (bits & 4) != 0;
         visible = (bits & 8) != 0;

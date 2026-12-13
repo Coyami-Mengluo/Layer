@@ -528,6 +528,24 @@ void Machine::bios(u8 num) {
 }
 
 void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Image* ext) {
+    if (b.arm64) {
+        if (ram.size() < 64 * 1024 * 1024)
+            throw Error("ARM64 Linux 至少需要 64 MiB 内存");
+        const u64 bytes = ext ? ext->size() : b.initrd.bytes;
+        if (bytes > ram.size() / 2 || bytes > 384 * 1024 * 1024 || b.linuxImage.bytes > 128 * 1024 * 1024)
+            throw Error("内核或初始内存盘过大");
+        Bytes kernel(b.linuxImage.bytes), rd(bytes);
+        readRegion(image, b.linuxImage, 0, kernel.data(), kernel.size());
+        if (b.compressedArm)
+            kernel = inflateKernel(kernel);
+        if (ext)
+            ext->read(0, rd.data(), rd.size());
+        else if (bytes)
+            readRegion(image, b.initrd, 0, rd.data(), rd.size());
+        arm = std::make_unique<Arm64>(*this);
+        arm->start(kernel, rd, extra);
+        return;
+    }
     // Common boot_params for the 32-bit and 64-bit direct Linux entry points.
     linuxBoot = true;
     blocks.tablet.attach(display.active());
@@ -595,8 +613,10 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     std::string cmd =
             "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr noapic nolapic acpi=off "
             "pci=conf1 nosmp clocksource=tsc tsc=reliable no_timer_check random.trust_cpu=off ";
-    if (display.active())
-        cmd = screenFirst ? cmd + "console=tty0 " : "console=tty0 " + cmd;
+    if (display.active()) {
+        const char* output = b.alpine ? "console=tty1 " : "console=tty0 ";
+        cmd = screenFirst ? cmd + output : output + cmd;
+    }
     cmd += extra;
     if (cmd.size() > 2047)
         throw Error("内核参数过长");
@@ -661,13 +681,13 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
         }
     }
     if (!fromHard && b.kind == Boot::Kernel) {
-        blocks.attach(b.format == "bzImage" ? nullptr : &disk, destination,
+        blocks.attach((b.format == "bzImage" || b.format == "Image") ? nullptr : &disk, destination,
                       b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
             Boot now = b;
             if (!findDiskLinux(disk, now))
                 throw Error("硬盘上未找到可用的 Linux 内核");
-            if (now.longKernel != b.longKernel)
+            if (now.longKernel != b.longKernel || now.arm64 != b.arm64)
                 throw Error("硬盘内核架构已改变");
             bootLinux(disk, now, cmdline, externalInitrd);
         } else

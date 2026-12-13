@@ -207,7 +207,7 @@ public final class LibraryActivity extends Ui {
         boolean shortCard = height < 305;
         pad(main, 19, shortCard ? 13 : 19, 19, shortCard ? 13 : 18);
         hero.addView(main, at(MATCH, MATCH, Gravity.CENTER));
-        final Prism art = new Prism(this, g.kind, false);
+        final Prism art = new Prism(this, Prism.familyOf(g), false);
         stretch(main, art, MATCH, 0);
         gap(main, 5);
         add(main, center(g.name, 26, 700, PAPER), MATCH, WRAP);
@@ -264,20 +264,12 @@ public final class LibraryActivity extends Ui {
             row.setMinimumHeight(dp(76));
             add(card, row, MATCH, WRAP);
             FrameLayout thumb = new FrameLayout(this);
-            int[] pair = g.linux()           ? new int[] {0xffffb681, 0xffdb5275}
-                    : g.lab()                ? new int[] {0xff68deff, 0xff635afa}
-                    : g.kind == Guest.FLOPPY ? new int[] {0xff89a2ff, 0xff4943b6}
-                                             : new int[] {0xff67e2eb, 0xff157cad};
+            int[] pair = Prism.tint(g);
             GradientDrawable color = new GradientDrawable(GradientDrawable.Orientation.TL_BR, pair);
             color.setCornerRadius(dp(13));
             color.setStroke(Math.max(1, dp(.7f)), 0x66ffffff);
             thumb.setBackground(color);
-            thumb.addView(icon(g.lab()                             ? "stack"
-                                          : g.linux()              ? "terminal"
-                                          : g.kind == Guest.FLOPPY ? "screen"
-                                                                   : "disk",
-                                  PAPER),
-                    at(25, 25, Gravity.CENTER));
+            thumb.addView(icon(Prism.symbol(g), PAPER), at(25, 25, Gravity.CENTER));
             add(row, thumb, 45, 45);
             gap(row, 13);
             LinearLayout names = col();
@@ -518,11 +510,11 @@ public final class LibraryActivity extends Ui {
         add(inner, button("download", "USB 导入", false, this::usb), MATCH, 46);
         caption(inner, "镜像支持");
         add(inner,
-                body("支持 x86 BIOS、部分 32 / 64 位 Linux 和 Android-x86。暂不支持 "
-                        + "Windows、ARM 系统和手机固件。"),
+                body("支持部分 x86、x86-64 和 ARM64 Linux 镜像、Android-x86 及 BIOS 启动盘。"
+                        + "暂不支持 Windows 和手机固件。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.5.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.6.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);
@@ -706,46 +698,69 @@ public final class LibraryActivity extends Ui {
         editing = true;
         if (!g.lab())
             add(inner,
-                    label((g.dual ? "Linux · 双架构" : g.systemLabel()) + "   ·   " + g.format + "   ·   "
-                                    + Guest.bytes(g.size),
+                    label((g.multiple() ? (Integer.bitCount(g.architectures) == 3 ? "Linux · 三架构"
+                                                                                  : "Linux · 双架构")
+                                        : g.systemLabel())
+                                    + "   ·   " + g.format + "   ·   " + Guest.bytes(g.size),
                             14, 500, BLUE),
                     MATCH, WRAP);
         caption(inner, "名称");
         EditText name = field(inner, g.name, 44);
         name.setContentDescription("虚拟机名称");
-        final int[] bits = {g.bits};
-        if (g.dual) {
+        final int[] target = {g.target()};
+        final boolean[] lab64 = {g.lab64}, arm64 = {g.arm64};
+        final Runnable[] refreshModes = {null};
+        if (g.multiple()) {
             caption(inner, "系统架构");
-            options(inner, new String[] {"x86-64 · 64 位", "x86 · 32 位"}, g.bits == 64 ? 0 : 1,
-                    i -> bits[0] = i == 0 ? 64 : 32);
+            List<Integer> targets = new ArrayList<>();
+            List<String> labels = new ArrayList<>();
+            for (int id : new int[] {Guest.AMD64, Guest.ARM64, Guest.I386}) {
+                if ((g.architectures & id) == 0)
+                    continue;
+                targets.add(id);
+                boolean three = Integer.bitCount(g.architectures) == 3;
+                labels.add(id == Guest.ARM64        ? "ARM64"
+                                : id == Guest.AMD64 ? (three ? "x86-64" : "x86-64 · 64 位")
+                                                    : "x86 · 32 位");
+            }
+            options(inner, labels.toArray(new String[0]), targets.indexOf(target[0]), i -> {
+                target[0] = targets.get(i);
+                if (refreshModes[0] != null)
+                    refreshModes[0].run();
+            });
         }
-        final boolean[] lab64 = {g.lab64};
         LinearLayout labMode = col();
         if (g.lab()) {
             caption(inner, "演示程序");
             add(inner, labMode, MATCH, WRAP);
         }
-        int[] presets = g.lab()                         ? new int[] {64, 128, 256, 512}
-                : (g.debianInstaller || g.androidX86)   ? new int[] {768, 1024, 1536, 2048}
-                : g.linux() && (g.dual || g.bits == 64) ? new int[] {384, 512, 1024, 2048}
-                : g.linux()                             ? new int[] {128, 256, 384, 512}
-                                                        : new int[] {8, 16, 32, 64};
+        int[] presets = g.lab()                               ? new int[] {64, 128, 256, 512}
+                : (g.debianInstaller || g.androidX86)         ? new int[] {768, 1024, 1536, 2048}
+                : g.linux() && (g.multiple() || g.bits == 64) ? new int[] {384, 512, 1024, 2048}
+                : g.linux()                                   ? new int[] {128, 256, 384, 512}
+                                                              : new int[] {8, 16, 32, 64};
         EditText memory = number(inner, "内存",
                 g.lab() ? "64 位至少 64 MiB" : g.minRam() + "–" + Guest.MAX_MEMORY + " MiB", g.ram, "MiB",
                 presets);
         if (g.lab()) {
-            options(labMode, new String[] {"64 位终端", "16 位图形"}, g.lab64 ? 0 : 1, i -> {
-                lab64[0] = i == 0;
-                if (lab64[0]
-                        && (memory.length() == 0 || Integer.parseInt(memory.getText().toString()) < 64))
-                    memory.setText("64");
-            });
+            options(labMode, new String[] {"x86-64", "ARM64", "16 位图形"},
+                    g.arm64           ? 1
+                            : g.lab64 ? 0
+                                      : 2,
+                    i -> {
+                        lab64[0] = i != 2;
+                        arm64[0] = i == 1;
+                        if (lab64[0]
+                                && (memory.length() == 0
+                                        || Integer.parseInt(memory.getText().toString()) < 64))
+                            memory.setText("64");
+                    });
         }
         final boolean[] boot = {g.fromDisk}, fullscreen = {g.fullScreen}, external = {g.externalInitrd};
         EditText disk;
         if (g.canTarget() && !g.lab() && !g.installedDisk()) {
-            disk = number(inner, "空白硬盘", "最多 4 GiB，按需占用", g.blank, "MiB",
-                    new int[] {0, 256, 1024, 4096});
+            disk = number(inner, "空白硬盘", "最多 64 GiB，按需占用", g.blank, "MiB",
+                    new int[] {0, 1024, 4096, 16384});
         } else {
             disk = null;
             if (g.installedDisk()) {
@@ -756,29 +771,38 @@ public final class LibraryActivity extends Ui {
         final int[] bootMode = {g.bootMode()};
         final EditText params;
         if (g.linux()) {
-            caption(inner, g.androidX86 ? "Android-x86 启动方式" : "Linux 启动方式");
+            LinearLayout modesPanel = col();
+            add(inner, modesPanel, MATCH, WRAP);
             LinearLayout custom = col();
             params = field(custom, g.params, 1000);
             params.setContentDescription("附加内核参数");
             params.setHint("附加内核参数");
             params.setHintTextColor(MIST);
-            String[] modes = g.androidX86 ? new String[] {"调试终端", "实验启动", "自定义"}
-                                          : new String[] {"正常启动", "快速终端", "自定义"};
-            options(inner, modes, bootMode[0], i -> {
-                if (i == 2 && bootMode[0] != 2
-                        && (params.length() == 0 || params.getText().toString().equals(g.normalBoot())
-                                || params.getText().toString().equals(g.alternateBoot())))
-                    params.setText(bootMode[0] == 1 ? g.alternateBoot() : g.normalBoot());
-                bootMode[0] = i;
-                custom.setVisibility(i == 2 ? View.VISIBLE : View.GONE);
-            });
+            refreshModes[0] = () -> {
+                modesPanel.removeAllViews();
+                boolean android = g.multiple() ? (g.androidTargets & target[0]) != 0 : g.androidX86;
+                caption(modesPanel, android ? "Android-x86 启动方式" : "Linux 启动方式");
+                String[] modes = android ? new String[] {"调试终端", "实验启动", "自定义"}
+                                         : new String[] {"正常启动", "快速终端", "自定义"};
+                options(modesPanel, modes, bootMode[0], i -> {
+                    if (i == 2 && bootMode[0] != 2
+                            && (params.length() == 0 || params.getText().toString().equals(g.normalBoot())
+                                    || params.getText().toString().equals(g.alternateBoot())))
+                        params.setText(bootMode[0] == 1 ? (android ? Guest.ANDROID_BOOT : Guest.SHELL)
+                                                        : g.normalBoot(target[0]));
+                    bootMode[0] = i;
+                    custom.setVisibility(i == 2 ? View.VISIBLE : View.GONE);
+                });
+                if (android) {
+                    gap(modesPanel, 6);
+                    add(modesPanel, label("Android 9 可进首次设置，实验启动较慢。", 12, 450, MIST), MATCH,
+                            WRAP);
+                }
+            };
+            refreshModes[0].run();
             pad(custom, 0, 8, 0, 0);
             add(inner, custom, MATCH, WRAP);
             custom.setVisibility(bootMode[0] == 2 ? View.VISIBLE : View.GONE);
-            if (g.androidX86) {
-                gap(inner, 6);
-                add(inner, label("Android 9 可进首次设置，实验启动较慢。", 12, 450, MIST), MATCH, WRAP);
-            }
         } else
             params = null;
         gap(inner, 11);
@@ -820,6 +844,7 @@ public final class LibraryActivity extends Ui {
         options(advanced, new String[] {"标准", "全屏"}, fullscreen[0] ? 1 : 0,
                 i -> fullscreen[0] = i == 1);
         final int[] output = {g.output};
+        final int[] columns = {g.columns};
         final EditText displayWidth, displayHeight;
         if (g.linux() && !g.lab()) {
             caption(advanced, "控制台");
@@ -849,6 +874,9 @@ public final class LibraryActivity extends Ui {
             }
             resolution.setVisibility(output[0] == Guest.SERIAL ? View.GONE : View.VISIBLE);
             add(advanced, resolution, MATCH, WRAP);
+            caption(advanced, "串口宽度");
+            options(advanced, new String[] {"40 列", "60 列", "80 列"}, (columns[0] - 40) / 20,
+                    i -> columns[0] = 40 + 20 * i);
         } else {
             displayWidth = displayHeight = null;
         }
@@ -874,18 +902,21 @@ public final class LibraryActivity extends Ui {
                     throw new IOException("总像素不能超过 1920 × 1200");
                 String original = g.name, previousParams = g.params;
                 int oldOutput = g.output, oldW = g.screenWidth, oldH = g.screenHeight;
+                int oldColumns = g.columns;
                 int oldRam = g.ram, oldSize = g.blank, oldSpeed = g.maxMips;
                 int oldScale = g.idleScale, oldBits = g.bits;
                 boolean oldBoot = g.fromDisk, oldFull = g.fullScreen, oldExternal = g.externalInitrd;
-                boolean oldLab64 = g.lab64;
+                boolean oldLab64 = g.lab64, oldArm64 = g.arm64;
                 g.lab64 = lab64[0];
-                g.bits = bits[0];
+                g.arm64 = arm64[0];
+                g.select(target[0]);
                 g.ram = mb;
                 g.blank = size;
                 g.fromDisk = boot[0];
                 g.maxMips = mips;
                 g.idleScale = scale[0];
                 g.output = output[0];
+                g.columns = columns[0];
                 g.screenWidth = newW;
                 g.screenHeight = newH;
                 g.fullScreen = fullscreen[0];
@@ -902,7 +933,9 @@ public final class LibraryActivity extends Ui {
                         g.save();
                 } catch (IOException e) {
                     g.lab64 = oldLab64;
+                    g.arm64 = oldArm64;
                     g.bits = oldBits;
+                    g.select(g.target());
                     g.ram = oldRam;
                     g.blank = oldSize;
                     g.fromDisk = oldBoot;
@@ -911,6 +944,7 @@ public final class LibraryActivity extends Ui {
                     g.maxMips = oldSpeed;
                     g.idleScale = oldScale;
                     g.output = oldOutput;
+                    g.columns = oldColumns;
                     g.screenWidth = oldW;
                     g.screenHeight = oldH;
                     g.fullScreen = oldFull;

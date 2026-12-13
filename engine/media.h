@@ -20,6 +20,9 @@ using i32 = int32_t;
 using i64 = int64_t;
 using Bytes = std::vector<u8>;
 Bytes inflateCluster(const Bytes& source, size_t size);
+bool gzipArmPrefix(const u8* data, size_t size);
+Bytes inflateKernel(const Bytes& source);
+u32 crc32(const u8* data, size_t size);
 
 struct Error : std::runtime_error {
     using runtime_error::runtime_error;
@@ -91,9 +94,11 @@ class Image {
     Bytes read(u64 at, size_t n);
 };
 
-// Block changes are copied on first write. Only the base image is opened for reading.
+// Imported media always use read-only Image plus optional copy-on-write.
+// Only a new app-owned blank file can use the sparse raw path.
 class Disk {
-    Image& base;
+    Image* base = nullptr;
+    File* raw = nullptr;
     std::unique_ptr<File> delta;
     std::unordered_map<u32, u64> map;
     static constexpr unsigned Page = 4096;
@@ -101,9 +106,15 @@ class Disk {
   public:
     explicit Disk(Image& img, const std::string& changes = "");
 
-    bool writable() const { return bool(delta); }
+    struct PrivateBlank {
+        File& file;
+    };
 
-    u64 size() const { return base.size(); }
+    explicit Disk(PrivateBlank blank);
+
+    bool writable() const { return raw || bool(delta); }
+
+    u64 size() const { return raw ? raw->size : base->size(); }
 
     void read(u64 at, void* dst, size_t n);
     void write(u64 at, const void* src, size_t n);
@@ -131,8 +142,21 @@ struct Boot {
     u64 bytes = 0, sector = 0, sectors = 0;
     u16 segment = 0x7c0, count = 1;
     u8 emulation = 0;
-    bool longKernel = false, dual = false, alpine = false, debianInstaller = false, androidX86 = false;
+
+    // The low three bits are shared with Guest. A single image may offer
+    // separate kernels of the same word size but different instruction sets.
+    enum Target : unsigned { Auto = 0, I386 = 1, Amd64 = 2, Aarch64 = 4, Any64 = Amd64 | Aarch64 };
+
+    unsigned choices = 0, debianTargets = 0, androidTargets = 0;
+    bool longKernel = false, alpine = false, debianInstaller = false, androidX86 = false;
+    bool arm64 = false, compressedArm = false;
     int rootPartition = -1;
+
+    Target architecture() const {
+        return kind != Kernel ? Auto : arm64 ? Aarch64 : longKernel ? Amd64 : I386;
+    }
+
+    bool armHeader(const u8* h, u32 length);
 
     bool diskLinux() const { return kind == Kernel && rootPartition >= 0; }
 
@@ -145,5 +169,5 @@ struct Boot {
     std::string description() const;
 };
 
-Boot inspect(Image& img, unsigned bits = 0);
+Boot inspect(Image& img, unsigned target = Boot::Auto);
 } // namespace layer

@@ -115,7 +115,7 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
         return u32(addr);
     bool user = !sys && bool(cs & 3);
     u64 tag = ((addr >> 12) << 3) | (user ? 4 : 0) | (write ? 2 : 0) | (exec ? 1 : 0);
-    auto& t = tlb[tag & 4095];
+    auto& t = tlb[(tag ^ (tag >> 12)) & 4095];
     if (t.tag != tag || t.epoch != epoch) {
         u32 phys = walk(addr, write, user, exec);
         t = {tag, phys & ~4095u, epoch};
@@ -414,18 +414,19 @@ void LongCpu::farCode(u16 selector) {
 
 bool LongCpu::cached() {
     const unsigned offset = ip & 4095;
-    if (compat32 || codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
+    if (codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
         return false;
     const u8* p = code + offset;
     const u64 raw = le64(p);
     auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
-    if (t.bytes != raw) [[unlikely]]
-        t.parse(p, raw);
+    if (t.bytes != raw || t.compat != compat32) [[unlikely]]
+        t.parse(p, raw, compat32);
     if (t.kind == Cached::Slow)
         return false;
     rex = t.prefix;
     ip += t.length;
     const unsigned a = t.a, b = t.b, n = t.width;
+    int stack = compat32 ? 4 : 8;
     auto addr = [&] {
         u64 address = t.disp;
         if (b < 16)
@@ -434,7 +435,7 @@ bool LongCpu::cached() {
             address += ip;
         if (t.index != 16)
             address += q[t.index] << t.scale;
-        return address;
+        return linear(address);
     };
     switch (t.kind) {
         case Cached::Mov:
@@ -452,6 +453,42 @@ bool LongCpu::cached() {
         case Cached::Extend: {
             u64 value = t.fn & 1 ? reg(b, n) : mem(addr(), n);
             putreg(a, t.big, t.fn & 8 ? u64(sx(value, n)) : value);
+            break;
+        }
+        case Cached::IncDec: {
+            bool carry = flags & CF;
+            putreg(a, n, alu(t.fn, reg(a, n), 1, n));
+            flag(CF, carry);
+            break;
+        }
+        case Cached::MoveIf: {
+            u64 v = t.big ? reg(b, n) : mem(addr(), n);
+            if (test(t.fn))
+                putreg(a, n, v);
+            break;
+        }
+        case Cached::TestMem:
+            alu(4, mem(addr(), n), reg(a, n), n);
+            break;
+        case Cached::TestBitsMem:
+            alu(4, mem(addr(), n), t.value, n);
+            break;
+        case Cached::StoreLiteral:
+            store(addr(), n, t.value);
+            break;
+        case Cached::BinaryFromMem: {
+            u64 v = alu(t.fn, reg(a, n), mem(addr(), n), n);
+            if (t.fn != 7)
+                putreg(a, n, v);
+            break;
+        }
+        case Cached::BinaryToMem:
+        case Cached::ImmediateMem: {
+            u64 at = addr();
+            u64 rhs = t.kind == Cached::BinaryToMem ? reg(a, n) : u64(t.value);
+            u64 v = alu(t.fn, mem(at, n), rhs, n);
+            if (t.fn != 7)
+                store(at, n, v);
             break;
         }
         case Cached::Binary:
@@ -479,20 +516,20 @@ bool LongCpu::cached() {
             ip += t.value;
             break;
         case Cached::Call:
-            push(ip);
+            push(ip, stack);
             ip += t.value;
             break;
         case Cached::Return:
-            ip = pop();
+            ip = pop(stack);
             break;
         case Cached::PushReg:
-            push(q[a]);
+            push(q[a], stack);
             break;
         case Cached::PopReg:
-            q[a] = pop();
+            putreg(a, stack, pop(stack));
             break;
         case Cached::Literal:
-            q[a] = u32(t.value);
+            putreg(a, n, t.value);
             break;
         case Cached::Nop:
             break;

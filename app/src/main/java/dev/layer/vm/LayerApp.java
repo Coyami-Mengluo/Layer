@@ -45,21 +45,23 @@ public final class LayerApp extends Application {
                     for (File f : old)
                         erase(inbox, f);
                 File lab = new File(root, "lab");
-                // One library entry, two independent, freestanding demo programs.
-                // Only the packaged read-only payload is refreshed on upgrade.
-                File serial = new File(lab, "serial64");
-                ensure(serial);
-                if (!new File(lab, "sleep.lyr").isFile() || !new File(serial, "base").isFile()) {
-                    File pending = new File(serial, "base.tmp");
-                    try (InputStream stream = getAssets().open("lab64.bin");
-                            FileOutputStream out = new FileOutputStream(pending)) {
-                        byte[] data = new byte[4096];
-                        int n;
-                        while ((n = stream.read(data)) > 0)
-                            out.write(data, 0, n);
+                // Only refresh a private demo file when it has no active checkpoint.
+                for (String variant : new String[] {"serial64", "serialArm"}) {
+                    String asset = variant.equals("serial64") ? "lab64.bin" : "labarm.bin";
+                    File serial = new File(lab, variant);
+                    ensure(serial);
+                    if (!new File(lab, "sleep.lyr").isFile() || !new File(serial, "base").isFile()) {
+                        File pending = new File(serial, "base.tmp");
+                        try (InputStream stream = getAssets().open(asset);
+                                FileOutputStream out = new FileOutputStream(pending)) {
+                            byte[] data = new byte[4096];
+                            int n;
+                            while ((n = stream.read(data)) > 0)
+                                out.write(data, 0, n);
+                        }
+                        if (!pending.renameTo(new File(serial, "base")))
+                            throw new IOException("无法更新演示程序");
                     }
-                    if (!pending.renameTo(new File(serial, "base")))
-                        throw new IOException("无法更新演示程序");
                 }
                 if (!new File(lab, "machine.json").isFile()) {
                     ensure(lab);
@@ -150,8 +152,8 @@ public final class LayerApp extends Application {
             if (!idValid(d.getName()) || d.getName().equals("lab")
                     || !d.getCanonicalFile().getParentFile().equals(parent.getCanonicalFile()))
                 return false;
-            String[] files = {"base", "system.delta", "target", "target.tmp", "target.delta", "initrd",
-                    "sleep.lyr", "sleep.tmp", "initrd.tmp", "machine.json", "machine.json.new",
+            String[] files = {"base", "system.delta", "target", "target.raw", "target.tmp", "target.delta",
+                    "initrd", "sleep.lyr", "sleep.tmp", "initrd.tmp", "machine.json", "machine.json.new",
                     "machine.json.bak"};
             for (String name : files) {
                 File f = new File(d, name);

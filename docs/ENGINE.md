@@ -8,42 +8,50 @@
 
 | 路径 | 主要实现 |
 | --- | --- |
-| [介质识别](../engine/media.cpp) | RAW、QCOW2 v2/v3、ISO 9660、El Torito、PC 启动扇区和 Linux bzImage |
+| [介质识别](../engine/media.cpp) | RAW、QCOW2 v2/v3、ISO 9660、El Torito、PC 启动扇区、Linux bzImage 与 ARM64 Image |
 | [压缩簇](../engine/inflate.cpp) | 有界 DEFLATE 解码，支持存储块、定长和动态 Huffman 表 |
 | [分区与文件](../engine/partition.cpp) | 512 字节逻辑扇区、MBR 主分区、GPT 表与校验、裸 ext 文件系统，查找内核和 initramfs |
 | [引导与固件](../engine/firmware.cpp) | 实模式 BIOS 服务、内存表、Linux 启动参数、内核及初始内存盘装载 |
-| [16/32 位](../engine/cpu.cpp) 与 [64 位](../engine/long.cpp) | 通用寄存器、算术标志、地址变换、分页、异常及部分特权指令 |
+| [x86 16/32 位](../engine/cpu.cpp) 与 [x86-64](../engine/long.cpp) | 通用寄存器、算术标志、地址变换、分页、异常及部分特权指令 |
+| [ARM64](../engine/arm64.cpp)、[访存](../engine/arm_ldst.cpp)、[向量](../engine/arm_vector.cpp) | 小端 AArch64，通用整数、条件分支、独占访问及部分浮点与 NEON 指令 |
+| [ARM64 页表](../engine/arm_mmu.cpp)、[系统寄存器](../engine/arm_system.cpp) | EL0 和 EL1、4 KiB 页、异常返回、权限和地址转换 |
+| [虚拟开发板](../engine/arm_boot.cpp)、[外设](../engine/arm_devices.cpp) | FDT、PL011、[PL031 实时时钟](https://documentation-service.arm.com/static/5fa13c81b1a7c5445f29021e#page=23)、GICv2、通用定时器、PSCI 电源管理和 virtio-mmio |
 | [长模式系统指令](../engine/long_system.cpp)、[浮点](../engine/fpu.cpp)、[向量](../engine/vector.cpp) | 受限的 x86-64、x87、MMX、SSE 至 SSE4.1 指令子集，另有 CRC32C 和 POPCNT |
 | [解码缓存](../engine/cached.cpp) | 存储部分长模式整数指令的操作和寻址形式，执行时重新计算操作数 |
 | [休眠](../engine/checkpoint.cpp) | CPU、设备、串口、显存、物理内存和终端解析状态 |
 | [端口](../engine/ports.cpp) 和 [块设备](../engine/block.cpp) | PIC、PIT、CMOS、COM1、键盘、部分 ATA 和传统 PCI virtio-blk |
 | [物理内存](../engine/memory.cpp)、[虚拟显示](../engine/display.h)、[指针](../engine/pointer.cpp) | 零初始化的匿名内存，独立的 XRGB8888 显存和 PS/2 辅助端口 |
-| [触摸屏](../engine/tablet.cpp) | PCI virtio-input、绝对坐标、直接触摸和输入队列 |
-| [裸机示例](../guest/) | `lab.S` 使用 BIOS、VGA 和键盘，`lab64.S` 使用直接启动协议、E820、COM1 和 IRQ4 |
+| [输入设备](../engine/virt_input.cpp) | PCI 与 MMIO 的 virtio-input 传输、直接触摸、键盘和队列 |
+| [裸机示例](../guest/) | `lab.S` 使用 BIOS、VGA 和键盘，`lab64.S` 使用直接启动协议、E820、COM1 和 IRQ4，`labarm.S` 使用 FDT、PL011 和 PSCI |
 
-引擎只解释来宾指令。没有动态翻译或硬件虚拟化。每个会话各自持有内存和设备。Linux 串口使用 COM1，由 `Terminal` 和 `ConsoleView` 处理。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
+引擎只解释来宾指令。没有动态翻译或硬件虚拟化。每个会话各自持有内存和设备。串口分别使用 x86 的 COM1 和 ARM 的 PL011，由 `Terminal` 和 `ConsoleView` 处理。每台 Linux 虚拟机可独立选择 40、60 或 80 列的串口显示。屏幕分辨率和串口列数分别设置。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
 
-启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/screen_info.h) 提供 VESA 显存，起点为 `0xe0000000`。在虚拟机线程上记录脏行并复用像素数组，界面绘制期间暂停下一次像素复制。串口继续接收输出。虚拟屏幕键盘使用独立的 PS/2 扫描码，坐标根据实际画面和缩放偏移换算。辅助端口实现与 [Linux TouchKit 驱动](https://github.com/torvalds/linux/blob/v4.19/drivers/input/mouse/touchkit_ps2.c) 兼容的单点协议和基础鼠标回退。具体手势行为还取决于来宾的[输入设备分类](https://source.android.com/docs/core/interaction/input/touch-devices)。
+ARM64 在同一权限级和页表代次下复用已检查的取指页偏移，每次都重新从内存读指令，兼容自修改代码。定时器设定、设备访问和新的执行批次会触发中断重检，其余时间按下个计时事件唤醒。PL031 在冷启动时从宿主读取 UTC，之后跟随虚拟时钟。来宾写入时钟不会更改宿主时间。
 
-启用虚拟显示时，另提供 [virtio-input](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 单点触屏。PCI 设备 `1af4:1052` 通过独立的 MMIO 窗口接收驱动配置。驱动准备就绪后，单指事件优先走此设备。一个触点由 `BTN_TOUCH`、`ABS_X`、`ABS_Y` 和 `SYN_REPORT` 四个事件组成。处理前先检查描述符、缓冲区地址和可用数量。此路径不需要宿主系统输入权限。
+x86 启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/screen_info.h) 提供 VESA 显存，起点为 `0xe0000000`。在虚拟机线程上记录脏行并复用像素数组，界面绘制期间暂停下一次像素复制。串口继续接收输出。虚拟屏幕键盘使用独立的 PS/2 扫描码，坐标根据实际画面和缩放偏移换算。辅助端口实现与 [Linux TouchKit 驱动](https://github.com/torvalds/linux/blob/v4.19/drivers/input/mouse/touchkit_ps2.c) 兼容的单点协议和基础鼠标回退。具体手势行为还取决于来宾的[输入设备分类](https://source.android.com/docs/core/interaction/input/touch-devices)。
+
+启用虚拟显示时，另提供 [virtio-input](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 单点触屏。x86 的 PCI 设备 `1af4:1052` 通过独立的 MMIO 窗口接收驱动配置。驱动准备就绪后，单指事件优先走此设备。一个触点由 `BTN_TOUCH`、`ABS_X`、`ABS_Y` 和 `SYN_REPORT` 四个事件组成。处理前先检查描述符、缓冲区地址和可用数量。此路径不需要宿主系统输入权限。
+
+ARM64 的物理内存从 `0x40000000` 开始。启用屏幕后，设备树在 `/chosen` 下描述位于 `0x20000000` 的 XRGB8888 [simple-framebuffer](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/display/simple-framebuffer.yaml)。[virtio-mmio](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/virtio/mmio.yaml) 使用两路磁盘、一路键盘和一路触屏。内存和队列地址在访问前检查。键盘扫描码转换为 Linux 输入事件。屏幕使用 `tty1`，串口使用 `ttyAMA0`，各自接收输入。
 
 ### 解释速度和时钟
 
-常见的 64 位整数指令可以复用解析结果。每次执行都先核对当前代码页、权限和原始指令字节。缓存只处理同一页内最多 8 字节的常用编码，寄存器值、数据地址和内存权限仍在执行时求值。兼容模式、跨页读取和其他编码使用通用路径。离线测试用相同的初始状态运行两种路径，比较寄存器、标志、指令位置和内存内容。
+x86 长模式及其 32 位兼容模式中的常用整数指令可以复用解析结果。每次执行都先核对代码模式、当前代码页、权限和原始指令字节。缓存只处理同一页内最多 8 字节的常用编码，寄存器值、数据地址和内存权限仍在执行时求值。跨页读取和其他编码使用通用路径。离线测试用相同的初始状态运行两种路径，比较寄存器、标志、指令位置和内存内容。
 
 MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多核心。默认在 CPU 空闲时累计约 10 毫秒虚拟时间就把执行权交回 Android。**空闲快进** 将此预算乘以 8 或 32，遇到已启用的定时器中断时仍然唤醒 CPU 处理。它可以缩短等待 DHCP 之类的超时，但不会加速持续执行的计算，实际耗时比例也受负载影响。
 
 ## 启动方式
 
 - **传统 BIOS** 会装载第一个启动扇区或 El Torito 的默认 x86 项。带有启动签名并不保证后续需要的硬件或指令已经实现。
-- **直接启动 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
+- **x86 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
+- **ARM64 Linux** 支持原始 Image、[gzip](https://www.rfc-editor.org/rfc/rfc1952) 格式的 Image.gz 和部分 EFI zboot 封装的 gzip 内核。直接压缩的内核用前 1 KiB 输入试解出 64 字节的头部，启动时校验完整流的长度和 CRC32。解压上限为 128 MiB。引擎按 [ARM64 启动协议](https://www.kernel.org/doc/html/latest/arch/arm64/booting.html) 放置内核、[设备树](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html) 和初始内存盘，从 EL1 直接跳入内核。此路径不会执行 EFI 引导程序。
 - **Android-x86** 检查 ISO 根目录的 `kernel`、`initrd.img`、`ramdisk.img` 和 `system.sfs` 或 `system.img`。长模式支持平坦的 32 位兼容代码段，在中断、系统调用和返回时切换解码模式。为缓解软件解释时来宾服务超时，64 位 Android-x86 在首次进入用户态后每 64 条指令推进一个虚拟时钟计数。空闲跳时独立于这个比例，来宾时间与宿主时间不一定同步。
 - **ISO** 会检查根目录和常见启动目录中的内核及配套文件。Alpine virt/standard 可使用 Live 预设。匹配 Debian 安装器内核和 `initrd.gz` 时采用文本前端。Linux 驱动就绪后，ISO 通常作为只读 `/dev/vda`，可选目标盘为 `/dev/vdb`。
-- **双架构** 在已知目录中最多检查 32 个目录和 128 个候选文件。每种架构取第一个可识别的内核，优先匹配同目录、同后缀的 initrd。位数取自内核头。引导脚本、菜单和卷标不会作为命令执行。
+- **多架构** 在已知目录中最多检查 32 个目录和 128 个候选文件。每种架构取第一个可识别的内核，优先匹配同目录、同后缀的 initrd。按内核头区分 x86、x86-64 与 ARM64。默认按 x86-64、ARM64、x86 的顺序选择，升级保留原先有效的架构。引导脚本、菜单和卷标不会作为命令执行。
 - **兼容性提示** 使用 [PE 机器类型](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) 和 [UEFI 启动路径](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) 识别部分 EFI 介质。Windows 识别要求启动管理器及 `sources/boot.wim` 的 WIM 签名。此检查只覆盖可读的 ISO 9660 目录，不解析 UDF。
 - **已安装系统** 会尝试从普通 ext2/3/4 布局的根目录或 `/boot` 加载 `vmlinuz`、`vmlinuz-*` 或 `bzImage`，并寻找相应的 initrd 或 initramfs。支持传统间接块和部分 extent 布局，不跟随符号链接。默认根分区取内核所在卷。单独的启动分区需要按实际情况自定义 `root=`。
 - **目标盘重启** 优先检查合并了磁盘改动的目标盘。找到兼容内核就作为 `/dev/vda` 直接启动，否则尝试 BIOS 路径。创建空白盘只提供空间，安装和分区需要由来宾完成。
-- **独立 bzImage** 可在创建后通过高级参数挂载外部 initrd。自定义模式替换发行版附加参数，保留引擎设置的基础参数。导入器不会从镜像里的引导配置执行宿主命令。
+- **独立 bzImage 或 Image** 可在创建后通过高级参数挂载外部 initrd。自定义模式替换发行版附加参数，保留引擎设置的基础参数。导入器不会从镜像里的引导配置执行宿主命令。
 
 目前不解析加密卷、LVM、分离的 QCOW2 backing 文件、扩展 L2 表和 Zstandard 压缩簇。没有完整的 UEFI 或 PC 芯片组实现。尚未实现的指令、设备或驱动组合可能导致启动停止或卡在等待设备的阶段。请勿用实验性解释器处理不可信输入。
 
@@ -56,17 +64,21 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 | `machine.json` | 通过 AtomicFile 保存的配置 |
 | `sleep.lyr`、`sleep.tmp` | 单次恢复记录及写入中的临时文件 |
 | `base`、`system.delta` | 只读镜像副本和可写介质的改动 |
-| `target`、`target.delta` | 可选空白硬盘和写入的内容 |
+| `target.raw` | 0.6 起创建的空白硬盘，最大 64 GiB，直接读写独立的稀疏文件 |
+| `target`、`target.delta` | 0.5 及更早版本创建的空白硬盘和差分文件，继续按原格式读写 |
 | `initrd` | 可选的外部初始内存盘 |
-| `lab/serial64/base`（相对于 machines） | 随 APK 更新的内置 64 位演示 |
+| `lab/serial64/base`（相对于 machines） | 随 APK 更新的内置 x86-64 演示 |
+| `lab/serialArm/base`（相对于 machines） | 随 APK 更新的 ARM64 演示 |
 
 差分盘有 16 字节文件头，记录 `LYRD`、版本和基础盘长度。每条记录保存 4 KiB 的数据及 8 字节页号和校验字段。首次写入时从基础盘复制整页，后续读取优先查差分盘。每个差分盘最多包含 1,048,576 个不同页。文件头与页索引会在打开时检查，数据页没有完整的崩溃恢复日志。避免在来宾写盘时强制退出。
 
-应用会为导入预留 128 MiB 可用空间。预留空间无法保证未来写盘一定成功。磁盘配置和内核参数属于本地数据，不会自动同步。
+只有应用新建的 `target.raw` 使用直接写入。来宾写到第一扇区的内容不会当作 QCOW2 头重新解析。磁盘容量用 64 位偏移，写入前按整笔请求检查范围。休眠会同步新盘并记录其长度和修改时间。
+
+应用会为导入预留 128 MiB 可用空间。稀疏盘的逻辑容量可以大于设备当前剩余空间。写盘时仍需要足够的实际空间。磁盘配置和内核参数属于本地数据，不会自动同步。
 
 ### 休眠记录
 
-0.5 版的休眠格式 v2 还保存触屏队列和按下状态。读取 0.4 版的 v1 记录时沿用原有的 PS/2 输入，完整关机后重新启动才会出现新触屏。
+ARM64 使用休眠格式 v4，并可读回不含实时时钟状态的 v3 记录。v4 保存虚拟时钟和闹钟，还记录通用和向量寄存器、系统寄存器、定时器、GIC、串口及虚拟输入输出状态。x86 继续写入 v2。该格式从 0.5 版开始保存触屏队列和按下状态。读取 0.4 版的 v1 记录时沿用原有的 PS/2 输入，完整关机后重新启动才会出现新触屏。
 
 运行菜单触发休眠时，虚拟机线程处理待发按键、同步差分盘，按实际写入量为存储保留 128 MiB 空间。文件先写到临时路径，同步成功后才在原目录重命名。保存失败时虚拟机仍可继续运行。应用启动时忽略并清理未发布的临时文件。
 
@@ -76,4 +88,4 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 
 ## 参考规范
 
-实现依据 [Intel 架构手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)、[Linux x86 启动协议](https://docs.kernel.org/arch/x86/boot.html)、[VIRTIO](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)、[QCOW2 磁盘格式](https://www.qemu.org/docs/master/interop/qcow2.html)、[RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)、[GPT](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html) 和 [ext4 磁盘布局](https://docs.kernel.org/filesystems/ext4/)。Debian 的文本安装选项见[安装手册](https://www.debian.org/releases/stable/amd64/ch05s03.en.html)。
+实现依据 [Intel 架构手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)、[Arm 架构手册](https://developer.arm.com/documentation/ddi0487/latest/)、[Linux x86 启动协议](https://docs.kernel.org/arch/x86/boot.html)、[VIRTIO](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)、[QCOW2 磁盘格式](https://www.qemu.org/docs/master/interop/qcow2.html)、[RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)、[GPT](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html) 和 [ext4 磁盘布局](https://docs.kernel.org/filesystems/ext4/)。Debian 的文本安装选项见 [amd64 手册](https://www.debian.org/releases/stable/amd64/ch05s03.en.html) 和 [arm64 手册](https://www.debian.org/releases/stable/arm64/ch05s03.en.html)。

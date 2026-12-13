@@ -26,16 +26,16 @@ python -B tools/build.py
 | `python -B tools/build.py` | `dist/Layer.apk` 和 SHA-256 文件，含 arm64-v8a 与 x86_64 |
 | `python -B tools/build.py --abi arm64-v8a` | `dist/Layer-arm64-v8a.apk` |
 | `python -B tools/build.py --abi x86_64` | `dist/Layer-x86_64.apk` |
-| `python -B tools/build.py --guest-only` | `build/lab.img` 和 `build/lab64.img`，只需 NDK |
+| `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img` 和 `build/labarm.img`，只需 NDK |
 | `python -B tools/build.py --unsigned` | `build/Layer-unsigned.apk`，留作独立签名 |
 
-APK 包名为 `dev.layer.vm`。脚本编译 Java 和两个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
+APK 包名为 `dev.layer.vm`。脚本编译 Java 和三个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
 
 首次签名构建会在 `.local/` 生成独立的签名密钥和口令。后续构建会复用它们。请保留私密备份，两者都不要提交。自己从另一份源码构建的 APK 默认具有不同签名，无法直接覆盖已安装的另一签名版本。卸载会删除私有虚拟机数据。
 
 ## 测试
 
-让 `CXX` 指向宿主编译器的可执行文件，或将 `clang++`、`g++` 放到 PATH。测试会在 `build/` 下使用临时目录，合成测试盘并运行两个演示程序、32/64 位测试内核、磁盘和终端测试。
+让 `CXX` 指向宿主编译器的可执行文件，或将 `clang++`、`g++` 放到 PATH。测试会在 `build/` 下使用临时目录，合成测试盘并运行三个演示程序、x86 与 ARM64 测试内核、磁盘和终端测试。
 
 ```sh
 python -B tests/check.py
@@ -52,8 +52,11 @@ python -B tests/check.py --runner-only
 ```sh
 python -B tests/check.py --freedos x86BOOT.img
 python -B tests/check.py --alpine32 alpine-virt-3.24.4-x86.iso --alpine64 alpine-virt-3.24.4-x86_64.iso --full
+python -B tests/check.py --alpine-arm64 alpine-virt-3.24.4-aarch64.iso --full
 python -B tests/check.py --cirros cirros-0.6.3-x86_64-disk.img
-python -B tests/check.py --debian mini.iso
+python -B tests/check.py --cirros-arm64 cirros-0.6.3-aarch64-disk.img
+python -B tests/check.py --debian amd64/mini.iso
+python -B tests/check.py --debian-arm64 arm64/mini.iso
 python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
 ```
 
@@ -62,26 +65,32 @@ python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
 | [FreeDOS 1.4](https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.4/) 的 1.44 MB 启动软盘 `x86BOOT.img` | `552f7cbb0625960c050a3e682a4d2121cc2ffdfa9dc9d592ccd49edf179333dc` |
 | [Alpine virt 3.24.4 x86](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86/) | `cccf118b601128c81007b98260b9778be077c586c1fd12e04023cb975cc7f4a1` |
 | [Alpine virt 3.24.4 x86_64](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/) | `157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f` |
+| [Alpine virt 3.24.4 aarch64](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/) | `cf88d8ba67389d20d9ed307366b52e487c15d7d3ee3233b62b95f709daa1d430` |
 | [CirrOS 0.6.3 x86_64](https://download.cirros-cloud.net/0.6.3/) | `7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b` |
+| [CirrOS 0.6.3 aarch64](https://download.cirros-cloud.net/0.6.3/) | `611879b8299363fe60ff0f84982e4da08e63f476e8481170223db982959783cb` |
 | [Android-x86 9.0-r2 x86_64](https://www.android-x86.org/releases/releasenote-9-0-r2.html) | `f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e` |
 | [Debian 13 amd64 mini.iso](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/)（6.12.117+deb13-amd64） | `d69ef04351f88be12f06a226a5b798d561ad4fa317e4ec74f4cce6a621ff9b1e` |
+| [Debian 13 arm64 mini.iso](https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/) | `d0da530b8ef7dd9217173bfcc2d771c7efb3f74193cffe28ea56bd41c0c6dba9` |
 
-Debian 的 `current` 地址随版本更新，使用新版本时以官网当期 [SHA256SUMS](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/SHA256SUMS) 为准。测试会再次比较启动前后的原文件摘要。CirrOS 测试会对同一份新差分盘冷启动两次，检查第二次使用第一次写入的根文件系统。
+Debian 的 `current` 地址随版本更新，使用新版本时请核对官网的 [amd64 校验表](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/SHA256SUMS) 或 [arm64 校验表](https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/SHA256SUMS)。测试会再次比较启动前后的原文件摘要。CirrOS 测试会对同一份新差分盘冷启动两次，检查第二次使用第一次写入的根文件系统。
+
+CirrOS 0.6.3 的 ARM64 样本在运行初始化脚本时报告过一次 `Segmentation fault`，随后继续启动。来宾包含 uClibc 1.0.41，指令记录显示应用访问线程本地存储时出现无效地址。上游[后来修过 ARM64 的线程本地存储重定位](https://lists.busybox.net/pipermail/buildroot/2025-September/786843.html)。目前未独立证明两者有相同根因。保留原镜像，测试只验证启动和磁盘复用。
 
 ### 命令行调试
 
 ```sh
 build/layer-run build/lab64.img --ram 128 --steps 50000
+build/layer-run build/labarm.img --ram 177 --steps 50000 --arch arm64
 build/layer-run alpine-virt-3.24.4-x86_64.iso --ram 384 --steps 11000000000 --expect "localhost login:"
 build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delta --steps 30000000000 --expect "cirros login:"
 ```
 
 - `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
-- `--bits 32` 和 `--bits 64` 可指定 Linux 内核架构。默认优先选择 64 位，指定的位数不存在时返回错误。
-- `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。`--expect` 匹配串口输出后结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
+- `--bits 32` 和 `--bits 64` 按位数选内核。要指定架构，请单独使用 `--arch x86`、`--arch x86_64` 或 `--arch arm64`。镜像不含此架构时会报告错误。
+- `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。支持多组 `--upon` 和 `--keys`，按顺序分别等待登录提示、shell 等新输出。`--expect` 在最后一次发送之后匹配串口输出并结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
 - `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。
 - `--sample` 定期打印寄存器，`--trace` 从指定指令序号开始输出跟踪。诊断信息写入标准错误，来宾终端写入标准输出。日志可能含来宾屏幕信息，请先检查再分享。
-- `--display 960x600` 提供 VESA 帧缓冲区，宿主测试程序继续从串口发送和接收文字。使用 `--android9` 会测试镜像自动识别、调试终端、版本属性和来宾内的实际分辨率。
+- `--display 960x600` 为 x86 提供 VESA，为 ARM64 提供 simple-framebuffer，宿主测试程序继续从串口发送和接收文字。使用 `--android9` 会测试镜像自动识别、调试终端、版本属性和来宾内的实际分辨率。
 
 ### 在 APK 里验证 Android-x86 输入
 
@@ -95,6 +104,12 @@ cat /proc/bus/input/devices
 ```
 
 第一段调试终端可能还没有加载触屏驱动，正常启动时会自行探测。在 `Layer Touchscreen` 的 `Handlers` 行找到 `eventN`，检查 `PROP=2`。假如是 `event0`，输入 `getevent -c 6 /dev/input/event0`，点击一次屏幕中间。应有按下、抬起和两个接近 `00000400` 的坐标。事件编号随驱动加载顺序而变。可用 `modprobe psmouse` 单独验证兼容模式。
+
+### ARM64 验证
+
+在 APK 中导入 Alpine virt aarch64 ISO，选 **正常启动**、**384 MiB**、**屏幕优先**。使用 640 × 480，等待 `localhost login:` 出现。输入 `root` 登录，运行 `uname -m` 应显示 `aarch64`。运行 `cat /proc/fb` 和 `cat /proc/bus/input/devices` 可检查显示驱动、Layer Keyboard 与 Layer Touchscreen。切到串口可以独立登录。换成 Debian arm64 的 mini.iso，使用默认 1024 MiB 和串口，检查语言列表后关闭即可。
+
+离线测试的 [AArch64 裸机程序](../tests/guestArm.S) 检查 SIMD、独占读写、屏幕跨页访问、用户态权限、定时中断、实时时钟、同步异常和系统调用。测试会在虚拟闹钟到期前休眠，恢复后再校验闹钟和 GIC 中断。另行验证驱动暂时没有空闲缓冲区时连续输入 1000 个带 Shift 的字符。另有三架构 ISO 测试检查内核与初始内存盘的配对。
 
 ### 休眠和长模式验证
 

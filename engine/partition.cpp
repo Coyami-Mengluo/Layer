@@ -41,16 +41,6 @@ struct Volume {
     int number;
 };
 
-u32 crc32(const u8* data, size_t n) {
-    u32 crc = ~0u;
-    for (size_t i = 0; i < n; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++)
-            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
-    }
-    return ~crc;
-}
-
 std::vector<Volume> volumes(Disk& disk) {
     std::vector<Volume> parts;
     auto add = [&](u64 sector, u64 count, int n) {
@@ -241,7 +231,8 @@ class Ext {
     bool search(const std::vector<Entry>& entries, Boot& b) {
         std::vector<Entry> candidates;
         for (const auto& e : entries) {
-            if (e.name == "vmlinuz" || e.name.starts_with("vmlinuz-") || e.name == "bzImage")
+            if (e.name == "vmlinuz" || e.name.starts_with("vmlinuz-") || e.name == "bzImage" ||
+                e.name == "Image" || e.name == "Image.gz" || e.name.starts_with("Image-"))
                 candidates.push_back(e);
         }
         std::sort(candidates.begin(), candidates.end(),
@@ -251,15 +242,19 @@ class Ext {
             if (++tried > 24)
                 break;
             auto node = inode(e.number);
-            if (!node.regular() || node.size < 4096)
+            if (!node.regular() || node.size < 512)
                 continue;
-            Region candidate = contents(node, 64 << 20);
-            u8 h[1024];
-            readRegion(disk, candidate, 0, h, sizeof h);
-            if (std::memcmp(h + 0x202, "HdrS", 4) || le16(h + 0x206) < 0x203 || !(h[0x211] & 1))
+            Region candidate = contents(node, 128 << 20);
+            u8 h[1024]{};
+            readRegion(disk, candidate, 0, h, std::min<size_t>(candidate.bytes, sizeof h));
+            Boot header;
+            if (!header.armHeader(h, candidate.bytes) &&
+                (candidate.bytes < 4096 || std::memcmp(h + 0x202, "HdrS", 4) || le16(h + 0x206) < 0x203 ||
+                 !(h[0x211] & 1)))
                 continue;
             Region initrd;
-            std::string suffix = e.name.substr(std::min<size_t>(7, e.name.size()));
+            std::string suffix =
+                    e.name.substr(std::min<size_t>(e.name.starts_with("Image") ? 5 : 7, e.name.size()));
             for (const auto& rd : entries) {
                 if (rd.name != "initrd.img" + suffix && rd.name != "initramfs" + suffix &&
                     rd.name != "initramfs" + suffix + ".img" && rd.name != "initrd" + suffix &&
@@ -275,8 +270,12 @@ class Ext {
             b.initrd = std::move(initrd);
             b.kind = Boot::Kernel;
             b.rootPartition = vol.number;
-            b.longKernel = le16(h + 0x206) >= 0x20c && (le16(h + 0x236) & 1);
-            b.detail = b.longKernel ? "Linux · x86-64 · 硬盘" : "Linux · x86 · 硬盘";
+            b.arm64 = header.arm64;
+            b.compressedArm = header.compressedArm;
+            b.longKernel = b.arm64 || (le16(h + 0x206) >= 0x20c && (le16(h + 0x236) & 1));
+            b.detail = b.arm64        ? "Linux · ARM64 · 硬盘"
+                       : b.longKernel ? "Linux · x86-64 · 硬盘"
+                                      : "Linux · x86 · 硬盘";
             return true;
         }
         return false;

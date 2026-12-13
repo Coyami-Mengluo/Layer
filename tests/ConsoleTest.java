@@ -14,10 +14,26 @@ public final class ConsoleTest {
     }
 
     private static int cell(Terminal t, int x, int y) {
-        return t.cells[(x + y * Terminal.COLS) * 2] & 255;
+        return t.cells[(x + y * t.columns) * 2] & 255;
     }
 
     public static void main(String[] args) throws java.io.IOException {
+        for (int cols : new int[] {40, 60, 80}) {
+            Terminal narrow = new Terminal(cols), copy = new Terminal(cols);
+            send(narrow, "X".repeat(cols) + "Y");
+            require(cell(narrow, cols - 1, 0) == 'X' && cell(narrow, 0, 1) == 'Y',
+                    "wrap at configured width");
+            send(narrow, "\033[999;999H\033[6n");
+            require(narrow.queryReply().equals("\033[25;" + cols + "R"), "cursor respects grid");
+            copy.restore(narrow.freeze(false, false));
+            send(copy, "Z\n");
+            require(cell(copy, cols - 1, 23) == 'Z', "scroll restored custom width");
+            try {
+                new Terminal(cols == 80 ? 40 : 80).restore(narrow.freeze(false, false));
+                throw new AssertionError("incompatible terminal width");
+            } catch (java.io.IOException expected) {
+            }
+        }
         Terminal before = new Terminal(), after = new Terminal();
         send(before, "Layer\0337\033[1;3");
         byte[] state = before.freeze(false, true);
@@ -91,7 +107,7 @@ public final class ConsoleTest {
             t.receive(bytes);
             send(t, "\033[99999;99999H\033[429P\033[?25h");
             int pos = (t.cells[4000] & 255) | ((t.cells[4001] & 255) << 8);
-            require(pos < Terminal.SCREEN || pos == 65535, "cursor outside terminal");
+            require(pos < t.screen || pos == 65535, "cursor outside terminal");
         }
         Pacer cap = new Pacer(2);
         require(cap.batch(true) == 12000, "batch size");

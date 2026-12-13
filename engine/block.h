@@ -1,13 +1,15 @@
 #pragma once
 #include "media.h"
-#include "tablet.h"
+#include "virt_input.h"
 #include <span>
 
 namespace layer {
-// Two legacy PCI functions for the direct Linux boot path. DMA addresses are
-// always offsets into Machine::ram. Host files and host addresses stay private.
+// Two block devices. The x86 PCI and ARM MMIO transports share the same
+// bounded request decoder. No guest descriptor contains a host address.
 class BlockBus {
     friend class Checkpoint;
+    friend class Arm64;
+    static constexpr unsigned capacity = 128;
 
     struct Device {
         Disk* disk = nullptr;
@@ -22,7 +24,8 @@ class BlockBus {
         u32 read(u8 reg, int width);
         void write(u8 reg, int width, u32 value, std::span<u8> ram);
         void notify(std::span<u8> ram);
-        u32 request(u8* table, u16 index, std::span<u8> ram);
+        void submit(std::span<u8> ram, u64 origin, u64 desc, u64 driver, u64 device, unsigned count);
+        u32 request(u8* table, u16 index, std::span<u8> ram, u64 origin, unsigned limit);
     };
 
     Device devices[2]{};
@@ -30,7 +33,7 @@ class BlockBus {
     Device* selected();
 
   public:
-    Tablet tablet;
+    VirtInput tablet;
     void attach(Disk* source, Disk* target, bool writableSource = false);
     bool input(u16 port, int width, u32& data);
     bool output(u16 port, int width, u32 data, int& irq, std::span<u8> ram);

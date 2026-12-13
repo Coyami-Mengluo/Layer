@@ -1,0 +1,141 @@
+#pragma once
+#include "memory.h"
+#include "virt_input.h"
+#include <bit>
+#include <deque>
+
+namespace layer {
+class Machine;
+
+class Arm64 {
+    friend class Checkpoint;
+
+  public:
+    static constexpr u64 base = 0x40000000;
+    static constexpr u32 framebuffer = 0x20000000;
+    static constexpr u32 hz = 62500000, gicBase = 0x8000000, cpuBase = 0x8010000, uartBase = 0x9000000;
+    static constexpr u32 rtcBase = 0x9010000;
+
+    explicit Arm64(Machine& host) : m(host) {}
+
+    void start(const Bytes& image, const Bytes& initrd, const std::string& arguments);
+    void run(unsigned budget);
+    void type(const std::string& text);
+    void key(int scan, bool down);
+    std::string status() const;
+
+    void debug(bool state) { trace = state; }
+
+  private:
+    Machine& m;
+    static constexpr u32 N = 1u << 31, Z = 1u << 30, C = 1u << 29, V = 1u << 28, NZCV = N | Z | C | V;
+    static constexpr u64 pageMask = ~4095ULL;
+
+    struct Vec {
+        u64 lo = 0, hi = 0;
+    };
+
+    struct Timer {
+        u32 ctl = 0;
+        u64 compare = UINT64_MAX;
+    };
+
+    struct Trap {};
+
+    u64 x[31]{}, sp[2]{}, pc = 0, here = 0;
+    Vec vec[32]{};
+    u32 ps = 0x3c5, fpcr = 0, fpsr = 0, last = 0;
+    u64 vbar = 0, elr = 0, spsr = 0, far = 0, esr = 0, par = 0, context = 0;
+    u64 tpidr[3]{}, cpacr = 0, mair = 0, sctlr = 0x30d00800, tcr = 0, ttbr[2]{};
+    u64 exclusive = ~0ULL;
+    unsigned exclusiveSize = 0;
+    u32 cntkctl = 0;
+    Timer timers[2];
+    // The PL031 starts with host UTC and then follows the guest counter.
+    // Clock changes and alarms remain private to this VM.
+    u32 rtcLoad = 0, rtcMatch = 0;
+    u64 rtcStart = 0, rtcDeadline = UINT64_MAX;
+    bool rtcEnabled = false;
+    u32 rtcNow() const;
+    void scheduleAlarm(bool cleared);
+
+    struct Transport {
+        u64 desc = 0, driver = 0, device = 0;
+        u32 bank = 0, driverBank = 0, high = 0, selector = 0, count = 0;
+        bool ready = false;
+    };
+
+    Transport disks[2];
+    VirtInput keyboard;
+    u32 diskRead(unsigned index, u32 offset, unsigned size);
+    void diskWrite(unsigned index, u32 offset, u32 value);
+    std::deque<u8> input;
+    u32 uart[16]{};
+    u32 dist = 0, ctl = 0, pmr = 0xff, gicCfg[4]{};
+    u64 enable = 65535, pending = 0, active = 0, group = 0;
+    u8 priority[64]{};
+    bool trace = false;
+
+    // The cached entries contain guest page addresses only, never host pointers.
+    enum Access : unsigned { Read, Write, Execute };
+
+    struct Translation {
+        u64 key = 0;
+        u32 address = 0, epoch = 0;
+    };
+
+    static constexpr unsigned slots = 2048;
+    Translation cache[3][slots];
+    u32 epoch = 1;
+    void invalidate();
+    u64 translate(u64 va, Access access, bool asUser = false);
+    u64 walk(u64 va, Access access, bool user);
+    u64 load(u64 a, unsigned size, bool asUser = false);
+    void store(u64 a, unsigned size, u64 value, bool asUser = false);
+    u32 codePage(u64 address);
+    void exception(u32 syndrome, u64 fault, u64 address, bool irq = false);
+    [[noreturn]] void abort(u64 va, Access access, unsigned code);
+    u32 readDevice(u64 addr, unsigned size);
+    void writeDevice(u64 addr, unsigned size, u32 value);
+    unsigned irq() const;
+    u64 nextIrq = 0;
+    void checkIrq();
+    void sleep();
+    u64 sysread(unsigned op);
+    void syswrite(unsigned op, u64 value);
+    void system(u32 i);
+    void memory(u32 i);
+    void vector(u32 i);
+    void step(u32 i);
+
+    bool el1() const { return ps & 4; }
+
+    u64 get(unsigned n) const { return n == 31 ? 0 : x[n]; }
+
+    u64 regsp(unsigned n) const { return n == 31 ? sp[ps & 1] : x[n]; }
+
+    void set(unsigned n, u64 v, bool wide = true) {
+        if (n != 31)
+            x[n] = wide ? v : u32(v);
+    }
+
+    void setsp(unsigned n, u64 v, bool wide = true) {
+        if (n == 31)
+            sp[ps & 1] = wide ? v : u32(v);
+        else
+            set(n, v, wide);
+    }
+
+    void flags(u64 a, u64 b, u64 result, bool wide);
+    bool cond(unsigned c) const;
+
+    static constexpr u64 mask(unsigned n) { return n >= 64 ? ~0ULL : ((1ULL << n) - 1); }
+
+    static i64 sign(u64 v, unsigned bits) {
+        u64 top = 1ULL << (bits - 1);
+        return i64(((v & mask(bits)) ^ top) - top);
+    }
+
+    [[noreturn]] void unsupported(const char* reason) const;
+};
+} // namespace layer

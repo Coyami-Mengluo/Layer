@@ -179,9 +179,16 @@ Bytes Image::read(u64 at, size_t n) {
     return r;
 }
 
+Disk::Disk(PrivateBlank blank) : raw(&blank.file) {
+    // The first sectors belong solely to the guest. Never parse their contents
+    // as a host file header, even if they happen to look like QCOW2.
+    if (raw->size < 512 || raw->size % 512 || raw->size > (64ULL << 30))
+        throw Error("虚拟硬盘容量无效");
+}
+
 // Each record stores one page and its base index. An interrupted index write is
 // detected, not treated as a different page. Original images are always immutable.
-Disk::Disk(Image& img, const std::string& path) : base(img) {
+Disk::Disk(Image& img, const std::string& path) : base(&img) {
     if (path.empty())
         return;
     FILE* probe = std::fopen(path.c_str(), "rb");
@@ -214,9 +221,13 @@ Disk::Disk(Image& img, const std::string& path) : base(img) {
 
 void Disk::read(u64 at, void* dst, size_t n) {
     checkRange(size(), at, n);
+    if (raw) {
+        raw->read(at, dst, n);
+        return;
+    }
     u8* out = static_cast<u8*>(dst);
     if (map.empty()) {
-        base.read(at, dst, n);
+        base->read(at, dst, n);
         return;
     }
     while (n) {
@@ -226,7 +237,7 @@ void Disk::read(u64 at, void* dst, size_t n) {
         if (it != map.end())
             delta->read(it->second + within, out, chunk);
         else
-            base.read(at, out, chunk);
+            base->read(at, out, chunk);
         out += chunk;
         at += chunk;
         n -= chunk;
@@ -235,6 +246,11 @@ void Disk::read(u64 at, void* dst, size_t n) {
 
 void Disk::write(u64 at, const void* src, size_t n) {
     checkRange(size(), at, n);
+    if (raw) {
+        raw->write(at, src, n);
+        raw->flush();
+        return;
+    }
     if (!delta)
         throw Error("此介质为只读");
     auto* in = static_cast<const u8*>(src);
@@ -249,7 +265,7 @@ void Disk::write(u64 at, const void* src, size_t n) {
             u64 start = at - within;
             put32(bytes, page);
             put32(bytes + 4, ~page);
-            base.read(start, bytes + 8, std::min<u64>(Page, size() - start));
+            base->read(start, bytes + 8, std::min<u64>(Page, size() - start));
             std::memcpy(bytes + 8 + within, in, chunk);
             u64 next = delta->size;
             delta->write(next, bytes, sizeof bytes);
@@ -264,11 +280,15 @@ void Disk::write(u64 at, const void* src, size_t n) {
 }
 
 void Disk::flush() {
+    if (raw)
+        raw->flush();
     if (delta)
         delta->flush();
 }
 
 void Disk::sync() {
+    if (raw)
+        raw->sync();
     if (delta)
         delta->sync();
 }
@@ -318,9 +338,17 @@ std::vector<Record> list(Image& img, Region dir) {
 }
 
 bool kernelImage(Image& img, Region r, Boot& b) {
+    if (r.bytes < 512 || r.bytes > 128 * 1024 * 1024)
+        return false;
+    auto h = img.read(r.start, std::min(r.bytes, 1024u));
+    if (b.armHeader(h.data(), r.bytes)) {
+        b.kind = Boot::Kernel;
+        b.linuxImage = r;
+        b.detail = "Linux · ARM64";
+        return true;
+    }
     if (r.bytes < 4096 || r.bytes > 64 * 1024 * 1024)
         return false;
-    auto h = img.read(r.start, 1024);
     if (!same(&h[0x202], "HdrS"))
         return false;
     if (le16(&h[0x206]) < 0x203 || !(h[0x211] & 1)) {
@@ -360,7 +388,8 @@ bool bootDirectory(const std::string& name) {
     return name == "boot" || name == "isolinux" || name == "casper" || name == "live" ||
            name == "install.386" || name == "install.amd" || name == "install.amd64" || name == "i386" ||
            name == "i686" || name == "x86" || name == "x86_64" || name == "amd64" || name == "arch" ||
-           name == "linux32" || name == "linux64";
+           name == "linux32" || name == "linux64" || name == "arm64" || name == "aarch64" ||
+           name == "install.arm64";
 }
 
 Region initrdFor(const Record& kernel, const std::vector<Record>& files, bool debian) {
@@ -394,14 +423,27 @@ const Record* findEntry(const std::vector<Record>& entries, const char* name, bo
     return nullptr;
 }
 
-bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot& b, unsigned bits) {
+bool armInstaller(Image& img, const std::vector<Record>& entries) {
+    auto disk = findEntry(entries, "_disk", true);
+    if (!disk || !findEntry(entries, "initrd.gz"))
+        return false;
+    auto meta = list(img, disk->data);
+    auto info = findEntry(meta, "info");
+    if (!info || info->data.bytes > 512)
+        return false;
+    auto data = img.read(info->data.start, info->data.bytes);
+    std::string text(data.begin(), data.end());
+    return text.starts_with("Debian GNU/Linux ") && text.find("arm64 - netboot") != std::string::npos;
+}
+
+bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot& b, unsigned target) {
     struct Folder {
         Region data;
         unsigned level;
     };
 
     std::vector<Folder> dirs{{root, 0}};
-    Boot modes[2], rejected;
+    Boot i386, amd64, arm, rejected;
     unsigned budget = 128;
     for (size_t i = 0; i < dirs.size() && budget; ++i) {
         const auto level = dirs[i].level;
@@ -419,7 +461,8 @@ bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot
                 continue;
             }
             if (!(e.name.starts_with("vmlinuz") || e.name == "bzimage" || e.name == "linux" ||
-                  e.name == "kernel"))
+                  e.name == "kernel" || e.name == "image" || e.name == "image.gz" ||
+                  e.name.starts_with("image-")))
                 continue;
             if (!budget)
                 break;
@@ -431,25 +474,46 @@ bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot
                 rejected = std::move(candidate);
                 continue;
             }
-            auto& slot = modes[candidate.longKernel];
+            auto& slot = candidate.arm64 ? arm : candidate.longKernel ? amd64 : i386;
             if (slot.kind == Boot::Kernel)
                 continue;
-            candidate.debianInstaller = !b.alpine && debianSetup(img, e, files);
+            candidate.debianInstaller =
+                    !b.alpine && (candidate.arm64 ? (!i && e.name == "linux" && armInstaller(img, files))
+                                                  : debianSetup(img, e, files));
             candidate.initrd = initrdFor(e, files, candidate.debianInstaller);
-            candidate.androidX86 = !i && e.name == "kernel" && candidate.initrd.bytes &&
-                                   findEntry(files, "initrd.img") && findEntry(files, "ramdisk.img") &&
+            candidate.androidX86 = !candidate.arm64 && !i && e.name == "kernel" &&
+                                   candidate.initrd.bytes && findEntry(files, "initrd.img") &&
+                                   findEntry(files, "ramdisk.img") &&
                                    (findEntry(files, "system.sfs") || findEntry(files, "system.img"));
             slot = std::move(candidate);
-            if (modes[0].bootable() && modes[1].bootable()) {
-                b = std::move(modes[bits != 32]);
-                b.dual = true;
-                return true;
-            }
+            if (i386.bootable() && amd64.bootable() && arm.bootable())
+                break;
         }
+        if (i386.bootable() && amd64.bootable() && arm.bootable())
+            break;
     }
-    if (modes[0].bootable() || modes[1].bootable())
-        b = std::move(modes[modes[1].bootable()]);
-    else if (rejected.kind == Boot::Unsupported)
+    // Preserve x86-64 as the default for existing dual images. For an
+    // i386 + AArch64 pair prefer the 64-bit kernel on a fresh import.
+    unsigned available = 0, debian = 0, android = 0;
+    for (auto* option : {&i386, &amd64, &arm}) {
+        available |= option->architecture();
+        if (option->androidX86)
+            android |= option->architecture();
+        if (option->debianInstaller)
+            debian |= option->architecture();
+    }
+    for (auto* choice : {&amd64, &arm, &i386}) {
+        if (!choice->bootable() || (target && !(target & choice->architecture())))
+            continue;
+        b = std::move(*choice);
+        b.choices = available;
+        b.debianTargets = debian;
+        b.androidTargets = android;
+        return true;
+    }
+    if (available)
+        throw Error("镜像中没有对应架构的内核");
+    if (rejected.kind == Boot::Unsupported)
         b = std::move(rejected);
     else
         return false;
@@ -520,7 +584,7 @@ bool windowsMedia(Image& img, const std::vector<Record>& entries) {
     return std::memcmp(sig.data(), "MSWIM\0\0\0", 8) == 0;
 }
 
-bool optical(Image& img, Boot& b, unsigned bits) {
+bool optical(Image& img, Boot& b, unsigned target) {
     if (img.size() < 18 * 2048)
         return false;
     Region root;
@@ -545,7 +609,7 @@ bool optical(Image& img, Boot& b, unsigned bits) {
     if (!img.qcow())
         b.format = "ISO";
     auto entries = list(img, root);
-    if (root.bytes && findLinux(img, root, entries, b, bits))
+    if (root.bytes && findLinux(img, root, entries, b, target))
         return true;
     auto arch = efiArchitecture(img, entries);
     if (windowsMedia(img, entries)) {
@@ -592,7 +656,7 @@ bool optical(Image& img, Boot& b, unsigned bits) {
     return true;
 }
 
-Boot detect(Image& img, unsigned bits) {
+Boot detect(Image& img, unsigned target) {
     Boot b;
     b.bytes = img.size();
     b.format = img.qcow() ? "QCOW2" : "IMG";
@@ -607,17 +671,17 @@ Boot detect(Image& img, unsigned bits) {
         b.detail = "压缩包或手机固件无法直接启动";
         return b;
     }
-    if (img.size() <= 64 * 1024 * 1024 && kernelImage(img, {0, u32(img.size())}, b)) {
-        b.format = "bzImage";
+    if (img.size() <= 128 * 1024 * 1024 && kernelImage(img, {0, u32(img.size())}, b)) {
+        b.format = b.arm64 ? "Image" : "bzImage";
         return b;
     }
     if (le32(h.data() + 0x38) == 0x644d5241) {
         b.kind = Boot::Unsupported;
         b.format = "Image";
-        b.detail = "Linux · ARM64，暂不支持启动";
+        b.detail = "ARM64 内核大小无效";
         return b;
     }
-    if (optical(img, b, bits))
+    if (optical(img, b, target))
         return b;
     if (img.size() >= 2 * 1024 * 1024 && !(img.size() % 512)) {
         Disk source(img);
@@ -651,10 +715,34 @@ Boot detect(Image& img, unsigned bits) {
 
 } // namespace
 
-Boot inspect(Image& img, unsigned bits) {
-    auto b = detect(img, bits);
-    if (bits && (b.kind != Boot::Kernel || bits != (b.longKernel ? 64u : 32u)))
+bool Boot::armHeader(const u8* h, u32 length) {
+    // Both callers provide min(length, 1024) bytes of a bounded region.
+    if (length >= 512 && le16(h) == 0x8b1f && gzipArmPrefix(h, std::min(length, 1024u))) {
+        arm64 = longKernel = compressedArm = true;
+        return true;
+    }
+    if (length < 4096)
+        return false;
+    const bool wrapped = le16(h) == 0x5a4d && le32(h + 4) == 0x676d697a && le32(h + 24) == 0x70697a67 &&
+                         h[28] == 0 && le32(h + 0x3c) == 64 && le32(h + 64) == 0x4550 &&
+                         le16(h + 68) == 0xaa64 && le32(h + 8) >= 64 && le32(h + 8) < length &&
+                         le32(h + 12) >= 19 && le32(h + 12) <= length - le32(h + 8);
+    if (!wrapped && le32(h + 56) != 0x644d5241)
+        return false;
+    arm64 = longKernel = true;
+    compressedArm = wrapped;
+    return true;
+}
+
+Boot inspect(Image& img, unsigned target) {
+    if (target != Boot::Auto && target != Boot::I386 && target != Boot::Amd64 &&
+        target != Boot::Aarch64 && target != Boot::Any64)
+        throw Error("无法识别目标架构");
+    auto b = detect(img, target);
+    if (target && !(target & b.architecture()))
         throw Error("镜像中没有对应架构的内核");
+    if (!b.choices)
+        b.choices = b.architecture();
     return b;
 }
 
@@ -669,6 +757,8 @@ std::string Boot::defaultArgs(bool writable) const {
         return "DEBIAN_FRONTEND=text TERM=vt102 fb=false";
     if (androidX86)
         return "root=/dev/ram0 SRC= DATA= nomodeset DEBUG=1";
+    if (arm64 && alpine && kind == Kernel)
+        return "modules=loop,squashfs,virtio_mmio,virtio_blk,virtio_input,isofs usbdelay=1";
     return alpine && kind == Kernel ? "modules=loop,squashfs,virtio_blk,isofs usbdelay=1" : "";
 }
 
@@ -684,6 +774,7 @@ std::string Boot::description() const {
             : debianInstaller          ? "debian-installer"
             : alpine && kind == Kernel ? "alpine"
                                        : "generic") +
-           "\n" + (dual ? "dual" : "single");
+           "\n" + std::to_string(architecture()) + "\n" + std::to_string(choices) + "\n" +
+           std::to_string(debianTargets) + "\n" + std::to_string(androidTargets);
 }
 } // namespace layer

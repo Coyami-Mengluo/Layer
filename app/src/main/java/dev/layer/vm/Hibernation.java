@@ -24,7 +24,7 @@ final class Hibernation {
         out.writeInt(g.screenHeight);
         File folder = g.bootFolder();
         for (String name : new String[] {"base", "system.delta", "target", "target.delta", "initrd"}) {
-            File f = new File(folder, name);
+            File f = name.equals("target") ? g.targetFile() : new File(folder, name);
             out.writeBoolean(f.isFile());
             out.writeLong(f.length());
             out.writeLong(f.lastModified());

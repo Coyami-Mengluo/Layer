@@ -212,9 +212,12 @@ def linux_disk(kernel, table="gpt", extents=True):
     inode(11, 0x41ED, block, [(12, 1)])
     entry(10, 11, b"boot", True)
     entry(12, 12, b"vmlinuz-layer")
-    inode(12, 0x81A4, len(kernel), [(17, 1), (32, 7)])
+    if not 2 * block <= len(kernel) <= 12 * block:
+        raise ValueError("expected a small, fragmented kernel fixture")
+    tail = len(kernel) - block
+    inode(12, 0x81A4, len(kernel), [(17, 1), (32, (tail + block - 1) // block)])
     vol[17 * block : 18 * block] = kernel[:block]
-    vol[32 * block : 39 * block] = kernel[block:]
+    vol[32 * block : 32 * block + tail] = kernel[block:]
     if not table:
         return vol
     disk = bytearray(sector * 512) + vol + bytearray(64 * 512)

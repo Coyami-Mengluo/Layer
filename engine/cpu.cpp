@@ -9,6 +9,8 @@ Machine::Machine(unsigned mib) : storage(mib), ram(storage.view()) {
 }
 
 std::string Machine::status() const {
+    if (arm)
+        return arm->status();
     if (longCpu)
         return longCpu->status();
     std::ostringstream out;
@@ -1129,6 +1131,11 @@ void Machine::step() {
 }
 
 void Machine::run(unsigned budget) {
+    if (arm) {
+        arm->debug(debug);
+        arm->run(budget);
+        return;
+    }
     if (longCpu) {
         longCpu->run(budget);
         return;

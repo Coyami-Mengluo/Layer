@@ -1,4 +1,5 @@
 #pragma once
+#include "arm64.h"
 #include "block.h"
 #include "display.h"
 #include "long.h"
@@ -83,10 +84,12 @@ struct Prefix {
 };
 
 class Machine {
+    friend class Arm64;
     friend class Checkpoint;
     friend class LongCpu;
     friend struct SseOperation;
     std::unique_ptr<LongCpu> longCpu;
+    std::unique_ptr<Arm64> arm;
     Memory storage;
 
   public:
