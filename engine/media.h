@@ -1,0 +1,70 @@
+// Layer · portable disk reader. Only named local files, never guest-supplied paths.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+#include <array>
+#include <unordered_map>
+#include <stdexcept>
+namespace layer {
+using u8=uint8_t; using u16=uint16_t; using u32=uint32_t; using u64=uint64_t;
+using i8=int8_t; using i16=int16_t; using i32=int32_t; using i64=int64_t;
+using Bytes=std::vector<u8>;
+struct Error : std::runtime_error { using runtime_error::runtime_error; };
+inline u16 le16(const u8* p){return p[0]|(p[1]<<8);}
+inline u32 le32(const u8* p){return le16(p)|(u32(le16(p+2))<<16);}
+inline u64 le64(const u8* p){return le32(p)|(u64(le32(p+4))<<32);}
+inline void put16(u8* p,u16 v){p[0]=u8(v);p[1]=u8(v>>8);}
+inline void put32(u8* p,u32 v){put16(p,v);put16(p+2,v>>16);}
+inline void put64(u8* p,u64 v){put32(p,v);put32(p+4,v>>32);}
+struct File {
+    std::unique_ptr<FILE,int(*)(FILE*)> f{nullptr, &std::fclose};
+    u64 size=0;
+    explicit File(const std::string& path,const char* mode="rb");
+    void read(u64 at,void* data,size_t n) const;
+    void write(u64 at,const void* data,size_t n);
+    void flush();
+};
+// Restricted, read-only QCOW2 decoder. Writes go to our private block store instead.
+class Image {
+    File file;
+    u64 length=0;
+    u32 bits=0;
+    u64 l1=0,l1Count=0,mask=0;
+    u64 table(u64 at);
+    void header(const u8* h);
+public:
+    explicit Image(const std::string& path);
+    u64 size()const{return length;}
+    bool qcow()const{return bits!=0;}
+    void read(u64 at,void* data,size_t n);
+    Bytes read(u64 at,size_t n);
+};
+// Block changes are copied on first write. Only the base image is opened for reading.
+class Disk {
+    Image& base;
+    std::unique_ptr<File> delta;
+    std::unordered_map<u32,u64> map;
+    static constexpr unsigned Page=4096;
+public:
+    explicit Disk(Image& img,const std::string& changes="");
+    u64 size()const{return base.size();}
+    void read(u64 at,void* dst,size_t n);
+    void write(u64 at,const void* src,size_t n);
+    void flush();
+};
+struct Region {u64 start=0; u32 bytes=0;};
+struct Boot {
+    enum Kind {Unknown,Floppy,Hard,Optical,Kernel,Unsupported} kind=Unknown;
+    std::string format,detail;
+    u64 bytes=0, sector=0, sectors=0;
+    u16 segment=0x7c0,count=1;
+    u8 emulation=0;
+    Region linuxImage,initrd;
+    bool bootable() const {return kind!=Unknown && kind!=Unsupported;}
+    std::string description()const;
+};
+Boot inspect(Image& img);
+} // namespace layer

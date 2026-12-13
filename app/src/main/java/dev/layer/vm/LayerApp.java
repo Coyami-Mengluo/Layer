@@ -1,0 +1,178 @@
+package dev.layer.vm;
+
+import android.app.Application;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Files from the document picker are never opened for writes. Each machine is a
+ * private directory, named by Layer rather than by the document provider. */
+public final class LayerApp extends Application {
+    private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    final Handler main=new Handler(Looper.getMainLooper());
+    final ArrayList<Guest> machines=new ArrayList<>();
+    final AtomicBoolean cancelled=new AtomicBoolean();
+    volatile long done,total;
+    boolean busy=true,loading=true;
+    Guest staged;
+    String problem, notice;
+    private File root,inbox;
+    Runnable listener;
+    @Override public void onCreate(){
+        super.onCreate();
+        root=new File(getNoBackupFilesDir(),"machines");
+        inbox=new File(getNoBackupFilesDir(),"inbox");
+        worker.execute(()->{
+            ArrayList<Guest> list=new ArrayList<>();String error=null;
+            try{
+                ensure(root);ensure(inbox);inboxUsb();
+                File[] old=inbox.listFiles();
+                if(old!=null)for(File f:old)erase(inbox,f);
+                File lab=new File(root,"lab");
+                if(!new File(lab,"machine.json").isFile()){
+                    ensure(lab);
+                    try(InputStream stream=getAssets().open("lab.bin");
+                        RandomAccessFile out=new RandomAccessFile(new File(lab,"base"),"rw")){
+                        out.setLength(0);byte[] data=new byte[4096];int n;
+                        while((n=stream.read(data))>0)out.write(data,0,n);
+                        out.setLength(1440*1024);
+                    }
+                    Guest d=Guest.examine(lab,"Layer Lab");d.added=0;d.save();
+                }
+                File[] dirs=root.listFiles();
+                if(dirs!=null)for(File f:dirs){
+                    if(!f.isDirectory()||!idValid(f.getName()))continue;
+                    try{list.add(Guest.load(f));}catch(IOException e){error="有一台虚拟机无法读取，原文件已保留";}
+                }
+                list.sort((a,b)->Long.compare(b.added,a.added));
+            }catch(Exception e){error=message(e);}
+            final String result=error;
+            main.post(()->{machines.clear();machines.addAll(list);loading=busy=false;problem=result;changed();});
+        });
+    }
+    static boolean idValid(String id){return id!=null&&(id.equals("lab")||id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"));}
+    private static void ensure(File d)throws IOException{if(!d.isDirectory()&&!d.mkdirs())throw new IOException("无法准备存储空间");}
+    File directory(String id)throws IOException{
+        if(!idValid(id))throw new IOException("虚拟机不存在");
+        return new File(root,id);
+    }
+    Guest find(String id){
+        for(Guest g:machines)if(g.id.equals(id))return g;
+        return null;
+    }
+    static String message(Exception e){
+        if(e instanceof IOException && e.getMessage()!=null && !e.getMessage().contains("/"))return e.getMessage();
+        return "操作未完成，请检查文件和可用空间";
+    }
+    private void changed(){if(listener!=null)listener.run();}
+    private void signal(){main.post(this::changed);}
+    private static boolean erase(File parent,File d){
+        try{
+            if(!idValid(d.getName())||d.getName().equals("lab")||!d.getCanonicalFile().getParentFile().equals(parent.getCanonicalFile()))return false;
+            String[] files={"base","system.delta","target","target.tmp","target.delta","initrd","initrd.tmp",
+                            "machine.json","machine.json.new","machine.json.bak"};
+            for(String name:files){File f=new File(d,name);if(f.exists()&&!f.delete())return false;}
+            return !d.exists()||d.delete();
+        }catch(IOException e){return false;}
+    }
+    void cancelImport(){cancelled.set(true);}
+    void discard(){
+        Guest old=staged;staged=null;
+        if(old!=null)worker.execute(()->erase(inbox,old.dir));
+    }
+    void commit(Guest g)throws IOException{
+        if(g!=staged||busy)throw new IOException("导入已经结束");
+        g.save();File dst=directory(g.id);
+        if(dst.exists()||!g.dir.renameTo(dst))throw new IOException("无法保存，请检查存储空间");
+        staged=null;machines.add(0,Guest.load(dst));
+    }
+    void remove(Guest g)throws IOException{
+        if(busy||g.lab()||!machines.contains(g)||!erase(root,g.dir))throw new IOException("移除失败");
+        machines.remove(g);
+    }
+    File inboxUsb(){
+        File dir=getExternalFilesDir("Images");
+        return dir!=null&&dir.isDirectory()?dir:null;
+    }
+    void importUsb(File local){
+        File dir=inboxUsb();
+        try{
+            if(dir==null||!local.isFile()||!dir.getCanonicalFile().equals(local.getCanonicalFile().getParentFile())){
+                problem="文件不可用";changed();return;
+            }
+        }catch(IOException e){problem="设备存储不可用";changed();return;}
+        transfer(null,null,local);
+    }
+    void read(Uri uri,Guest initrdFor){
+        if(uri!=null&&"content".equals(uri.getScheme()))transfer(uri,initrdFor,null);
+    }
+    private void transfer(Uri uri,Guest initrdFor,File local){
+        if(busy)return;
+        if(initrdFor==null)discard();
+        busy=true;done=total=0;cancelled.set(false);problem=null;changed();
+        worker.execute(()->{
+            File folder=initrdFor==null?new File(inbox,UUID.randomUUID().toString()):initrdFor.dir;
+            File dest=new File(folder,initrdFor==null?"base":"initrd.tmp");
+            boolean ok=false;
+            try{
+                String label="新虚拟机";
+                String[] columns={OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE};
+                if(local!=null){label=local.getName();total=local.length();}
+                else try(Cursor c=getContentResolver().query(uri,columns,null,null,null)){
+                    if(c!=null&&c.moveToFirst()){
+                        int a=c.getColumnIndex(columns[0]),b=c.getColumnIndex(columns[1]);
+                        if(a>=0&&!c.isNull(a))label=c.getString(a);
+                        if(b>=0&&!c.isNull(b))total=Math.max(0,c.getLong(b));
+                    }
+                }catch(RuntimeException ignored){}
+                if(initrdFor==null&&label.toLowerCase(Locale.ROOT).matches(".*\\.(ipsw|apk|zip|rar|7z|xz|ova|vmdk|vhdx|vdi)$"))
+                    throw new IOException("请选择完整的 IMG、ISO 或 QCOW2 镜像");
+                ensure(folder);
+                long space=Math.min(folder.getUsableSpace()-(128L<<20),initrdFor==null?1L<<38:256L<<20);
+                if(total>space)throw new IOException(initrdFor!=null?"初始内存盘过大":"可用空间不足");
+                try(AssetFileDescriptor afd=local!=null?null:getContentResolver().openAssetFileDescriptor(uri,"r")){
+                    if(local==null&&afd==null)throw new IOException("无法打开镜像");
+                    if(total==0&&afd!=null)total=Math.max(0,afd.getLength());
+                    try(InputStream in=local!=null?new FileInputStream(local):afd.createInputStream();
+                        FileOutputStream out=new FileOutputStream(dest)){
+                        byte[] buf=new byte[512*1024];int n;long last=0;
+                        while((n=in.read(buf))!=-1){
+                            if(cancelled.get())throw new CancellationException();
+                            if(n==0)throw new IOException("镜像读取中断");
+                            if(n>space-done)throw new IOException("可用空间不足");
+                            if(done==0&&initrdFor==null&&n>=4&&buf[0]=='P'&&buf[1]=='K'&&buf[2]==3&&buf[3]==4)
+                                throw new IOException("压缩包或手机固件无法直接启动");
+                            out.write(buf,0,n);done+=n;
+                            long now=android.os.SystemClock.uptimeMillis();
+                            if(now-last>130){signal();last=now;}
+                        }
+                        if(total>0&&done!=total)throw new IOException("文件长度不匹配，请重新选择");
+                        if(done<512)throw new IOException("文件过小");
+                        out.getFD().sync();
+                    }
+                }
+                if(cancelled.get())throw new CancellationException();
+                if(initrdFor!=null){
+                    if(!dest.renameTo(new File(folder,"initrd")))throw new IOException("无法保存初始内存盘");
+                    ok=true;main.post(()->{busy=false;notice="已挂载初始内存盘";changed();});
+                }else{
+                    Guest g=Guest.examine(folder,label);
+                    if(!g.bootable())throw new IOException(g.kindText);
+                    ok=true;main.post(()->{busy=false;staged=g;changed();});
+                }
+            }catch(Exception e){
+                String msg=cancelled.get()?null:message(e);
+                main.post(()->{busy=false;problem=msg;changed();});
+            }finally{
+                if(!ok){if(initrdFor==null)erase(inbox,folder);else dest.delete();}
+            }
+        });
+    }
+}
