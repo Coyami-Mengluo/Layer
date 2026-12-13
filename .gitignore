@@ -22,3 +22,17 @@ local.properties
 *.class
 *.pyc
 __pycache__/
+*.bin
+*.o
+*.delta
+*.pfx
+*.der
+*.pem
+*.log
+*.dmp
+*.sha256
+*.zip
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

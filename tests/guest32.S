@@ -1,0 +1,47 @@
+# Freestanding direct-boot test for protected mode and packed operations.
+.intel_syntax noprefix
+.code32
+.text
+.global _start
+_start:
+    cli
+    cld
+    cmp esi,0x90000
+    jne failed
+    mov esp,0x8fff0
+    mov eax,0x10203040
+    movd mm1,eax
+    psrlq mm1,14
+    movd edx,mm1
+    cmp edx,0x4080
+    jne failed
+    mov edi,0x400000
+    movq [edi],mm1
+    emms
+    movq xmm2,[edi]
+    paddd xmm2,xmm2
+    movq [edi+8],xmm2
+    cmp dword ptr [edi+8],0x8100
+    jne failed
+    mov ecx,97
+    lock xadd [edi+8],ecx
+    cmp ecx,0x8100
+    jne failed
+    cmp dword ptr [edi+8],0x8161
+    jne failed
+    mov esi,offset passed
+    jmp output
+failed:
+    mov esi,offset error
+output:
+    mov dx,0x3f8
+again:
+    lodsb
+    test al,al
+    jz done
+    out dx,al
+    jmp again
+done:
+    hlt
+passed: .asciz "LAYER32 OK"
+error: .asciz "LAYER32 FAILED"

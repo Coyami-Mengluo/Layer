@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.S text
+*.java text
+*.cpp text
+*.h text
+*.xml text
+*.md text
+*.py text
+*.png binary
+*.jpg binary

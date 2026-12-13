@@ -1,0 +1,80 @@
+# 构建与验证
+
+## 本地环境
+
+构建脚本只使用 Python 标准库、JDK 和 Android 命令行工具。安装依赖后可离线构建，无需 Gradle 或 Maven 仓库。
+
+| 依赖 | 本项目使用的版本或路径 |
+| --- | --- |
+| Python | 3.12 |
+| JDK | 17，`JAVA_HOME` 指向包含 `bin` 的根目录 |
+| [Android SDK](https://developer.android.com/tools/sdkmanager) | `ANDROID_HOME` 下安装 `platforms;android-35`、`build-tools;35.0.0` |
+| [Android NDK](https://developer.android.com/ndk/downloads) | r29，`ANDROID_NDK` 指向包含 `toolchains` 的目录 |
+| 宿主 C++ 编译器 | 本地测试需要 Clang 或 GCC，要求 C++20 和 `__int128`。Windows 实测 LLVM-MinGW |
+
+从仓库根目录运行。下例使用 PowerShell，按实际安装位置设置三个目录。
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Java\jdk-17'
+$env:ANDROID_HOME = 'C:\Android\sdk'
+$env:ANDROID_NDK = 'C:\Android\android-ndk-r29'
+python -B tools/build.py
+```
+
+| 命令 | 生成物 |
+| --- | --- |
+| `python -B tools/build.py` | `dist/Layer.apk` 和 SHA-256 文件，含 arm64-v8a 与 x86_64 |
+| `python -B tools/build.py --abi arm64-v8a` | `dist/Layer-arm64-v8a.apk` |
+| `python -B tools/build.py --abi x86_64` | `dist/Layer-x86_64.apk` |
+| `python -B tools/build.py --guest-only` | `build/lab.img` 和 `build/lab64.img`，只需 NDK |
+| `python -B tools/build.py --unsigned` | `build/Layer-unsigned.apk`，留作独立签名 |
+
+APK 包名为 `dev.layer.vm`。脚本编译 Java 和两个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
+
+首次签名构建会在 `.local/` 生成独立的签名密钥和口令。后续构建会复用它们。请保留私密备份，两者都不要提交。自己从另一份源码构建的 APK 默认具有不同签名，无法直接覆盖已安装的另一签名版本。卸载会删除私有虚拟机数据。
+
+## 测试
+
+让 `CXX` 指向宿主编译器的可执行文件，或将 `clang++`、`g++` 放到 PATH。测试会在 `build/` 下使用临时目录，合成测试盘并运行两个演示程序、32/64 位测试内核、磁盘和终端测试。
+
+```sh
+python -B tests/check.py
+python -B tests/check.py --sanitize
+python -B tests/check.py --runner-only
+```
+
+第二条还需要编译器提供 AddressSanitizer 和 UndefinedBehaviorSanitizer。Windows 下需把相应运行库所在目录放到 PATH。第三条只生成 `build/layer-run`，Windows 上扩展名为 `.exe`。
+
+### 使用真实镜像
+
+自行从下表取得镜像并核对摘要，测试脚本不会下载系统、安装驱动或访问手机。以下选项可以单独使用。`--full` 将 Alpine 测试从 initramfs 快速终端改为 Live 登录。
+
+```sh
+python -B tests/check.py --freedos x86BOOT.img
+python -B tests/check.py --alpine32 alpine-virt-3.24.4-x86.iso --alpine64 alpine-virt-3.24.4-x86_64.iso --full
+python -B tests/check.py --cirros cirros-0.6.3-x86_64-disk.img
+python -B tests/check.py --debian mini.iso
+```
+
+| 测试输入 | 本次样本的 SHA-256 |
+| --- | --- |
+| [FreeDOS 1.4](https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.4/) 的 1.44 MB 启动软盘 `x86BOOT.img` | `552f7cbb0625960c050a3e682a4d2121cc2ffdfa9dc9d592ccd49edf179333dc` |
+| [Alpine virt 3.24.4 x86](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86/) | `cccf118b601128c81007b98260b9778be077c586c1fd12e04023cb975cc7f4a1` |
+| [Alpine virt 3.24.4 x86_64](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/) | `157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f` |
+| [CirrOS 0.6.3 x86_64](https://download.cirros-cloud.net/0.6.3/) | `7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b` |
+| [Debian 13 amd64 mini.iso](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/)（6.12.117+deb13-amd64） | `d69ef04351f88be12f06a226a5b798d561ad4fa317e4ec74f4cce6a621ff9b1e` |
+
+Debian 的 `current` 地址随版本更新，使用新版本时以官网当期 [SHA256SUMS](https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/SHA256SUMS) 为准。测试会再次比较启动前后的原文件摘要。CirrOS 测试会对同一份新差分盘冷启动两次，检查第二次使用第一次写入的根文件系统。
+
+### 命令行调试
+
+```sh
+build/layer-run build/lab64.img --ram 128 --steps 50000
+build/layer-run alpine-virt-3.24.4-x86_64.iso --ram 384 --steps 11000000000 --expect "localhost login:"
+build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delta --steps 11000000000 --expect "cirros login:"
+```
+
+- `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
+- `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。`--expect` 匹配串口输出后结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
+- `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。
+- `--sample` 定期打印寄存器，`--trace` 从指定指令序号开始输出跟踪。诊断信息写入标准错误，来宾终端写入标准输出。日志可能含来宾屏幕信息，请先检查再分享。

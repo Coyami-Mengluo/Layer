@@ -1,0 +1,25 @@
+BasedOnStyle: LLVM
+ColumnLimit: 106
+IndentWidth: 4
+ContinuationIndentWidth: 8
+UseTab: Never
+PointerAlignment: Left
+ReferenceAlignment: Left
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
+SeparateDefinitionBlocks: Always
+IndentCaseLabels: true
+SortIncludes: CaseSensitive
+---
+Language: Java
+BasedOnStyle: Google
+ColumnLimit: 108
+IndentWidth: 4
+ContinuationIndentWidth: 8
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SeparateDefinitionBlocks: Always
+SortIncludes: CaseSensitive

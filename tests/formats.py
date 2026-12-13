@@ -1,65 +1,201 @@
 """Synthetic test containers. All functions take bytes. No OS images are distributed."""
-from pathlib import Path
+
 import struct
-import sys
+from pathlib import Path
+
 
 def qcow2(blob, version=3):
     """Standalone standard-layout image for small test disks, sparse for zero clusters."""
-    size=65536
-    if not 512<=len(blob)<=size*(size//8) or len(blob)%512:
+    size = 65536
+    if not 512 <= len(blob) <= size * (size // 8) or len(blob) % 512:
         raise ValueError("expected a small sector-aligned image")
-    data=bytearray(5*size)
+    data = bytearray(5 * size)
     # One header, refcount table, refcount block, L1 and L2.
-    struct.pack_into('>IIQIIQIIQQIIQ',data,0,0x514649fb,version,0,0,16,len(blob),0,1,
-                     3*size,size,1,0,0)
-    if version==3:struct.pack_into('>QQQII',data,72,0,0,0,4,104)
-    struct.pack_into('>Q',data,size,2*size)
-    struct.pack_into('>Q',data,3*size,4*size|(1<<63))
-    for i in range(0,len(blob),size):
-        chunk=blob[i:i+size]
-        if not any(chunk):continue
-        struct.pack_into('>Q',data,4*size+8*(i//size),len(data)|(1<<63))
-        data.extend(chunk.ljust(size,b'\x00'))
-    for i in range(len(data)//size):struct.pack_into('>H',data,2*size+2*i,1)
+    struct.pack_into(
+        ">IIQIIQIIQQIIQ", data, 0, 0x514649FB, version, 0, 0, 16, len(blob), 0, 1, 3 * size, size, 1, 0, 0
+    )
+    if version == 3:
+        struct.pack_into(">QQQII", data, 72, 0, 0, 0, 4, 104)
+    struct.pack_into(">Q", data, size, 2 * size)
+    struct.pack_into(">Q", data, 3 * size, 4 * size | (1 << 63))
+    for i in range(0, len(blob), size):
+        chunk = blob[i : i + size]
+        if not any(chunk):
+            continue
+        struct.pack_into(">Q", data, 4 * size + 8 * (i // size), len(data) | (1 << 63))
+        data.extend(chunk.ljust(size, b"\x00"))
+    for i in range(len(data) // size):
+        struct.pack_into(">H", data, 2 * size + 2 * i, 1)
     return data
 
-def eltorito(blob):
-    size=2048
-    first=24
-    if len(blob)!=1474560:raise ValueError("expected a 1.44 MB boot floppy")
-    result=bytearray(first*size)+blob
-    for i,tag in enumerate([1,0,255]):
-        p=(16+i)*size
-        result[p:p+7]=bytes([tag])+b'CD001\x01'
-    p=16*size
-    result[p+8:p+40]=b'LAYER'.ljust(32)
-    result[p+40:p+72]=b'LAYER_LAB'.ljust(32)
-    for off,v,fmt in ((80,len(result)//size,'I'),(120,1,'H'),(124,1,'H'),(128,size,'H'),(132,10,'I')):
-        struct.pack_into('<'+fmt,result,p+off,v)
-        struct.pack_into('>'+fmt,result,p+off+struct.calcsize(fmt),v)
-    struct.pack_into('<I',result,p+140,19)
-    struct.pack_into('>I',result,p+148,20)
-    for j,endian in enumerate('<>'):
-        struct.pack_into(endian+'BBIHBB',result,(19+j)*size,1,0,21,1,0,0)
-    def record(name):
-        b=bytearray(34);b[0]=34;b[25]=2;b[32]=1;b[33]=name
-        for off,v in ((2,21),(10,2048)):
-            struct.pack_into('<I',b,off,v);struct.pack_into('>I',b,off+4,v)
-        b[28]=1;b[31]=1
-        return b
-    result[p+156:p+190]=record(0)
-    result[21*size:21*size+68]=record(0)+record(1)
-    p=17*size
-    result[p+7:p+30]=b'EL TORITO SPECIFICATION'
-    struct.pack_into('<I',result,p+71,22)
-    p=22*size
-    result[p]=1;result[p+30:p+32]=b'\x55\xaa'
-    struct.pack_into('<H',result,p+28,-sum(struct.unpack_from('<16H',result,p))&65535)
-    struct.pack_into('<BBHHHI',result,p+32,0x88,2,0,0,1,first)
+
+def compressed(blob, fixed=False):
+    """Use an independent encoder for tests. No compression library is linked to Layer."""
+    import zlib
+
+    size = 65536
+    result = qcow2(bytes(len(blob)))
+    result.extend(bytes(17))
+    for off in range(0, len(blob), size):
+        chunk = blob[off : off + size].ljust(size, b"\0")
+        if not any(chunk):
+            continue
+        strategy = zlib.Z_FIXED if fixed else zlib.Z_DEFAULT_STRATEGY
+        encoder = zlib.compressobj(6, zlib.DEFLATED, -12, 8, strategy)
+        payload = encoder.compress(chunk) + encoder.flush()
+        sectors = ((len(result) & 511) + len(payload) - 1) // 512
+        entry = (1 << 62) | (sectors << 54) | len(result)
+        struct.pack_into(">Q", result, 4 * size + (off // size) * 8, entry)
+        result.extend(payload)
+    result.extend(bytes(-len(result) % size))
+    for i in range(len(result) // size):
+        struct.pack_into(">H", result, 2 * size + 2 * i, 1)
     return result
 
-if __name__=='__main__':
-    folder=Path(__file__).resolve().parents[1]/'build'
-    raw=(folder/'lab.img').read_bytes()
-    (folder/'LayerLab.qcow2').write_bytes(qcow2(raw))
-    (folder/'LayerLab.iso').write_bytes(eltorito(raw))
+
+def eltorito(blob):
+    size = 2048
+    first = 24
+    if len(blob) != 1474560:
+        raise ValueError("expected a 1.44 MB boot floppy")
+    result = bytearray(first * size) + blob
+    for i, tag in enumerate([1, 0, 255]):
+        p = (16 + i) * size
+        result[p : p + 7] = bytes([tag]) + b"CD001\x01"
+    p = 16 * size
+    result[p + 8 : p + 40] = b"LAYER".ljust(32)
+    result[p + 40 : p + 72] = b"LAYER_LAB".ljust(32)
+    for off, v, fmt in (
+        (80, len(result) // size, "I"),
+        (120, 1, "H"),
+        (124, 1, "H"),
+        (128, size, "H"),
+        (132, 10, "I"),
+    ):
+        struct.pack_into("<" + fmt, result, p + off, v)
+        struct.pack_into(">" + fmt, result, p + off + struct.calcsize(fmt), v)
+    struct.pack_into("<I", result, p + 140, 19)
+    struct.pack_into(">I", result, p + 148, 20)
+    for j, endian in enumerate("<>"):
+        struct.pack_into(endian + "BBIHBB", result, (19 + j) * size, 1, 0, 21, 1, 0, 0)
+
+    def record(name):
+        b = bytearray(34)
+        b[0] = 34
+        b[25] = 2
+        b[32] = 1
+        b[33] = name
+        for off, v in ((2, 21), (10, 2048)):
+            struct.pack_into("<I", b, off, v)
+            struct.pack_into(">I", b, off + 4, v)
+        b[28] = 1
+        b[31] = 1
+        return b
+
+    result[p + 156 : p + 190] = record(0)
+    result[21 * size : 21 * size + 68] = record(0) + record(1)
+    p = 17 * size
+    result[p + 7 : p + 30] = b"EL TORITO SPECIFICATION"
+    struct.pack_into("<I", result, p + 71, 22)
+    p = 22 * size
+    result[p] = 1
+    result[p + 30 : p + 32] = b"\x55\xaa"
+    struct.pack_into("<H", result, p + 28, -sum(struct.unpack_from("<16H", result, p)) & 65535)
+    struct.pack_into("<BBHHHI", result, p + 32, 0x88, 2, 0, 0, 1, first)
+    return result
+
+
+def linux_disk(kernel, table="gpt", extents=True):
+    """Minimal ext metadata exercised by the reader. This is not a mountable OS."""
+    import binascii
+
+    block = 1024
+    sector = 2048 if table else 0
+    vol = bytearray(3 * 1024 * 1024)
+    sb = block
+    for off, val in (
+        (0, 32),
+        (4, len(vol) // block),
+        (20, 1),
+        (32, len(vol) // block),
+        (40, 32),
+        (76, 1),
+        (96, 66 if extents else 2),
+    ):
+        struct.pack_into("<I", vol, sb + off, val)
+    struct.pack_into("<H", vol, sb + 56, 0xEF53)
+    struct.pack_into("<H", vol, sb + 88, 128)
+    struct.pack_into("<I", vol, 2 * block + 8, 5)
+
+    def inode(num, mode, length, runs):
+        node = 5 * block + 128 * (num - 1)
+        struct.pack_into("<H", vol, node, mode)
+        struct.pack_into("<I", vol, node + 4, length)
+        if extents:
+            struct.pack_into("<I", vol, node + 32, 0x80000)
+            struct.pack_into("<HHHHI", vol, node + 40, 0xF30A, len(runs), 4, 0, 0)
+            idx = 0
+            for i, (start, count) in enumerate(runs):
+                struct.pack_into("<IHHI", vol, node + 52 + 12 * i, idx, count, 0, start)
+                idx += count
+        else:
+            idx = 0
+            for start, count in runs:
+                for i in range(count):
+                    struct.pack_into("<I", vol, node + 40 + idx * 4, start + i)
+                    idx += 1
+
+    def entry(where, num, name, is_dir=False):
+        struct.pack_into("<IHBB", vol, where * block, num, block, len(name), 2 if is_dir else 1)
+        vol[where * block + 8 : where * block + 8 + len(name)] = name
+
+    inode(2, 0x41ED, block, [(10, 1)])
+    inode(11, 0x41ED, block, [(12, 1)])
+    entry(10, 11, b"boot", True)
+    entry(12, 12, b"vmlinuz-layer")
+    inode(12, 0x81A4, len(kernel), [(17, 1), (32, 7)])
+    vol[17 * block : 18 * block] = kernel[:block]
+    vol[32 * block : 39 * block] = kernel[block:]
+    if not table:
+        return vol
+    disk = bytearray(sector * 512) + vol + bytearray(64 * 512)
+    disk[510:512] = b"\x55\xaa"
+    size = len(disk) // 512
+    if table == "mbr":
+        disk[450] = 0x83
+        struct.pack_into("<II", disk, 454, sector, len(vol) // 512)
+        return disk
+    disk[450] = 0xEE
+    struct.pack_into("<II", disk, 454, 1, size - 1)
+    disk[1024:1040] = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
+    disk[1040:1056] = bytes(range(16))
+    struct.pack_into("<QQ", disk, 1056, sector, sector + len(vol) // 512 - 1)
+    entries = binascii.crc32(disk[1024 : 1024 + 128 * 128])
+    struct.pack_into(
+        "<8sIIIIQQQQ16sQIII",
+        disk,
+        512,
+        b"EFI PART",
+        65536,
+        92,
+        0,
+        0,
+        1,
+        size - 1,
+        34,
+        size - 34,
+        bytes(range(16)),
+        2,
+        128,
+        128,
+        entries,
+    )
+    struct.pack_into("<I", disk, 528, binascii.crc32(disk[512:604]))
+    return disk
+
+
+if __name__ == "__main__":
+    folder = Path(__file__).resolve().parents[1] / "build"
+    raw = (folder / "lab.img").read_bytes()
+    (folder / "LayerLab.qcow2").write_bytes(qcow2(raw))
+    (folder / "LayerLab.iso").write_bytes(eltorito(raw))

@@ -1,115 +1,251 @@
 """Build an offline Java + C++ Android application with the stock SDK, NDK and JDK."""
+
+import argparse
+import hashlib
+import os
+import platform
+import secrets
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
-import argparse, hashlib, os, platform, secrets, subprocess, sys, zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / 'build'
-OUT = ROOT / 'dist'
-APP = ROOT / 'app/src/main'
-LOCAL = ROOT / '.local'
-WIN = os.name == 'nt'
-EXE = '.exe' if WIN else ''
-HOST = {'Darwin':'darwin', 'Linux':'linux', 'Windows':'windows'}[platform.system()] + '-x86_64'
-TARGETS = {'arm64-v8a':'aarch64', 'x86_64':'x86_64'}
+BUILD = ROOT / "build"
+OUT = ROOT / "dist"
+APP = ROOT / "app/src/main"
+LOCAL = ROOT / ".local"
+WIN = os.name == "nt"
+EXE = ".exe" if WIN else ""
+HOST = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()] + "-x86_64"
+TARGETS = {"arm64-v8a": "aarch64", "x86_64": "x86_64"}
 
 
 def run(*cmd):
-    subprocess.run(list(map(str,cmd)), check=True, cwd=ROOT)
+    subprocess.run(list(map(str, cmd)), check=True, cwd=ROOT)
 
 
 def generate_guest(ndk):
-    tool = ndk / 'toolchains/llvm/prebuilt' / HOST / 'bin'
-    run(tool / ('clang'+EXE), '--target=i386-none-elf', '-c', 'guest/lab.S', '-o', 'build/lab.o')
-    run(tool / ('ld.lld'+EXE), '-m','elf_i386','-Ttext=0x7c00','--oformat=binary',
-        'build/lab.o', '-o','build/lab.bin')
-    binary = (BUILD/'lab.bin').read_bytes()
-    if len(binary)!=3584 or binary[510:512]!=b'\x55\xaa':
+    tool = ndk / "toolchains/llvm/prebuilt" / HOST / "bin"
+    run(tool / ("clang" + EXE), "--target=i386-none-elf", "-c", "guest/lab.S", "-o", "build/lab.o")
+    run(
+        tool / ("ld.lld" + EXE),
+        "-m",
+        "elf_i386",
+        "-Ttext=0x7c00",
+        "--oformat=binary",
+        "build/lab.o",
+        "-o",
+        "build/lab.bin",
+    )
+    binary = (BUILD / "lab.bin").read_bytes()
+    if len(binary) != 3584 or binary[510:512] != b"\x55\xaa":
         raise ValueError("Layer Lab must be exactly 7 sectors")
-    (BUILD/'lab.img').write_bytes(binary.ljust(1474560,b'\x00'))
+    (BUILD / "lab.img").write_bytes(binary.ljust(1474560, b"\x00"))
+    # The direct boot loader skips 1024 bytes before loading at 1 MiB.
+    run(tool / ("clang" + EXE), "--target=x86_64-none-elf", "-c", "guest/lab64.S", "-o", "build/lab64.o")
+    run(
+        tool / ("ld.lld" + EXE),
+        "-m",
+        "elf_x86_64",
+        "-Ttext=0xffc00",
+        "--oformat=binary",
+        "build/lab64.o",
+        "-o",
+        "build/lab64.img",
+    )
+    header = (BUILD / "lab64.img").read_bytes()
+    if not 4096 <= len(header) <= 8192 or header[0x202:0x206] != b"HdrS":
+        raise ValueError("Invalid Layer Lab 64 image")
 
 
 def engine(ndk, abi):
-    compiler = ndk/'toolchains/llvm/prebuilt'/HOST/'bin'/('clang++'+EXE)
-    dst = BUILD/abi/'liblayer.so'
+    compiler = ndk / "toolchains/llvm/prebuilt" / HOST / "bin" / ("clang++" + EXE)
+    dst = BUILD / abi / "liblayer.so"
     dst.parent.mkdir(exist_ok=True)
-    sources = sorted((ROOT/'engine').glob('*.cpp'))+[APP/'cpp/bridge.cpp']
-    if not dst.exists() or any(p.stat().st_mtime_ns>dst.stat().st_mtime_ns
-        for p in sources+list((ROOT/'engine').glob('*.h'))+[Path(__file__),ndk/'source.properties']):
-        run(compiler, '--target='+TARGETS[abi]+'-linux-android29','-std=c++20','-O3','-Wall','-Wextra',
-            '-Werror','-fPIC','-fvisibility=hidden','-fstack-protector-strong','-D_FORTIFY_SOURCE=2',
-            '-ffunction-sections','-fdata-sections','-fno-ident','-Iengine','-shared','-static-libstdc++',
-            *sources,'-Wl,-z,max-page-size=16384','-Wl,-z,relro,-z,now','-Wl,--gc-sections',
-            '-Wl,-soname,liblayer.so','-Wl,--no-undefined','-Wl,-s','-o',dst)
+    sources = sorted((ROOT / "engine").glob("*.cpp")) + [APP / "cpp/bridge.cpp"]
+    if not dst.exists() or any(
+        p.stat().st_mtime_ns > dst.stat().st_mtime_ns
+        for p in sources
+        + list((ROOT / "engine").glob("*.h"))
+        + [Path(__file__), ndk / "source.properties"]
+    ):
+        run(
+            compiler,
+            "--target=" + TARGETS[abi] + "-linux-android29",
+            "-std=c++20",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-fstack-protector-strong",
+            "-D_FORTIFY_SOURCE=2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fno-ident",
+            "-Iengine",
+            "-shared",
+            "-static-libstdc++",
+            *sources,
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,-z,relro,-z,now",
+            "-Wl,--gc-sections",
+            "-Wl,-soname,liblayer.so",
+            "-Wl,--no-undefined",
+            "-Wl,-s",
+            "-o",
+            dst,
+        )
     return dst
 
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--abi',choices=tuple(TARGETS)+('both',),default='both')
-    parser.add_argument('--unsigned',action='store_true')
-    parser.add_argument('--guest-only',action='store_true')
-    args=parser.parse_args()
-    ndk=Path(os.environ['ANDROID_NDK']).resolve()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--abi", choices=tuple(TARGETS) + ("both",), default="both")
+    parser.add_argument("--unsigned", action="store_true")
+    parser.add_argument("--guest-only", action="store_true")
+    args = parser.parse_args()
+    ndk = Path(os.environ["ANDROID_NDK"]).resolve()
     BUILD.mkdir(exist_ok=True)
     generate_guest(ndk)
-    if args.guest_only:return
-    sdk=Path(os.environ['ANDROID_HOME']).resolve()
-    java=Path(os.environ['JAVA_HOME']).resolve()/'bin'
-    tools=sdk/'build-tools'/'35.0.0'
-    api=sdk/'platforms/android-35/android.jar'
-    aapt=tools/('aapt2'+EXE)
-    abis=list(TARGETS) if args.abi=='both' else [args.abi]
-    libs=[(abi,engine(ndk,abi)) for abi in abis]
+    if args.guest_only:
+        return
+    sdk = Path(os.environ["ANDROID_HOME"]).resolve()
+    java = Path(os.environ["JAVA_HOME"]).resolve() / "bin"
+    tools = sdk / "build-tools" / "35.0.0"
+    api = sdk / "platforms/android-35/android.jar"
+    aapt = tools / ("aapt2" + EXE)
+    abis = list(TARGETS) if args.abi == "both" else [args.abi]
+    libs = [(abi, engine(ndk, abi)) for abi in abis]
     OUT.mkdir(exist_ok=True)
     from tempfile import TemporaryDirectory
+
     with TemporaryDirectory(dir=BUILD) as tmp:
-        tmp=Path(tmp)
-        classes=tmp/'classes'
+        tmp = Path(tmp)
+        classes = tmp / "classes"
         classes.mkdir()
-        run(aapt,'compile','--dir',APP/'res','-o',tmp/'res.zip')
-        run(aapt,'link','-I',api,'--manifest',APP/'AndroidManifest.xml','-o',tmp/'bundle.apk',
-            '--java',tmp/'java',tmp/'res.zip')
-        run(java/('javac'+EXE),'-J-Duser.language=en','-encoding','UTF-8','-source','8','-target','8',
-            '-bootclasspath',os.pathsep.join([str(tools/'core-lambda-stubs.jar'),str(api)]),
-            '-proc:none','-g:source,lines','-d',classes,*sorted((APP/'java').rglob('*.java')),
-            *sorted((tmp/'java').rglob('*.java')))
-        run(java/('jar'+EXE),'cf',tmp/'app.jar','-C',classes,'.')
-        run(java/('java'+EXE),'-cp',tools/'lib/d8.jar','com.android.tools.r8.D8','--release',
-            '--min-api','29','--lib',api,'--output',tmp,tmp/'app.jar')
-        with zipfile.ZipFile(tmp/'bundle.apk','a') as z:
-            z.write(tmp/'classes.dex','classes.dex',zipfile.ZIP_DEFLATED)
-            z.write(BUILD/'lab.bin','assets/lab.bin',zipfile.ZIP_DEFLATED)
-            z.write(ROOT/'LICENSE','assets/LICENSE',zipfile.ZIP_DEFLATED)
-            z.write(ndk/'toolchains/llvm/prebuilt'/HOST/'NOTICE','assets/LLVM-NOTICE',zipfile.ZIP_DEFLATED)
-            for abi,path in libs:z.write(path,'lib/'+abi+'/liblayer.so',zipfile.ZIP_STORED)
-        unsigned=BUILD/'Layer-unsigned.apk'
-        run(tools/('zipalign'+EXE),'-f','-P','16','4',tmp/'bundle.apk',unsigned)
+        run(aapt, "compile", "--dir", APP / "res", "-o", tmp / "res.zip")
+        run(
+            aapt,
+            "link",
+            "-I",
+            api,
+            "--manifest",
+            APP / "AndroidManifest.xml",
+            "-o",
+            tmp / "bundle.apk",
+            "--java",
+            tmp / "java",
+            tmp / "res.zip",
+        )
+        run(
+            java / ("javac" + EXE),
+            "-J-Duser.language=en",
+            "-encoding",
+            "UTF-8",
+            "-source",
+            "8",
+            "-target",
+            "8",
+            "-bootclasspath",
+            os.pathsep.join([str(tools / "core-lambda-stubs.jar"), str(api)]),
+            "-proc:none",
+            "-g:source,lines",
+            "-d",
+            classes,
+            *sorted((APP / "java").rglob("*.java")),
+            *sorted((tmp / "java").rglob("*.java")),
+        )
+        run(java / ("jar" + EXE), "cf", tmp / "app.jar", "-C", classes, ".")
+        run(
+            java / ("java" + EXE),
+            "-cp",
+            tools / "lib/d8.jar",
+            "com.android.tools.r8.D8",
+            "--release",
+            "--min-api",
+            "29",
+            "--lib",
+            api,
+            "--output",
+            tmp,
+            tmp / "app.jar",
+        )
+        with zipfile.ZipFile(tmp / "bundle.apk", "a") as z:
+            z.write(tmp / "classes.dex", "classes.dex", zipfile.ZIP_DEFLATED)
+            z.write(BUILD / "lab.bin", "assets/lab.bin", zipfile.ZIP_DEFLATED)
+            z.write(BUILD / "lab64.img", "assets/lab64.bin", zipfile.ZIP_DEFLATED)
+            z.write(ROOT / "LICENSE", "assets/LICENSE", zipfile.ZIP_DEFLATED)
+            z.write(
+                ndk / "toolchains/llvm/prebuilt" / HOST / "NOTICE",
+                "assets/LLVM-NOTICE",
+                zipfile.ZIP_DEFLATED,
+            )
+            for abi, path in libs:
+                z.write(path, "lib/" + abi + "/liblayer.so", zipfile.ZIP_STORED)
+        unsigned = BUILD / "Layer-unsigned.apk"
+        run(tools / ("zipalign" + EXE), "-f", "-P", "16", "4", tmp / "bundle.apk", unsigned)
     if args.unsigned:
         print(unsigned)
         return
-    LOCAL.mkdir(mode=0o700,exist_ok=True)
-    store=LOCAL/'layer.p12'
-    password=LOCAL/'signing.pass'
+    LOCAL.mkdir(mode=0o700, exist_ok=True)
+    store = LOCAL / "layer.p12"
+    password = LOCAL / "signing.pass"
     if not store.exists() and not password.exists():
-        with password.open('x',encoding='ascii') as f:f.write(secrets.token_hex(32))
+        with password.open("x", encoding="ascii") as f:
+            f.write(secrets.token_hex(32))
         password.chmod(0o600)
-        run(java/('keytool'+EXE),'-genkeypair','-keystore',store,'-alias','layer','-storetype','PKCS12',
-            '-storepass:file',password,'-keyalg','RSA','-keysize','3072','-validity','10000',
-            '-dname','CN=Layer Local Build')
-    if not store.exists() or not password.exists():raise RuntimeError('Local signing pair incomplete')
-    signer=[java/('java'+EXE),'-jar',tools/'lib/apksigner.jar']
-    apk=OUT/('Layer'+('' if args.abi=='both' else '-'+args.abi)+'.apk')
-    run(*signer,'sign','--ks',store,'--ks-key-alias','layer','--ks-pass','file:'+str(password),
-        '--v4-signing-enabled','false','--out',apk,unsigned)
-    run(*signer,'verify','--verbose',apk)
-    run(tools/('zipalign'+EXE),'-c','-P','16','4',apk)
-    digest=hashlib.sha256(apk.read_bytes()).hexdigest()
-    (OUT/(apk.name+'.sha256')).write_text(digest+'  '+apk.name+'\n',encoding='ascii')
-    print(apk.name,apk.stat().st_size,digest)
+        run(
+            java / ("keytool" + EXE),
+            "-genkeypair",
+            "-keystore",
+            store,
+            "-alias",
+            "layer",
+            "-storetype",
+            "PKCS12",
+            "-storepass:file",
+            password,
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "3072",
+            "-validity",
+            "10000",
+            "-dname",
+            "CN=Layer Local Build",
+        )
+    if not store.exists() or not password.exists():
+        raise RuntimeError("Local signing pair incomplete")
+    signer = [java / ("java" + EXE), "-jar", tools / "lib/apksigner.jar"]
+    apk = OUT / ("Layer" + ("" if args.abi == "both" else "-" + args.abi) + ".apk")
+    run(
+        *signer,
+        "sign",
+        "--ks",
+        store,
+        "--ks-key-alias",
+        "layer",
+        "--ks-pass",
+        "file:" + str(password),
+        "--v4-signing-enabled",
+        "false",
+        "--out",
+        apk,
+        unsigned,
+    )
+    run(*signer, "verify", "--verbose", apk)
+    run(tools / ("zipalign" + EXE), "-c", "-P", "16", "4", apk)
+    digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+    (OUT / (apk.name + ".sha256")).write_text(digest + "  " + apk.name + "\n", encoding="ascii")
+    print(apk.name, apk.stat().st_size, digest)
 
 
-if __name__=='__main__':
-    try:main()
-    except (subprocess.CalledProcessError,KeyError) as exc:
-        print('Build failed:',exc,file=sys.stderr)
+if __name__ == "__main__":
+    try:
+        main()
+    except (subprocess.CalledProcessError, KeyError) as exc:
+        print("Build failed:", exc, file=sys.stderr)
         sys.exit(1)

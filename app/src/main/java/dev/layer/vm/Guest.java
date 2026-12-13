@@ -1,83 +1,251 @@
 package dev.layer.vm;
 
+import android.util.AtomicFile;
 import java.io.*;
 import java.util.*;
-import android.util.AtomicFile;
 import org.json.*;
 
 final class Guest {
-    static final int FLOPPY=1, HARD=2, CD=3, LINUX=4;
+    static final int FLOPPY = 1, HARD = 2, CD = 3, LINUX = 4;
     final File dir;
     final String id;
-    String name,format,kindText,params;
-    long size,added;
-    int kind, ram, blank;
-    boolean fromDisk;
+    String name, format, kindText, params;
+    long size, added;
+    static final int MAX_MEMORY = 1024, MAX_DISK = 4096, MAX_MIPS = 1000;
+    int kind, ram, blank, bits, maxMips;
+    boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller;
+    boolean lab64;
+    static final String SHELL = "rdinit=/bin/sh";
+    int rootPartition = -1;
+    static final String ALPINE_BOOT = "modules=loop,squashfs,virtio_blk,isofs usbdelay=1";
+    static final String DEBIAN_BOOT = "DEBIAN_FRONTEND=text TERM=vt102 fb=false";
 
-    Guest(File folder){dir=folder;id=folder.getName();}
-    boolean lab(){return id.equals("lab");}
-    boolean linux(){return kind==LINUX;}
-    boolean canTarget(){return kind==FLOPPY||kind==CD||kind==LINUX;}
-    boolean installedDisk(){return new File(dir,"target").isFile();}
-    boolean hasInitrd(){return new File(dir,"initrd").isFile();}
-    boolean bootable(){return kind>=FLOPPY&&kind<=LINUX;}
-    String summary(){return "x86   ·   "+ram+" MiB   ·   "+format;}
-    static String clean(String s){
-        String v=s==null?"":s.replaceAll("[\\p{Cc}\\p{Cf}/\\\\]","").trim();
-        if(v.codePointCount(0,v.length())>44)v=v.substring(0,v.offsetByCodePoints(0,44));
-        return v.isEmpty()?"新虚拟机":v;
+    Guest(File folder) {
+        dir = folder;
+        id = folder.getName();
     }
-    static Guest examine(File folder,String label)throws IOException{
-        Guest vm=new Guest(folder);
-        String[] data=Core.inspect(new File(folder,"base").getPath()).split("\n");
-        if(data.length!=4)throw new IOException("无法识别镜像");
-        vm.kind=Integer.parseInt(data[0]);vm.format=data[1];vm.kindText=data[2];
-        vm.size=Long.parseLong(data[3]);
-        vm.name=clean(label.replaceFirst("(?i)\\.(img|ima|raw|bin|qcow2?|iso|vhd|disk|flp)$",""));
-        vm.added=System.currentTimeMillis();
-        vm.ram=vm.linux()?192:vm.kind==FLOPPY?16:64;
-        vm.blank=0;
-        vm.params=vm.linux()?"rdinit=/bin/sh":"";
+
+    boolean lab() {
+        return id.equals("lab");
+    }
+
+    boolean linux() {
+        return kind == LINUX;
+    }
+
+    boolean canTarget() {
+        return kind == FLOPPY || kind == CD || kind == LINUX;
+    }
+
+    boolean installedDisk() {
+        return new File(dir, "target").isFile();
+    }
+
+    boolean hasInitrd() {
+        return new File(dir, "initrd").isFile();
+    }
+
+    boolean bootable() {
+        return kind >= FLOPPY && kind <= LINUX;
+    }
+
+    boolean direct() {
+        return lab64 || (linux() && !fromDisk);
+    }
+
+    File bootFolder() {
+        return lab64 ? new File(dir, "serial64") : dir;
+    }
+
+    String mediumSize() {
+        return lab64 ? bytes(new File(bootFolder(), "base").length()) : bytes(size);
+    }
+
+    String normalBoot() {
+        if (rootPartition >= 0)
+            return "root=/dev/vda" + (rootPartition == 0 ? "" : Integer.toString(rootPartition))
+                    + " rw rootwait";
+        return debianInstaller ? DEBIAN_BOOT : alpine ? ALPINE_BOOT : "";
+    }
+
+    String systemLabel() {
+        if (lab())
+            return lab64 ? "内置演示 · 64 位" : "内置演示 · 16 位";
+        if (!linux())
+            return kindText;
+        String name = debianInstaller ? "Debian 安装器" : alpine ? "Alpine" : "Linux";
+        return name + " · " + bits + " 位";
+    }
+
+    int bootMode() {
+        return params.equals(normalBoot()) ? 0 : params.equals(SHELL) ? 1 : 2;
+    }
+
+    String arch() {
+        if (lab64)
+            return "x86-64";
+        if (fromDisk)
+            return "虚拟硬盘";
+        return direct() ? bits == 64 ? "x86-64" : "x86 · 32 位" : "x86 · BIOS";
+    }
+
+    int minRam() {
+        return linux() || lab64 ? 64 : 4;
+    }
+
+    String summary() {
+        return arch() + "   ·   " + ram + " MiB   ·   "
+                + (lab()                   ? "演示"
+                                : fromDisk ? blank + " MiB"
+                                           : format);
+    }
+
+    static String clean(String s) {
+        String v = s == null ? "" : s.replaceAll("[\\p{Cc}\\p{Cf}/\\\\]", "").trim();
+        if (v.codePointCount(0, v.length()) > 44)
+            v = v.substring(0, v.offsetByCodePoints(0, 44));
+        return v.isEmpty() ? "新虚拟机" : v;
+    }
+
+    static Guest examine(File folder, String label) throws IOException {
+        Guest vm = new Guest(folder);
+        String[] data = Core.inspect(new File(folder, "base").getPath()).split("\n");
+        if (data.length != 6)
+            throw new IOException("无法识别镜像");
+        vm.kind = Integer.parseInt(data[0]);
+        vm.format = data[1];
+        vm.kindText = data[2];
+        vm.size = Long.parseLong(data[3]);
+        vm.bits = Integer.parseInt(data[4]);
+        vm.name = clean(label.replaceFirst("(?i)\\.(img|ima|raw|bin|qcow2?|iso|vhd|disk|flp)$", ""));
+        vm.added = System.currentTimeMillis();
+        vm.alpine = "alpine".equals(data[5]);
+        vm.debianInstaller = "debian-installer".equals(data[5]);
+        if (data[5].startsWith("root:"))
+            vm.rootPartition = Integer.parseInt(data[5].substring(5));
+        vm.ram = vm.debianInstaller ? 1024
+                : vm.linux()        ? (vm.bits == 64 ? 384 : 256)
+                : vm.kind == FLOPPY ? 16
+                                    : 64;
+        vm.blank = 0;
+        vm.params = vm.normalBoot();
         return vm;
     }
-    private AtomicFile meta(){return new AtomicFile(new File(dir,"machine.json"));}
-    void save()throws IOException{
-        if(!bootable())throw new IOException("启动格式不支持");
-        if(ram<4||ram>512||!Arrays.asList(0,32,64,128,256,512,1024,2048).contains(blank))
-            throw new IOException("配置超出范围");
-        if(params.length()>1000||params.contains("\u0000"))throw new IOException("启动参数过长");
-        name=clean(name);
-        if(canTarget()&&blank!=0&&!installedDisk()){
-            try(RandomAccessFile f=new RandomAccessFile(new File(dir,"target.tmp"),"rw")){
-                f.setLength(((long)blank)<<20);
+
+    private AtomicFile meta() {
+        return new AtomicFile(new File(dir, "machine.json"));
+    }
+
+    void save() throws IOException {
+        if (!bootable())
+            throw new IOException("启动格式不支持");
+        if (ram < minRam() || ram > MAX_MEMORY)
+            throw new IOException("内存范围为 " + minRam() + "–" + MAX_MEMORY + " MiB");
+        if (blank < 0 || blank > MAX_DISK || (!canTarget() && blank != 0))
+            throw new IOException("硬盘范围为 0–" + MAX_DISK + " MiB");
+        if (maxMips < 0 || maxMips > MAX_MIPS)
+            throw new IOException("限速范围为 0–" + MAX_MIPS + " MIPS");
+        if (params.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 1600
+                || params.indexOf(0) >= 0)
+            throw new IOException("启动参数过长");
+        name = clean(name);
+        if (canTarget() && blank != 0 && !installedDisk()) {
+            try (RandomAccessFile f = new RandomAccessFile(new File(dir, "target.tmp"), "rw")) {
+                f.setLength(((long) blank) << 20);
             }
-            if(!new File(dir,"target.tmp").renameTo(new File(dir,"target")))throw new IOException("无法新建磁盘");
+            if (!new File(dir, "target.tmp").renameTo(new File(dir, "target")))
+                throw new IOException("无法新建磁盘");
         }
-        if(!installedDisk())fromDisk=false;
-        AtomicFile file=meta();FileOutputStream out=file.startWrite();
-        try{
-            String text=new JSONObject().put("title",name).put("format",format).put("type",kind)
-                    .put("detail",kindText).put("bytes",size).put("added",added).put("memory",ram)
-                    .put("target",blank).put("bootDisk",fromDisk).put("params",params).toString();
-            out.write(text.getBytes("UTF-8"));file.finishWrite(out);
-        }catch(Exception e){file.failWrite(out);throw new IOException("未能保存配置",e);}
+        if (!installedDisk())
+            fromDisk = false;
+        else
+            blank = (int) (new File(dir, "target").length() >> 20);
+        AtomicFile file = meta();
+        FileOutputStream out = file.startWrite();
+        try {
+            String text = new JSONObject()
+                                  .put("title", name)
+                                  .put("format", format)
+                                  .put("type", kind)
+                                  .put("detail", kindText)
+                                  .put("bytes", size)
+                                  .put("added", added)
+                                  .put("memory", ram)
+                                  .put("bits", bits)
+                                  .put("lab64", lab64)
+                                  .put("alpine", alpine)
+                                  .put("debianInstaller", debianInstaller)
+                                  .put("maxMips", maxMips)
+                                  .put("fullScreen", fullScreen)
+                                  .put("externalInitrd", externalInitrd)
+                                  .put("rootPartition", rootPartition)
+                                  .put("target", blank)
+                                  .put("bootDisk", fromDisk)
+                                  .put("params", params)
+                                  .toString();
+            out.write(text.getBytes("UTF-8"));
+            file.finishWrite(out);
+        } catch (Exception e) {
+            file.failWrite(out);
+            throw new IOException("未能保存配置", e);
+        }
     }
-    static Guest load(File folder)throws IOException{
-        Guest vm=new Guest(folder);
-        try{
-            JSONObject j=new JSONObject(new String(vm.meta().readFully(),"UTF-8"));
-            vm.name=clean(j.getString("title"));vm.format=j.getString("format");vm.kind=j.getInt("type");
-            vm.kindText=j.getString("detail");vm.size=j.getLong("bytes");vm.added=j.getLong("added");
-            vm.ram=j.getInt("memory");vm.blank=j.optInt("target");
-            vm.fromDisk=j.optBoolean("bootDisk")&&vm.installedDisk();
-            vm.params=j.optString("params","");
-            if(!new File(folder,"base").isFile()||!vm.bootable())throw new IOException("镜像缺失");
+
+    static Guest load(File folder) throws IOException {
+        Guest vm = new Guest(folder);
+        try {
+            JSONObject j = new JSONObject(new String(vm.meta().readFully(), "UTF-8"));
+            vm.name = clean(j.getString("title"));
+            vm.format = j.getString("format");
+            vm.kind = j.getInt("type");
+            vm.kindText = j.getString("detail");
+            vm.size = j.getLong("bytes");
+            vm.added = j.getLong("added");
+            vm.ram = j.getInt("memory");
+            vm.blank = j.optInt("target");
+            vm.bits = j.optInt("bits", vm.linux() ? 32 : 16);
+            vm.lab64 = vm.lab() && j.optBoolean("lab64");
+            vm.alpine = j.optBoolean("alpine");
+            vm.rootPartition = j.optInt("rootPartition", -1);
+            vm.debianInstaller = j.optBoolean("debianInstaller");
+            vm.params = j.optString("params", "");
+            // 0.1 stored BIOS vs kernel but not the CPU mode or root partition.
+            // Re-probe older disks without discarding custom settings.
+            if (!j.has("bits") && vm.kind != FLOPPY) {
+                Guest detected = examine(folder, vm.name);
+                if (detected.linux()) {
+                    if (!vm.linux()) {
+                        vm.ram = Math.max(vm.ram, detected.ram);
+                        if (vm.params.isEmpty())
+                            vm.params = detected.normalBoot();
+                    }
+                    vm.kind = detected.kind;
+                    vm.kindText = detected.kindText;
+                    vm.bits = detected.bits;
+                    vm.alpine = detected.alpine;
+                    vm.debianInstaller = detected.debianInstaller;
+                    vm.rootPartition = detected.rootPartition;
+                }
+            }
+            vm.maxMips = j.optInt("maxMips", 0);
+            vm.fullScreen = j.optBoolean("fullScreen");
+            vm.externalInitrd = j.optBoolean("externalInitrd", vm.hasInitrd());
+            if (vm.installedDisk())
+                vm.blank = (int) (new File(folder, "target").length() >> 20);
+            vm.fromDisk = j.optBoolean("bootDisk") && vm.installedDisk();
+            if (!new File(folder, "base").isFile() || !vm.bootable())
+                throw new IOException("镜像缺失");
             return vm;
-        }catch(JSONException e){throw new IOException("配置不完整",e);}
+        } catch (JSONException e) {
+            throw new IOException("配置不完整", e);
+        }
     }
-    static String bytes(long bytes){
-        if(bytes>=1073741824L)return String.format(Locale.ROOT,"%.2f GiB",bytes/1073741824.0);
-        if(bytes>=1048576)return String.format(Locale.ROOT,"%.1f MiB",bytes/1048576.0);
-        return ((bytes+1023)/1024)+" KiB";
+
+    static String bytes(long bytes) {
+        if (bytes >= 1073741824L)
+            return String.format(Locale.ROOT, "%.2f GiB", bytes / 1073741824.0);
+        if (bytes >= 1048576)
+            return String.format(Locale.ROOT, "%.1f MiB", bytes / 1048576.0);
+        return ((bytes + 1023) / 1024) + " KiB";
     }
 }

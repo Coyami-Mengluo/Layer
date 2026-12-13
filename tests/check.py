@@ -1,0 +1,272 @@
+"""Offline checks. Uses only a C++20 compiler, NDK assembly tools and the JDK."""
+
+import argparse
+import hashlib
+import os
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from formats import compressed, eltorito, linux_disk, qcow2
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+JAVA = ROOT / "app/src/main/java/dev/layer/vm"
+EXE = ".exe" if os.name == "nt" else ""
+HOST = {"Darwin": "darwin", "Windows": "windows", "Linux": "linux"}[platform.system()] + "-x86_64"
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def compiler():
+    path = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
+    if not path:
+        raise SystemExit("Set CXX to a Clang or GCC compiler with C++20 and __int128.")
+    return path
+
+
+def build(main, output, sanitize=False):
+    sources = sorted((ROOT / "engine").glob("*.cpp"))
+    flags = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"]
+    if sanitize:
+        flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+    elif os.name == "nt":
+        flags += ["-static"]
+    run(compiler(), *flags, "-I", ROOT / "engine", *sources, ROOT / main, "-o", output)
+
+
+def direct_kernel(temp, tool, bits):
+    obj = temp / "guest.o"
+    payload = temp / "payload"
+    arch = "x86_64" if bits == 64 else "i386"
+    addr = "0x100200" if bits == 64 else "0x100000"
+    src = ROOT / "tests" / f"guest{bits}.S"
+    run(tool / ("clang" + EXE), f"--target={arch}-none-elf", "-c", src, "-o", obj)
+    run(
+        tool / ("ld.lld" + EXE),
+        "-m",
+        "elf_" + arch,
+        "-Ttext=" + addr,
+        "--oformat=binary",
+        obj,
+        "-o",
+        payload,
+    )
+    data = bytearray(8192)
+    data[0x1F1] = 1
+    data[510:512] = b"\x55\xaa"
+    data[0x201] = 0x7F
+    data[0x202:0x206] = b"HdrS"
+    data[0x206] = 12
+    data[0x207] = 2
+    data[0x211] = 1
+    data[0x236] = int(bits == 64)
+    begin = 1024 + (512 if bits == 64 else 0)
+    binary = payload.read_bytes()
+    data[begin : begin + len(binary)] = binary
+    (temp / f"direct{bits}.bin").write_bytes(data)
+
+
+def fixtures(tmp):
+    ndk = Path(os.environ["ANDROID_NDK"]).resolve()
+    tool = ndk / "toolchains/llvm/prebuilt" / HOST / "bin"
+    run(sys.executable, "-B", ROOT / "tools/build.py", "--guest-only")
+    lab = (BUILD / "lab.img").read_bytes()
+    (tmp / "lab64.img").write_bytes((BUILD / "lab64.img").read_bytes())
+    cd = eltorito(lab)
+    v3 = qcow2(lab)
+    for name, data in {
+        "lab.img": lab,
+        "v2.qcow2": qcow2(lab, 2),
+        "v3.qcow2": v3,
+        "cd.iso": cd,
+        "cd.qcow2": qcow2(cd),
+        "broken.delta": b"LYRD",
+        "fixed.qcow2": compressed(lab, True),
+        "compressed.qcow2": compressed(lab),
+    }.items():
+        (tmp / name).write_bytes(data)
+    for bits in (32, 64):
+        direct_kernel(tmp, tool, bits)
+    kernel = (tmp / "direct64.bin").read_bytes()
+    (tmp / "disk.qcow2").write_bytes(qcow2(linux_disk(kernel)))
+    (tmp / "mbr.img").write_bytes(linux_disk(kernel, "mbr", False))
+    (tmp / "ext.img").write_bytes(linux_disk(kernel, None))
+    invalid = {
+        "empty": b"",
+        "short": lab[:511],
+        "misaligned": lab[:513],
+        "no-mbr": bytes(512),
+        "android": b"ANDROID!" + lab[8:],
+        "android-sparse": b"\x3a\xff\x26\xed" + lab[4:],
+        "archive": b"PK\x03\x04" + lab[4:],
+        "truncated": v3[:513],
+    }
+    for tag, offset, fmt, value in (
+        ("old", 4, ">I", 1),
+        ("backing", 8, ">Q", 120),
+        ("crypt", 32, ">I", 1),
+        ("overflow", 24, ">Q", 2**64 - 1),
+        ("cluster", 20, ">I", 63),
+        ("invalid-l1", 40, ">Q", 0xFFFF_FFFF_FFFE_0000),
+        ("flags", 72, ">Q", 4),
+        ("invalid-l2", 3 * 65536, ">Q", 123),
+        ("compressed-null", 4 * 65536, ">Q", 1 << 62),
+        ("broken-deflate", 4 * 65536, ">Q", (1 << 62) | 5 * 65536),
+        ("size", 100, ">I", 8),
+        ("data-past-eof", 4 * 65536, ">Q", 0xFFFF_0000),
+    ):
+        blob = bytearray(v3)
+        struct.pack_into(fmt, blob, offset, value)
+        invalid[tag] = blob
+    for tag, offset, fmt, value in (
+        ("bad-checksum", 0, "<B", 2),
+        ("bad-lba", 40, "<I", 0xFFFF_FFFF),
+        ("bad-load-address", 34, "<H", 0xFFFF),
+        ("bad-platform", 33, "<B", 5),
+    ):
+        blob = bytearray(cd)
+        struct.pack_into(fmt, blob, 22 * 2048 + offset, value)
+        invalid[tag] = blob
+    for tag, offset, value in (
+        ("bad-extent", 52 + 8, 0xFFFF),
+        ("bad-inode-size", 4, 0xFFFFFFF),
+        ("bad-degree", 46, 0xFFFFFFFF),
+        ("missing-kernel", 52, 1),
+    ):
+        blob = linux_disk(kernel, None)
+        struct.pack_into("<I", blob, 5 * 1024 + 11 * 128 + offset, value)
+        invalid[tag] = blob
+    for tag, blob in invalid.items():
+        (tmp / tag).write_bytes(blob)
+    return list(invalid)
+
+
+def java_test(tmp):
+    java = Path(os.environ["JAVA_HOME"]).resolve() / "bin"
+    run(
+        java / ("javac" + EXE),
+        "-encoding",
+        "UTF-8",
+        "-d",
+        tmp,
+        JAVA / "Terminal.java",
+        JAVA / "Pacer.java",
+        ROOT / "tests/ConsoleTest.java",
+    )
+    run(java / ("java" + EXE), "-cp", tmp, "dev.layer.vm.ConsoleTest")
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as src:
+        for chunk in iter(lambda: src.read(1024**2), b""):
+            value.update(chunk)
+    return value.hexdigest()
+
+
+def guest_test(runner, path, arch, full, tmp):
+    base = digest(path)
+    ram = 1024 if arch == "debian" else 384 if arch in ("x86_64", "cirros") else 256
+    cmd = [runner, path, "--ram", ram]
+    if arch == "cirros":
+        cmd += ["--steps", 11000000000, "--delta", tmp / "cirros.delta", "--expect", "cirros login:"]
+        expected = [b"cirros login:", b"initramfs loading root"]
+    elif arch == "debian":
+        cmd += ["--steps", 11000000000, "--expect", "English [*]"]
+        expected = [b"DEBIAN_FRONTEND=text", b"Select a language", b"Language:", b"English"]
+    elif arch == "dos":
+        cmd += ["--delta", tmp / "dos.delta", "--keys", "1\rn\rver\r", "--steps", 35000000]
+        expected = [b"FreeDOS", b"FreeCom"]
+    elif full:
+        cmd += [
+            "--steps",
+            11000000000,
+            "--upon",
+            "login:",
+            "--keys",
+            "root\r",
+            "--expect",
+            "localhost:~#",
+        ]
+        expected = [b"Welcome to Alpine Linux", arch.encode(), b"localhost:~#"]
+    else:
+        line = "/bin/busybox uname -m\r/bin/busybox echo Layer'Boot'OK\r"
+        cmd += [
+            "--cmd",
+            "rdinit=/bin/sh",
+            "--steps",
+            2600000000,
+            "--upon",
+            "~ #",
+            "--keys",
+            line,
+            "--expect",
+            "LayerBootOK",
+        ]
+        expected = [b"Run /bin/sh", arch.encode(), b"LayerBootOK"]
+    print(f"Running {path.name} ({arch})", flush=True)
+    result = run(*cmd, stdout=subprocess.PIPE, timeout=1200)
+    if arch == "cirros":
+        if b"copying initramfs" not in result.stdout or any(
+            part not in result.stdout for part in expected
+        ):
+            raise RuntimeError("CirrOS did not populate the fresh disk")
+        result = run(*cmd, stdout=subprocess.PIPE, timeout=1200)
+        if b"copying initramfs" in result.stdout:
+            raise RuntimeError("CirrOS failed to preserve the root filesystem")
+    if any(part not in result.stdout for part in expected) or b"Kernel panic" in result.stdout:
+        raise RuntimeError("Boot check failed: " + repr(result.stdout[-512:]))
+    if base != digest(path):
+        raise RuntimeError("The source media changed during the test")
+    print(f"{arch} boot OK. SHA-256 {base}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--runner-only", action="store_true")
+    parser.add_argument("--alpine32", type=Path)
+    parser.add_argument("--alpine64", type=Path)
+    parser.add_argument("--freedos", type=Path)
+    parser.add_argument("--cirros", type=Path, help="Boot and reboot a CirrOS x86-64 0.6.3 QCOW2")
+    parser.add_argument(
+        "--debian", type=Path, help="Start the Debian 13 amd64 text installer from mini.iso"
+    )
+    parser.add_argument(
+        "--full", action="store_true", help="Boot an Alpine virt Live ISO through local login"
+    )
+    args = parser.parse_args()
+    BUILD.mkdir(exist_ok=True)
+    runner = BUILD / ("layer-run" + EXE)
+    if args.runner_only or args.alpine32 or args.alpine64 or args.freedos or args.cirros or args.debian:
+        build("tools/runner.cpp", runner, args.sanitize)
+        if args.runner_only:
+            print(runner)
+            return
+    with tempfile.TemporaryDirectory(dir=BUILD) as work:
+        tmp = Path(work)
+        invalid = fixtures(tmp)
+        test = tmp / ("test" + EXE)
+        build("tests/engine.cpp", test, args.sanitize)
+        run(test, *invalid, cwd=tmp, timeout=120)
+        java_test(tmp)
+        for path, arch in (
+            (args.freedos, "dos"),
+            (args.alpine32, "i686"),
+            (args.alpine64, "x86_64"),
+            (args.cirros, "cirros"),
+            (args.debian, "debian"),
+        ):
+            if path:
+                guest_test(runner, path.resolve(), arch, args.full, tmp)
+
+
+if __name__ == "__main__":
+    main()

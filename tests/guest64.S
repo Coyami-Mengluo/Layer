@@ -1,0 +1,137 @@
+# A freestanding 64-bit instruction test, entered at 0x100200.
+.intel_syntax noprefix
+.code64
+.text
+.global _start
+_start:
+    cli
+    cld
+    mov rsp,0x8fff0
+    cmp rsi,0x90000
+    jne failed
+    lgdt [rip+pointer]
+    push 8
+    lea rax,[rip+legacy]
+    push rax
+    retfq
+.code32
+legacy:
+    mov eax,cr0
+    btr eax,31
+    mov cr0,eax
+    push 16
+    mov ecx,offset resume
+    push ecx
+    bts eax,31
+    mov cr0,eax
+    retf
+.code64
+resume:
+    .byte 0x66,0x66,0x48
+    call verify_stack
+    jmp after_call
+verify_stack:
+    ret
+after_call:
+    cmp rsp,0x8fff0
+    jne failed
+    movabs r12,0x12345678abcdef01
+    mov r15,r12
+    push r15
+    pop r10
+    cmp r10,r12
+    jne failed
+    mov rax,r10
+    bswap rax
+    movabs rdx,0x01efcdab78563412
+    cmp rax,rdx
+    jne failed
+    mov rdi,0x3ffffc
+    mov [rdi],r12            # spans two virtual pages
+    mov r8,[rdi]
+    cmp r8,r12
+    jne failed
+    mov rax,-17
+    cqo
+    mov r9,5
+    idiv r9
+    cmp rax,-3
+    jne failed
+    cmp rdx,-2
+    jne failed
+    mov ecx,65
+    mov r11,1
+    shl r11,cl
+    cmp r11,2
+    jne failed
+    bts r11,63
+    jnc bitok
+    jmp failed
+bitok:
+    bt r11,63
+    jnc failed
+    mov ecx,5
+    mov dword ptr [rdi],10
+    lock xadd [rdi],ecx
+    cmp ecx,10
+    jne failed
+    cmp dword ptr [rdi],15
+    jne failed
+    movd xmm0,ecx
+    punpckldq xmm0,xmm0
+    punpcklqdq xmm0,xmm0
+    paddd xmm0,xmm0
+    movdqu [rdi],xmm0
+    cmp dword ptr [rdi+12],20
+    jne failed
+    pxor xmm1,xmm1
+    pcmpeqb xmm1,xmm1
+    pmovmskb ecx,xmm1
+    cmp ecx,65535
+    jne failed
+    psrldq xmm1,7
+    pmovmskb ecx,xmm1
+    cmp ecx,511
+    jne failed
+    mov eax,-38
+    cvtsi2sd xmm8,eax
+    addsd xmm8,xmm8
+    cvttsd2si eax,xmm8
+    cmp eax,-76
+    jne failed
+    fninit
+    fld1
+    fld1
+    faddp st(1),st
+    fxsave64 [rdi+4]
+    fninit
+    pxor xmm8,xmm8
+    fxrstor64 [rdi+4]
+    fistp dword ptr [rdi]
+    cmp dword ptr [rdi],2
+    jne failed
+    cvttsd2si eax,xmm8
+    cmp eax,-76
+    jne failed
+    lea rsi,[rip+passed]
+    jmp output
+failed:
+    lea rsi,[rip+error]
+output:
+    mov dx,0x3f8
+again:
+    lodsb
+    test al,al
+    jz done
+    out dx,al
+    jmp again
+done:
+    hlt
+passed: .asciz "LAYER64 OK"
+error: .asciz "LAYER64 FAILED"
+.balign 8
+gdt:
+    .quad 0,0x00cf9b000000ffff,0x00af9b000000ffff,0x00cf93000000ffff
+pointer:
+    .word 31
+    .quad gdt
