@@ -2,6 +2,34 @@
 #include <ctime>
 
 namespace layer {
+u64 Machine::ioRead(u32 addr, int n) const {
+    if (blocks.tablet.mapped(addr))
+        return blocks.tablet.load(addr, n);
+    return display.read(addr, n);
+}
+
+void Machine::ioWrite(u32 addr, int n, u64 value) {
+    auto& tablet = blocks.tablet;
+    if (!tablet.mapped(addr)) {
+        display.write(addr, n, value);
+        return;
+    }
+    tablet.store(addr, n, value, ram);
+    if (tablet.irq() >= 0)
+        irq(tablet.irq());
+}
+
+void Machine::contact(int x, int y, bool down) {
+    if (directTouch()) {
+        auto& tablet = blocks.tablet;
+        tablet.contact(x, y, down, ram);
+        if (tablet.irq() >= 0)
+            irq(tablet.irq());
+    } else {
+        pointer.report(x, y, down);
+    }
+}
+
 void Machine::updateCalendar() {
     // Seed the guest RTC from UTC once, then advance it using the virtual PIT.
     u64 elapsed = ticks / 19090912;

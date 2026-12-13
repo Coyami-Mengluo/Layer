@@ -105,6 +105,65 @@ def eltorito(blob):
     return result
 
 
+def install_iso(entries):
+    """Create a small ISO 9660 tree from nested dictionaries, with one sector per directory."""
+    size = 2048
+    image = bytearray(19 * size)
+
+    def both(buf, off, value, n=4):
+        buf[off : off + 2 * n] = value.to_bytes(n, "little") + value.to_bytes(n, "big")
+
+    def record(name, sector, length, folder=False):
+        rec = bytearray((34 + len(name)) & ~1)
+        rec[0] = len(rec)
+        both(rec, 2, sector)
+        both(rec, 10, length)
+        rec[25] = 2 if folder else 0
+        both(rec, 28, 1, 2)
+        rec[32] = len(name)
+        rec[33 : 33 + len(name)] = name
+        return rec
+
+    def directory(files, parent):
+        here = len(image) // size
+        image.extend(bytes(size))
+        children = record(b"\0", here, size, True) + record(b"\1", parent, size, True)
+        for name, value in files.items():
+            key = name.upper().encode("ascii")
+            if isinstance(value, dict):
+                children.extend(record(key, directory(value, here), size, True))
+            else:
+                children.extend(record(key + b";1", len(image) // size, len(value)))
+                image.extend(value)
+                image.extend(bytes(-len(value) % size))
+        if len(children) > size:
+            raise ValueError("directory too large")
+        image[here * size : here * size + len(children)] = children
+        return here
+
+    root = directory(entries, 19)
+    p = 16 * size
+    image[p : p + 7] = b"\1CD001\1"
+    image[p + 40 : p + 72] = b"LAYER_TEST".ljust(32)
+    both(image, p + 80, len(image) // size)
+    both(image, p + 120, 1, 2)
+    both(image, p + 124, 1, 2)
+    both(image, p + 128, size, 2)
+    image[p + 156 : p + 190] = record(b"\0", root, size, True)
+    image[p + size : p + size + 7] = b"\xffCD001\1"
+    return image
+
+
+def pe_header(machine, offset=128):
+    """Minimal DOS and PE signatures for architecture detection."""
+    file = bytearray(512)
+    file[:2] = b"MZ"
+    struct.pack_into("<I", file, 0x3C, offset)
+    if offset == 128:
+        struct.pack_into("<IH", file, offset, 0x4550, machine)
+    return file
+
+
 def linux_disk(kernel, table="gpt", extents=True):
     """Minimal ext metadata exercised by the reader. This is not a mountable OS."""
     import binascii

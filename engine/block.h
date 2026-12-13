@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include "tablet.h"
 #include <span>
 
 namespace layer {
@@ -29,6 +30,7 @@ class BlockBus {
     Device* selected();
 
   public:
+    Tablet tablet;
     void attach(Disk* source, Disk* target, bool writableSource = false);
     bool input(u16 port, int width, u32& data);
     bool output(u16 port, int width, u32 data, int& irq, std::span<u8> ram);

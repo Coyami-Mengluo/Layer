@@ -242,7 +242,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             if (guest.hasDisplay() && ready && !ended)
                 text += screenShown ? "  ·  " + guest.screenWidth + "×" + guest.screenHeight : "  ·  串口";
             if (screenShown && pointer != Touch.NONE && !ended)
-                text += pointer == Touch.TABLET ? "  ·  触摸" : "  ·  触控板";
+                text += pointer == Touch.DIRECT   ? "  ·  直接触摸"
+                        : pointer == Touch.TABLET ? "  ·  触摸"
+                                                  : "  ·  触控板";
             state.setText(text);
         }
     }
@@ -386,8 +388,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             if (mem.availMem - mem.threshold < ((long) guest.ram << 20) + 12L * w * h)
                 throw new IOException("可用内存不足，请调低虚拟机内存");
             String args = guest.fromDisk && guest.bootMode() == 0 ? "" : guest.params;
-            handle = Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk,
-                    guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN);
+            handle =
+                    Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk, guest.externalInitrd,
+                            args, w, h, guest.output == Guest.SCREEN, guest.dual ? guest.bits : 0);
             int[] video = w > 0 ? new int[w * h] : null;
             boolean seenScreen = false;
             serialInput = Core.display(handle) == 1;

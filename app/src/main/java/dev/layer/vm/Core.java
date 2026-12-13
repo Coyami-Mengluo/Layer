@@ -8,7 +8,7 @@ final class Core {
     }
     static native String inspect(String file) throws IOException;
     static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command,
-            int width, int height, boolean screenFirst) throws IOException;
+            int width, int height, boolean screenFirst, int bits) throws IOException;
     static native void close(long handle);
     static native void sync(long handle) throws IOException;
     static native void save(long handle, String path, byte[] identity, byte[] console, long allowance)

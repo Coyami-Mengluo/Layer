@@ -34,7 +34,7 @@ void LongCpu::reset() {
 
 u64 LongCpu::loadPhysical(u32 addr, int n) const {
     if (addr > bus.ram.size() - n)
-        return bus.display.read(addr, n) & mask(n);
+        return bus.ioRead(addr, n) & mask(n);
     const auto* p = bus.ram.data() + addr;
     switch (n) {
         case 1:
@@ -52,7 +52,7 @@ u64 LongCpu::loadPhysical(u32 addr, int n) const {
 
 void LongCpu::storePhysical(u32 addr, int n, u64 value) {
     if (addr > bus.ram.size() - n) {
-        bus.display.write(addr, n, value);
+        bus.ioWrite(addr, n, value);
         return;
     }
     auto* p = bus.ram.data() + addr;

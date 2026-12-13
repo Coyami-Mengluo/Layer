@@ -77,6 +77,7 @@ build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delt
 ```
 
 - `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
+- `--bits 32` 和 `--bits 64` 可指定 Linux 内核架构。默认优先选择 64 位，指定的位数不存在时返回错误。
 - `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。`--expect` 匹配串口输出后结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
 - `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。
 - `--sample` 定期打印寄存器，`--trace` 从指定指令序号开始输出跟踪。诊断信息写入标准错误，来宾终端写入标准输出。日志可能含来宾屏幕信息，请先检查再分享。
@@ -89,11 +90,11 @@ build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delt
 ```sh
 uname -m
 cat /sys/class/graphics/fb0/virtual_size
-modprobe psmouse
+modprobe virtio_input
 cat /proc/bus/input/devices
 ```
 
-第一段调试终端可能还没有加载 PS/2 驱动，正常进入系统时会自行探测。找到触摸屏对应的 `eventN`，本次调试终端为 `event1`。输入 `getevent -c 6 /dev/input/event1`，点击一次屏幕中间，核对两轴数值接近 `00000400` 并有按下和抬起。启动方式不同，事件编号可能改变。
+第一段调试终端可能还没有加载触屏驱动，正常启动时会自行探测。在 `Layer Touchscreen` 的 `Handlers` 行找到 `eventN`，检查 `PROP=2`。假如是 `event0`，输入 `getevent -c 6 /dev/input/event0`，点击一次屏幕中间。应有按下、抬起和两个接近 `00000400` 的坐标。事件编号随驱动加载顺序而变。可用 `modprobe psmouse` 单独验证兼容模式。
 
 ### 休眠和长模式验证
 

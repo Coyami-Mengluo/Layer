@@ -354,44 +354,173 @@ bool debianSetup(Image& img, const Record& file, const std::vector<Record>& entr
     return version.find("Debian ") != std::string::npos;
 }
 
-bool findLinux(Image& img, Region root, Boot& b) {
-    std::vector<Region> dirs{root};
-    auto entries = list(img, root);
-    for (const auto& f : entries)
-        if (f.directory && (f.name == "boot" || f.name == "isolinux" || f.name == "casper" ||
-                            f.name == "live" || f.name == "install.386" || f.name == "install.amd"))
-            dirs.push_back(f.data);
-    for (Region dir : dirs) {
-        auto files = list(img, dir);
-        for (auto& e : files) {
-            if (e.directory || !(e.name.find("vmlinuz") == 0 || e.name == "bzimage" ||
-                                 e.name == "linux" || e.name == "kernel"))
-                continue;
-            if (!kernelImage(img, e.data, b))
-                continue;
-            b.debianInstaller = b.kind == Boot::Kernel && !b.alpine && debianSetup(img, e, files);
-            const auto suffix = e.name.substr(e.name.find_first_of("-_.") == std::string::npos
-                                                      ? e.name.size()
-                                                      : e.name.find_first_of("-_."));
-            for (const auto& f : files) {
-                if (f.directory)
-                    continue;
-                if (f.name == "initramfs" + suffix || f.name == "initrd" + suffix ||
-                    (b.debianInstaller && f.name == "initrd.gz")) {
-                    b.initrd = f.data;
-                    break;
-                }
-                if (!b.initrd.bytes && (f.name.find("initrd") == 0 || f.name.find("initramfs") == 0 ||
-                                        f.name == "core.gz" || f.name == "rootfs.gz"))
-                    b.initrd = f.data;
-            }
-            return true;
-        }
-    }
-    return false;
+// Only visit known installer directories. Ignore the bootloader's scripts and
+// labels. The mode comes from xloadflags in the actual kernel header.
+bool bootDirectory(const std::string& name) {
+    return name == "boot" || name == "isolinux" || name == "casper" || name == "live" ||
+           name == "install.386" || name == "install.amd" || name == "install.amd64" || name == "i386" ||
+           name == "i686" || name == "x86" || name == "x86_64" || name == "amd64" || name == "arch" ||
+           name == "linux32" || name == "linux64";
 }
 
-bool optical(Image& img, Boot& b) {
+Region initrdFor(const Record& kernel, const std::vector<Record>& files, bool debian) {
+    auto sep = kernel.name.find_first_of("-_.");
+    auto suffix = sep == std::string::npos ? std::string{} : kernel.name.substr(sep);
+    Region fallback;
+    unsigned possible = 0;
+    for (const auto& f : files) {
+        if (f.directory || !f.data.bytes)
+            continue;
+        if (f.name == "initramfs" + suffix || f.name == "initrd" + suffix ||
+            f.name == "initrd.img" + suffix ||
+            (!suffix.empty() &&
+             (f.name == "initramfs" + suffix + ".img" || f.name == "initrd" + suffix + ".gz")) ||
+            (debian && f.name == "initrd.gz"))
+            return f.data;
+        if (f.name.starts_with("initrd") || f.name.starts_with("initramfs") || f.name == "core.gz" ||
+            f.name == "rootfs.gz") {
+            fallback = f.data;
+            ++possible;
+        }
+    }
+    // Never take an arbitrary initramfs from a set of unmatched versions.
+    return possible == 1 ? fallback : Region{};
+}
+
+const Record* findEntry(const std::vector<Record>& entries, const char* name, bool dir = false) {
+    for (auto& f : entries)
+        if (f.name == name && f.directory == dir && f.data.bytes)
+            return &f;
+    return nullptr;
+}
+
+bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot& b, unsigned bits) {
+    struct Folder {
+        Region data;
+        unsigned level;
+    };
+
+    std::vector<Folder> dirs{{root, 0}};
+    Boot modes[2], rejected;
+    unsigned budget = 128;
+    for (size_t i = 0; i < dirs.size() && budget; ++i) {
+        const auto level = dirs[i].level;
+        std::vector<Record> subdir;
+        if (i)
+            subdir = list(img, dirs[i].data);
+        const auto& files = i ? subdir : entries;
+        for (const auto& e : files) {
+            if (e.directory) {
+                if (level < 3 && dirs.size() < 32 && bootDirectory(e.name) &&
+                    std::none_of(
+                            dirs.begin(), dirs.end(),
+                            [&](const Folder& d) { return d.data.start == e.data.start; }))
+                    dirs.push_back({e.data, level + 1});
+                continue;
+            }
+            if (!(e.name.starts_with("vmlinuz") || e.name == "bzimage" || e.name == "linux" ||
+                  e.name == "kernel"))
+                continue;
+            if (!budget)
+                break;
+            --budget;
+            Boot candidate = b;
+            if (!kernelImage(img, e.data, candidate))
+                continue;
+            if (candidate.kind != Boot::Kernel) {
+                rejected = std::move(candidate);
+                continue;
+            }
+            auto& slot = modes[candidate.longKernel];
+            if (slot.kind == Boot::Kernel)
+                continue;
+            candidate.debianInstaller = !b.alpine && debianSetup(img, e, files);
+            candidate.initrd = initrdFor(e, files, candidate.debianInstaller);
+            candidate.androidX86 = !i && e.name == "kernel" && candidate.initrd.bytes &&
+                                   findEntry(files, "initrd.img") && findEntry(files, "ramdisk.img") &&
+                                   (findEntry(files, "system.sfs") || findEntry(files, "system.img"));
+            slot = std::move(candidate);
+            if (modes[0].bootable() && modes[1].bootable()) {
+                b = std::move(modes[bits != 32]);
+                b.dual = true;
+                return true;
+            }
+        }
+    }
+    if (modes[0].bootable() || modes[1].bootable())
+        b = std::move(modes[modes[1].bootable()]);
+    else if (rejected.kind == Boot::Unsupported)
+        b = std::move(rejected);
+    else
+        return false;
+    return true;
+}
+
+// Inspect actual PE headers. A filename alone is not evidence of a CPU type.
+unsigned peMachine(Image& img, const Region& r) {
+    if (r.bytes < 70)
+        return 0;
+    auto dos = img.read(r.start, 64);
+    if (!same(dos.data(), "MZ"))
+        return 0;
+    u32 off = le32(dos.data() + 0x3c);
+    if (off < 64 || off > r.bytes - 6)
+        return 0;
+    auto pe = img.read(r.start + off, 6);
+    return le32(pe.data()) == 0x4550 ? le16(pe.data() + 4) : 0;
+}
+
+const char* peName(unsigned machine) {
+    switch (machine) {
+        case 0xaa64:
+            return "ARM64";
+        case 0x8664:
+            return "x86-64";
+        case 0x14c:
+            return "x86";
+        default:
+            return "";
+    }
+}
+
+std::string efiArchitecture(Image& img, const std::vector<Record>& entries) {
+    auto efi = findEntry(entries, "efi", true);
+    if (!efi)
+        return {};
+    const auto contents = list(img, efi->data);
+    auto boot = findEntry(contents, "boot", true);
+    if (!boot)
+        return {};
+    auto files = list(img, boot->data);
+    std::string arch;
+    for (auto name : {"bootx64.efi", "bootia32.efi", "bootaa64.efi"}) {
+        if (auto file = findEntry(files, name)) {
+            auto label = peName(peMachine(img, file->data));
+            if (*label) {
+                if (!arch.empty())
+                    arch += " / ";
+                arch += label;
+            }
+        }
+    }
+    return arch;
+}
+
+bool windowsMedia(Image& img, const std::vector<Record>& entries) {
+    if (!findEntry(entries, "bootmgr") && !findEntry(entries, "bootmgr.efi"))
+        return false;
+    auto sources = findEntry(entries, "sources", true);
+    if (!sources)
+        return false;
+    auto files = list(img, sources->data);
+    auto wim = findEntry(files, "boot.wim");
+    if (!wim || wim->data.bytes < 8)
+        return false;
+    auto sig = img.read(wim->data.start, 8);
+    return std::memcmp(sig.data(), "MSWIM\0\0\0", 8) == 0;
+}
+
+bool optical(Image& img, Boot& b, unsigned bits) {
     if (img.size() < 18 * 2048)
         return false;
     Region root;
@@ -415,34 +544,30 @@ bool optical(Image& img, Boot& b) {
         return false;
     if (!img.qcow())
         b.format = "ISO";
-    if (root.bytes && findLinux(img, root, b)) {
-        if (b.kind == Boot::Kernel && !b.alpine && !b.debianInstaller && b.initrd.bytes) {
-            const auto files = list(img, root);
-            auto contains = [&](const char* name) {
-                return std::any_of(files.begin(), files.end(), [&](const Record& f) {
-                    return !f.directory && f.data.bytes && f.name == name;
-                });
-            };
-            b.androidX86 = contains("kernel") && contains("initrd.img") && contains("ramdisk.img") &&
-                           (contains("system.sfs") || contains("system.img"));
-        }
+    auto entries = list(img, root);
+    if (root.bytes && findLinux(img, root, entries, b, bits))
+        return true;
+    auto arch = efiArchitecture(img, entries);
+    if (windowsMedia(img, entries)) {
+        b.kind = Boot::Unsupported;
+        b.detail = "Windows 安装盘" + (arch.empty() ? "" : " · " + arch) + "，暂不支持启动";
         return true;
     }
-    if (!catalog) {
-        b.detail = "没有找到 BIOS 引导目录";
+    auto noBios = [&]() {
+        b.kind = Boot::Unsupported;
+        b.detail = arch.empty() ? "未找到可用的 PC BIOS 启动项" : "UEFI · " + arch + "，暂不支持启动";
         return true;
-    }
+    };
+    if (!catalog)
+        return noBios();
     Bytes c = img.read(catalog, 64);
     u16 sum = 0;
     for (unsigned i = 0; i < 32; i += 2)
         sum += le16(c.data() + i);
     if (sum || c[0] != 1 || c[30] != 0x55 || c[31] != 0xaa)
         throw Error("光盘启动目录校验失败");
-    if (c[1] != 0 || c[32] != 0x88 || c[33] > 4) {
-        b.kind = Boot::Unsupported;
-        b.detail = "需要 PC BIOS 启动项";
-        return true;
-    }
+    if (c[1] != 0 || c[32] != 0x88 || c[33] > 4)
+        return noBios();
     b.segment = le16(&c[34]);
     if (!b.segment)
         b.segment = 0x7c0;
@@ -466,9 +591,8 @@ bool optical(Image& img, Boot& b) {
     b.detail = "El Torito · BIOS";
     return true;
 }
-} // namespace
 
-Boot inspect(Image& img) {
+Boot detect(Image& img, unsigned bits) {
     Boot b;
     b.bytes = img.size();
     b.format = img.qcow() ? "QCOW2" : "IMG";
@@ -487,12 +611,27 @@ Boot inspect(Image& img) {
         b.format = "bzImage";
         return b;
     }
-    if (optical(img, b))
+    if (le32(h.data() + 0x38) == 0x644d5241) {
+        b.kind = Boot::Unsupported;
+        b.format = "Image";
+        b.detail = "Linux · ARM64，暂不支持启动";
+        return b;
+    }
+    if (optical(img, b, bits))
         return b;
     if (img.size() >= 2 * 1024 * 1024 && !(img.size() % 512)) {
         Disk source(img);
         if (findDiskLinux(source, b))
             return b;
+    }
+    if (same(h.data(), "MZ")) {
+        auto machine = peMachine(img, {0, u32(std::min<u64>(img.size(), UINT32_MAX))});
+        if (*peName(machine)) {
+            b.kind = Boot::Unsupported;
+            b.format = "PE";
+            b.detail = std::string("PE · ") + peName(machine) + "，请选择启动镜像";
+            return b;
+        }
     }
     if (le16(&h[510]) != 0xaa55) {
         b.detail = "没有找到可用的 PC 启动扇区";
@@ -507,6 +646,15 @@ Boot inspect(Image& img) {
                      ? Boot::Floppy
                      : Boot::Hard;
     b.detail = (b.kind == Boot::Floppy ? "软盘" : "硬盘") + std::string(" · BIOS");
+    return b;
+}
+
+} // namespace
+
+Boot inspect(Image& img, unsigned bits) {
+    auto b = detect(img, bits);
+    if (bits && (b.kind != Boot::Kernel || bits != (b.longKernel ? 64u : 32u)))
+        throw Error("镜像中没有对应架构的内核");
     return b;
 }
 
@@ -535,6 +683,7 @@ std::string Boot::description() const {
             : androidX86               ? "android-x86"
             : debianInstaller          ? "debian-installer"
             : alpine && kind == Kernel ? "alpine"
-                                       : "generic");
+                                       : "generic") +
+           "\n" + (dual ? "dual" : "single");
 }
 } // namespace layer

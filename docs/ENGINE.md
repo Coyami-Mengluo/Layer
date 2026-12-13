@@ -18,11 +18,14 @@
 | [休眠](../engine/checkpoint.cpp) | CPU、设备、串口、显存、物理内存和终端解析状态 |
 | [端口](../engine/ports.cpp) 和 [块设备](../engine/block.cpp) | PIC、PIT、CMOS、COM1、键盘、部分 ATA 和传统 PCI virtio-blk |
 | [物理内存](../engine/memory.cpp)、[虚拟显示](../engine/display.h)、[指针](../engine/pointer.cpp) | 零初始化的匿名内存，独立的 XRGB8888 显存和 PS/2 辅助端口 |
+| [触摸屏](../engine/tablet.cpp) | PCI virtio-input、绝对坐标、直接触摸和输入队列 |
 | [裸机示例](../guest/) | `lab.S` 使用 BIOS、VGA 和键盘，`lab64.S` 使用直接启动协议、E820、COM1 和 IRQ4 |
 
 引擎只解释来宾指令。没有动态翻译或硬件虚拟化。每个会话各自持有内存和设备。Linux 串口使用 COM1，由 `Terminal` 和 `ConsoleView` 处理。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
 
 启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/screen_info.h) 提供 VESA 显存，起点为 `0xe0000000`。在虚拟机线程上记录脏行并复用像素数组，界面绘制期间暂停下一次像素复制。串口继续接收输出。虚拟屏幕键盘使用独立的 PS/2 扫描码，坐标根据实际画面和缩放偏移换算。辅助端口实现与 [Linux TouchKit 驱动](https://github.com/torvalds/linux/blob/v4.19/drivers/input/mouse/touchkit_ps2.c) 兼容的单点协议和基础鼠标回退。具体手势行为还取决于来宾的[输入设备分类](https://source.android.com/docs/core/interaction/input/touch-devices)。
+
+启用虚拟显示时，另提供 [virtio-input](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 单点触屏。PCI 设备 `1af4:1052` 通过独立的 MMIO 窗口接收驱动配置。驱动准备就绪后，单指事件优先走此设备。一个触点由 `BTN_TOUCH`、`ABS_X`、`ABS_Y` 和 `SYN_REPORT` 四个事件组成。处理前先检查描述符、缓冲区地址和可用数量。此路径不需要宿主系统输入权限。
 
 ### 解释速度和时钟
 
@@ -36,6 +39,8 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 - **直接启动 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
 - **Android-x86** 检查 ISO 根目录的 `kernel`、`initrd.img`、`ramdisk.img` 和 `system.sfs` 或 `system.img`。长模式支持平坦的 32 位兼容代码段，在中断、系统调用和返回时切换解码模式。为缓解软件解释时来宾服务超时，64 位 Android-x86 在首次进入用户态后每 64 条指令推进一个虚拟时钟计数。空闲跳时独立于这个比例，来宾时间与宿主时间不一定同步。
 - **ISO** 会检查根目录和常见启动目录中的内核及配套文件。Alpine virt/standard 可使用 Live 预设。匹配 Debian 安装器内核和 `initrd.gz` 时采用文本前端。Linux 驱动就绪后，ISO 通常作为只读 `/dev/vda`，可选目标盘为 `/dev/vdb`。
+- **双架构** 在已知目录中最多检查 32 个目录和 128 个候选文件。每种架构取第一个可识别的内核，优先匹配同目录、同后缀的 initrd。位数取自内核头。引导脚本、菜单和卷标不会作为命令执行。
+- **兼容性提示** 使用 [PE 机器类型](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) 和 [UEFI 启动路径](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) 识别部分 EFI 介质。Windows 识别要求启动管理器及 `sources/boot.wim` 的 WIM 签名。此检查只覆盖可读的 ISO 9660 目录，不解析 UDF。
 - **已安装系统** 会尝试从普通 ext2/3/4 布局的根目录或 `/boot` 加载 `vmlinuz`、`vmlinuz-*` 或 `bzImage`，并寻找相应的 initrd 或 initramfs。支持传统间接块和部分 extent 布局，不跟随符号链接。默认根分区取内核所在卷。单独的启动分区需要按实际情况自定义 `root=`。
 - **目标盘重启** 优先检查合并了磁盘改动的目标盘。找到兼容内核就作为 `/dev/vda` 直接启动，否则尝试 BIOS 路径。创建空白盘只提供空间，安装和分区需要由来宾完成。
 - **独立 bzImage** 可在创建后通过高级参数挂载外部 initrd。自定义模式替换发行版附加参数，保留引擎设置的基础参数。导入器不会从镜像里的引导配置执行宿主命令。
@@ -60,6 +65,8 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 应用会为导入预留 128 MiB 可用空间。预留空间无法保证未来写盘一定成功。磁盘配置和内核参数属于本地数据，不会自动同步。
 
 ### 休眠记录
+
+0.5 版的休眠格式 v2 还保存触屏队列和按下状态。读取 0.4 版的 v1 记录时沿用原有的 PS/2 输入，完整关机后重新启动才会出现新触屏。
 
 运行菜单触发休眠时，虚拟机线程处理待发按键、同步差分盘，按实际写入量为存储保留 128 MiB 空间。文件先写到临时路径，同步成功后才在原目录重命名。保存失败时虚拟机仍可继续运行。应用启动时忽略并清理未发布的临时文件。
 

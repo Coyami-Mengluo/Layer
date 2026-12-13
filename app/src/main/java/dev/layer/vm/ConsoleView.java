@@ -119,7 +119,7 @@ final class ConsoleView extends View {
             multi = false;
             touching = touch.begin(e.getX(), e.getY());
             if (touching)
-                postDelayed(held, touch.device() == Touch.TABLET ? 110 : 400);
+                postDelayed(held, touch.absolute() ? 110 : 400);
         } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
             cancelContact();
             multi = true;
@@ -155,7 +155,7 @@ final class ConsoleView extends View {
         cancelContact();
         touch.setDevice(type);
         setContentDescription(type == Touch.NONE ? "虚拟机屏幕，轻触显示键盘，双指缩放"
-                        : type == Touch.TABLET   ? "虚拟机屏幕，单指操作，双指缩放"
+                        : touch.absolute()       ? "虚拟机屏幕，单指操作，双指缩放"
                                                  : "虚拟机触控板，轻点单击，长按拖动");
     }
 

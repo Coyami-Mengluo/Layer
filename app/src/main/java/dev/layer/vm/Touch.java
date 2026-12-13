@@ -4,7 +4,7 @@ import java.util.function.IntConsumer;
 
 /** Coordinates use the exact letterbox and pan/zoom transform used for drawing. */
 final class Touch {
-    static final int NONE = 0, MOUSE = 1, TABLET = 2;
+    static final int NONE = 0, MOUSE = 1, TABLET = 2, DIRECT = 3;
     static final int CONTACT = 1 << 22, RELATIVE = 1 << 23, MASK = 2047;
     private final IntConsumer output;
     private int device;
@@ -34,6 +34,10 @@ final class Touch {
         return device;
     }
 
+    boolean absolute() {
+        return device == TABLET || device == DIRECT;
+    }
+
     boolean begin(float x, float y) {
         cancel();
         if (device == NONE || x < left || y < top || x >= left + width || y >= top + height)
@@ -51,7 +55,7 @@ final class Touch {
     private void event(float x, float y, boolean down) {
         int flags = Integer.MIN_VALUE | (down ? CONTACT : 0);
         int a, b;
-        if (device == TABLET) {
+        if (absolute()) {
             a = axis(x, left, width);
             b = axis(y, top, height);
         } else {
@@ -77,7 +81,7 @@ final class Touch {
         if (pending) {
             if (Math.abs(x - originX) <= slop && Math.abs(y - originY) <= slop)
                 return;
-            if (device == TABLET)
+            if (absolute())
                 hold();
             else
                 pending = false;

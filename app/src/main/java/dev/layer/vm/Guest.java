@@ -15,7 +15,7 @@ final class Guest {
     int kind, ram, blank, bits, maxMips;
     int idleScale = 1;
     boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller;
-    boolean lab64, androidX86;
+    boolean lab64, androidX86, dual;
     static final int SERIAL = 0, BOTH = 1, SCREEN = 2;
     int output, screenWidth = 800, screenHeight = 600;
     static final String SHELL = "rdinit=/bin/sh";
@@ -141,23 +141,27 @@ final class Guest {
     static Guest examine(File folder, String label) throws IOException {
         Guest vm = new Guest(folder);
         String[] data = Core.inspect(new File(folder, "base").getPath()).split("\n");
-        if (data.length != 6)
+        if (data.length != 7)
             throw new IOException("无法识别镜像");
         vm.kind = Integer.parseInt(data[0]);
         vm.format = data[1];
         vm.kindText = data[2];
         vm.size = Long.parseLong(data[3]);
         vm.bits = Integer.parseInt(data[4]);
+        vm.dual = "dual".equals(data[6]);
         vm.name = clean(label.replaceFirst("(?i)\\.(img|ima|raw|bin|qcow2?|iso|vhd|disk|flp)$", ""));
         vm.added = System.currentTimeMillis();
         vm.alpine = "alpine".equals(data[5]);
         vm.debianInstaller = "debian-installer".equals(data[5]);
         vm.androidX86 = "android-x86".equals(data[5]);
-        if (vm.androidX86)
+        if (vm.androidX86) {
             vm.output = BOTH;
+            vm.screenWidth = 640;
+            vm.screenHeight = 480;
+        }
         if (data[5].startsWith("root:"))
             vm.rootPartition = Integer.parseInt(data[5].substring(5));
-        vm.ram = vm.androidX86       ? 768
+        vm.ram = vm.androidX86       ? 1024
                 : vm.debianInstaller ? 1024
                 : vm.linux()         ? (vm.bits == 64 ? 384 : 256)
                 : vm.kind == FLOPPY  ? 16
@@ -213,6 +217,7 @@ final class Guest {
                                   .put("added", added)
                                   .put("memory", ram)
                                   .put("bits", bits)
+                                  .put("dual", dual)
                                   .put("lab64", lab64)
                                   .put("alpine", alpine)
                                   .put("debianInstaller", debianInstaller)
@@ -250,6 +255,7 @@ final class Guest {
             vm.ram = j.getInt("memory");
             vm.blank = j.optInt("target");
             vm.bits = j.optInt("bits", vm.linux() ? 32 : 16);
+            vm.dual = j.optBoolean("dual");
             vm.lab64 = vm.lab() && j.optBoolean("lab64");
             vm.alpine = j.optBoolean("alpine");
             vm.rootPartition = j.optInt("rootPartition", -1);
@@ -264,8 +270,7 @@ final class Guest {
             // 0.1 stored BIOS vs kernel but not the CPU mode or root partition.
             // Re-probe older disks without discarding custom settings.
             if ((!j.has("bits") && vm.kind != FLOPPY)
-                    || (!j.has("androidX86") && vm.linux() && vm.format.equals("ISO") && !vm.alpine
-                            && !vm.debianInstaller)) {
+                    || (!j.has("dual") && vm.linux() && vm.rootPartition < 0 && !vm.lab())) {
                 Guest detected = examine(folder, vm.name);
                 if (detected.linux()) {
                     if (!vm.linux()) {
@@ -275,11 +280,15 @@ final class Guest {
                     }
                     vm.kind = detected.kind;
                     vm.kindText = detected.kindText;
-                    vm.bits = detected.bits;
+                    vm.dual = detected.dual;
+                    // Older versions booted the first kernel in directory order.
+                    // Keep that architecture, including for sleeping machines.
+                    if (!vm.dual || !j.has("bits") || (vm.bits != 32 && vm.bits != 64))
+                        vm.bits = detected.bits;
                     vm.alpine = detected.alpine;
                     vm.debianInstaller = detected.debianInstaller;
                     vm.androidX86 = detected.androidX86;
-                    if (vm.androidX86 && vm.params.isEmpty()) {
+                    if (vm.androidX86 && !j.has("androidX86") && vm.params.isEmpty()) {
                         vm.params = vm.normalBoot();
                         vm.output = BOTH;
                     }

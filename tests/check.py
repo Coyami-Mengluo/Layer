@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from formats import compressed, eltorito, linux_disk, qcow2
+from formats import compressed, eltorito, install_iso, linux_disk, pe_header, qcow2
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
@@ -95,6 +95,31 @@ def fixtures(tmp):
     for bits in (32, 64):
         direct_kernel(tmp, tool, bits)
     kernel = (tmp / "direct64.bin").read_bytes()
+    small = (tmp / "direct32.bin").read_bytes()
+    files = {"VMLINUZ_32": small, "VMLINUZ_64": kernel, "INITRAMFS_64": b"rd64", "INITRAMFS_32": b"rd32"}
+    (tmp / "dual.iso").write_bytes(install_iso(files))
+    branches = {
+        "boot": {
+            "x86_64": {"linux": kernel, "initrd.img": b"rd64"},
+            "i386": {"linux": small, "initrd.gz": b"rd32"},
+        }
+    }
+    (tmp / "nested.iso").write_bytes(install_iso(branches))
+    (tmp / "dual.qcow2").write_bytes(qcow2(install_iso(files)))
+    uefi = {"efi": {"boot": {"bootx64.efi": pe_header(0x8664)}}}
+    win = {"bootmgr": b"test", "sources": {"boot.wim": b"MSWIM\0\0\0"}}
+    (tmp / "win.iso").write_bytes(install_iso({**uefi, **win}))
+    (tmp / "hybrid.iso").write_bytes(install_iso({**uefi, **branches}))
+    (tmp / "uefi.iso").write_bytes(install_iso(uefi))
+    (tmp / "arm.iso").write_bytes(install_iso({"efi": {"boot": {"bootaa64.efi": pe_header(0xAA64)}}}))
+    (tmp / "badpe.iso").write_bytes(
+        install_iso({"efi": {"boot": {"bootaa64.efi": pe_header(0xAA64, 0xFFFFFFFF)}}})
+    )
+    (tmp / "nowim.iso").write_bytes(
+        install_iso({"bootmgr": b"test", "sources": {"boot.wim": b"invalid!"}})
+    )
+    (tmp / "arm.img").write_bytes(bytes(56) + b"ARM\x64" + bytes(452))
+    (tmp / "pe.img").write_bytes(pe_header(0x8664))
     (tmp / "disk.qcow2").write_bytes(qcow2(linux_disk(kernel)))
     (tmp / "mbr.img").write_bytes(linux_disk(kernel, "mbr", False))
     (tmp / "ext.img").write_bytes(linux_disk(kernel, None))

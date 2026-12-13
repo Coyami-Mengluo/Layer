@@ -47,7 +47,7 @@ void Machine::resetTranslations() {
 
 u32 Machine::physical(u32 addr, int n) const {
     if (addr > ram.size() - n)
-        return u32(display.read(addr, n)) & mask(n);
+        return u32(ioRead(addr, n)) & mask(n);
     u32 v = 0;
     std::memcpy(&v, ram.data() + addr, n);
     return v;
@@ -57,7 +57,7 @@ void Machine::store(u32 addr, int n, u32 v) {
     if (addr <= ram.size() - n)
         std::memcpy(ram.data() + addr, &v, n);
     else
-        display.write(addr, n, v);
+        ioWrite(addr, n, v);
 }
 
 u32 Machine::walk(u32 addr, bool write, bool user) {

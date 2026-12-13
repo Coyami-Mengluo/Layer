@@ -41,6 +41,11 @@ public final class ConsoleTest {
         int center = Integer.MIN_VALUE | (1024 << 11) | 1024;
         require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "tap down and up");
         events.clear();
+        touch.setDevice(Touch.DIRECT);
+        require(touch.absolute() && touch.begin(580, 350), "direct touchscreen selection");
+        touch.finish(580, 350);
+        require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "direct touch at center");
+        events.clear();
         touch.begin(155, 70);
         touch.move(156, 72, 10);
         touch.cancel();

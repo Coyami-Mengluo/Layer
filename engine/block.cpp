@@ -87,7 +87,9 @@ bool BlockBus::input(u16 port, int n, u32& data) {
         u32 v = ~0u;
         if ((address & 0x80ffff00) == 0x80000000) {
             v = reg == 0 ? 0x12378086 : reg == 8 ? 0x06000000 : reg == 4 ? 6 : 0;
-        } else if (auto* dev = selected())
+        } else if ((address & 0x80ffff00) == 0x80001800 && tablet.available())
+            v = tablet.pciRead(reg);
+        else if (auto* dev = selected())
             v = dev->config(reg);
         data = (v >> ((port & 3) * 8)) & mask(n);
         return true;
@@ -109,7 +111,9 @@ bool BlockBus::output(u16 port, int n, u32 data, int& irq, std::span<u8> ram) {
     }
     if (port >= 0xcfc && port < 0xd00) {
         int shift = (port & 3) * 8;
-        if (auto* d = selected())
+        if ((address & 0x80ffff00) == 0x80001800 && tablet.available())
+            tablet.pciWrite(address & 0xfc, mask(n) << shift, data << shift);
+        else if (auto* d = selected())
             d->configure(address & 0xfc, mask(n) << shift, data << shift);
         return true;
     }

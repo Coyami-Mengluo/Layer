@@ -122,6 +122,12 @@ class Machine {
     void run(unsigned budget);
     bool key(int scan, int ascii, bool down = true);
     void keyboard(int scan, bool down);
+
+    bool directTouch() const { return blocks.tablet.active() && !pointer.held(); }
+
+    int pointerMode() const { return directTouch() ? Pointer::Absolute : pointer.mode(); }
+
+    void contact(int x, int y, bool down);
     void type(const std::string& text);
     std::string screen() const;
     std::string status() const;
@@ -255,6 +261,8 @@ class Machine {
     void flag(u32 bit, bool on) { flags = on ? flags | bit : flags & ~bit; }
 
     u32 physical(u32 addr, int n) const;
+    u64 ioRead(u32 addr, int n) const;
+    void ioWrite(u32 addr, int n, u64 value);
     void store(u32 addr, int n, u32 val);
     u32 translate(u32 addr, bool write, bool supervisor);
     u32 walk(u32 addr, bool write, bool user);

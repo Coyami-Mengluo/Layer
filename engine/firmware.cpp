@@ -530,6 +530,7 @@ void Machine::bios(u8 num) {
 void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Image* ext) {
     // Common boot_params for the 32-bit and 64-bit direct Linux entry points.
     linuxBoot = true;
+    blocks.tablet.attach(display.active());
     if (ram.size() < 64 * 1024 * 1024)
         throw Error("Linux 至少需要 64 MiB 内存");
     constexpr u32 zero = 0x90000, command = 0x20000, tables = 0x500, load = 0x100000;

@@ -19,6 +19,8 @@ class Pointer {
 
     bool pending() const { return !bytes.empty(); }
 
+    bool held() const { return pressed; }
+
     u8 pop();
     void loopback(u8 value);
     void command(u8 value);

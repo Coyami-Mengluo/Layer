@@ -33,8 +33,8 @@ struct Session {
     Machine vm;
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
-                     const std::string& cmd, int width, int height, bool screenFirst)
-        : base(dir + "/base"), config(inspect(base)),
+                     const std::string& cmd, int width, int height, bool screenFirst, int bits)
+        : base(dir + "/base"), config(inspect(base, bits)),
           disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux())
                              ? dir + "/system.delta"
                              : ""),
@@ -99,10 +99,11 @@ JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstr
 
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_open(JNIEnv* e, jclass, jstring dir, jint memory,
                                                     jboolean hard, jboolean externalInitrd, jstring cmd,
-                                                    jint width, jint height, jboolean screenFirst) {
+                                                    jint width, jint height, jboolean screenFirst,
+                                                    jint bits) {
     try {
         return reinterpret_cast<jlong>(new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd),
-                                                   width, height, screenFirst));
+                                                   width, height, screenFirst, bits));
     } catch (const std::bad_alloc&) {
         fail(e, "内存不足，请选择较小的虚拟内存");
     } catch (const std::exception& x) {
@@ -185,17 +186,18 @@ JNIEXPORT void JNICALL Java_dev_layer_vm_Core_key(JNIEnv* e, jclass, jlong key, 
 }
 
 JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_pointer(JNIEnv*, jclass, jlong key) {
-    return handle(key).vm.pointer.mode();
+    auto& vm = handle(key).vm;
+    return vm.directTouch() ? 3 : int(vm.pointerMode());
 }
 
 JNIEXPORT void JNICALL Java_dev_layer_vm_Core_contact(JNIEnv* e, jclass, jlong key, jint event) {
     try {
-        auto& ptr = handle(key).vm.pointer;
+        auto& vm = handle(key).vm;
         bool relative = event & (1 << 23);
-        if (ptr.mode() != (relative ? Pointer::Relative : Pointer::Absolute))
+        if (vm.pointerMode() != (relative ? Pointer::Relative : Pointer::Absolute))
             return;
         int bias = relative ? 1024 : 0;
-        ptr.report((event & 2047) - bias, ((u32(event) >> 11) & 2047) - bias, event & (1 << 22));
+        vm.contact((event & 2047) - bias, ((u32(event) >> 11) & 2047) - bias, event & (1 << 22));
     } catch (const std::exception& x) {
         fail(e, x.what());
     }

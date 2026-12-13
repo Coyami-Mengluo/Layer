@@ -518,11 +518,11 @@ public final class LibraryActivity extends Ui {
         add(inner, button("download", "USB 导入", false, this::usb), MATCH, 46);
         caption(inner, "镜像支持");
         add(inner,
-                body("x86 BIOS、部分 32 / 64 位 Linux 和 Android-x86 调试终端。暂不支持 "
-                        + "Windows、手机刷机包和 IPSW。"),
+                body("支持 x86 BIOS、部分 32 / 64 位 Linux 和 Android-x86。暂不支持 "
+                        + "Windows、ARM 系统和手机固件。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.4.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.5.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);
@@ -706,23 +706,30 @@ public final class LibraryActivity extends Ui {
         editing = true;
         if (!g.lab())
             add(inner,
-                    label(g.systemLabel() + "   ·   " + g.format + "   ·   " + Guest.bytes(g.size), 14, 500,
-                            BLUE),
+                    label((g.dual ? "Linux · 双架构" : g.systemLabel()) + "   ·   " + g.format + "   ·   "
+                                    + Guest.bytes(g.size),
+                            14, 500, BLUE),
                     MATCH, WRAP);
         caption(inner, "名称");
         EditText name = field(inner, g.name, 44);
         name.setContentDescription("虚拟机名称");
+        final int[] bits = {g.bits};
+        if (g.dual) {
+            caption(inner, "系统架构");
+            options(inner, new String[] {"x86-64 · 64 位", "x86 · 32 位"}, g.bits == 64 ? 0 : 1,
+                    i -> bits[0] = i == 0 ? 64 : 32);
+        }
         final boolean[] lab64 = {g.lab64};
         LinearLayout labMode = col();
         if (g.lab()) {
             caption(inner, "演示程序");
             add(inner, labMode, MATCH, WRAP);
         }
-        int[] presets = g.lab()                       ? new int[] {64, 128, 256, 512}
-                : (g.debianInstaller || g.androidX86) ? new int[] {768, 1024, 1536, 2048}
-                : g.linux() && g.bits == 64           ? new int[] {384, 512, 1024, 2048}
-                : g.linux()                           ? new int[] {128, 256, 384, 512}
-                                                      : new int[] {8, 16, 32, 64};
+        int[] presets = g.lab()                         ? new int[] {64, 128, 256, 512}
+                : (g.debianInstaller || g.androidX86)   ? new int[] {768, 1024, 1536, 2048}
+                : g.linux() && (g.dual || g.bits == 64) ? new int[] {384, 512, 1024, 2048}
+                : g.linux()                             ? new int[] {128, 256, 384, 512}
+                                                        : new int[] {8, 16, 32, 64};
         EditText memory = number(inner, "内存",
                 g.lab() ? "64 位至少 64 MiB" : g.minRam() + "–" + Guest.MAX_MEMORY + " MiB", g.ram, "MiB",
                 presets);
@@ -770,7 +777,7 @@ public final class LibraryActivity extends Ui {
             custom.setVisibility(bootMode[0] == 2 ? View.VISIBLE : View.GONE);
             if (g.androidX86) {
                 gap(inner, 6);
-                add(inner, label("已验证 Android 9 调试终端，桌面仍在适配。", 12, 450, MIST), MATCH, WRAP);
+                add(inner, label("Android 9 可进首次设置，实验启动较慢。", 12, 450, MIST), MATCH, WRAP);
             }
         } else
             params = null;
@@ -826,7 +833,9 @@ public final class LibraryActivity extends Ui {
             gap(resolution, 8);
             LinearLayout sizes = row();
             add(resolution, sizes, MATCH, 37);
-            for (int[] size : new int[][] {{800, 600}, {1024, 768}, {1280, 720}}) {
+            int[][] presetsPx = g.androidX86 ? new int[][] {{640, 480}, {800, 600}, {1024, 768}}
+                                             : new int[][] {{800, 600}, {1024, 768}, {1280, 720}};
+            for (int[] size : presetsPx) {
                 if (sizes.getChildCount() > 0)
                     gap(sizes, 5);
                 String text = size[0] + "×" + size[1];
@@ -866,10 +875,11 @@ public final class LibraryActivity extends Ui {
                 String original = g.name, previousParams = g.params;
                 int oldOutput = g.output, oldW = g.screenWidth, oldH = g.screenHeight;
                 int oldRam = g.ram, oldSize = g.blank, oldSpeed = g.maxMips;
-                int oldScale = g.idleScale;
+                int oldScale = g.idleScale, oldBits = g.bits;
                 boolean oldBoot = g.fromDisk, oldFull = g.fullScreen, oldExternal = g.externalInitrd;
                 boolean oldLab64 = g.lab64;
                 g.lab64 = lab64[0];
+                g.bits = bits[0];
                 g.ram = mb;
                 g.blank = size;
                 g.fromDisk = boot[0];
@@ -892,6 +902,7 @@ public final class LibraryActivity extends Ui {
                         g.save();
                 } catch (IOException e) {
                     g.lab64 = oldLab64;
+                    g.bits = oldBits;
                     g.ram = oldRam;
                     g.blank = oldSize;
                     g.fromDisk = oldBoot;

@@ -9,11 +9,11 @@ int main(int argc, char** argv) {
         if (argc < 2) {
             std::cerr << "layer-run IMAGE [--ram MiB] [--steps N] [--cmd TEXT] [--trace N] [--keys TEXT] "
                          "[--initrd FILE] [--delta FILE] [--blank FILE] [--disk] [--upon TEXT] [--expect "
-                         "TEXT] [--display WIDTHxHEIGHT] [--sample INTERVAL]\n";
+                         "TEXT] [--display WIDTHxHEIGHT] [--bits 32|64] [--sample INTERVAL]\n";
             return 2;
         }
         u64 limit = 50000000, trace = UINT64_MAX, sample = 0;
-        unsigned mb = 128, width = 0, height = 0;
+        unsigned mb = 128, width = 0, height = 0, bits = 0;
         std::string keys, cmd, changes, blank, initrd;
         std::string upon, expect, stream;
         bool typed = false;
@@ -31,6 +31,11 @@ int main(int argc, char** argv) {
                 if (amount > Memory::maxMiB)
                     throw Error("Invalid RAM size");
                 mb = unsigned(amount);
+            } else if (opt == "--bits") {
+                std::string mode(argv[i]);
+                if (mode != "32" && mode != "64")
+                    throw Error("Expected --bits 32 or 64");
+                bits = mode == "32" ? 32 : 64;
             } else if (opt == "--display") {
                 std::string dim(argv[i]);
                 auto sep = dim.find('x');
@@ -67,7 +72,7 @@ int main(int argc, char** argv) {
                 throw Error("unknown option");
         }
         Image image(argv[1]);
-        Boot b = inspect(image);
+        Boot b = inspect(image, bits);
         std::cerr << b.format << " " << b.detail << "\n";
         if (!b.bootable())
             return 2;

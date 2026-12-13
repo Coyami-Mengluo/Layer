@@ -155,6 +155,27 @@ class Checkpoint {
             c.reset();
     }
 
+    void touchscreen(Tablet& t) {
+        bool attached = t.present;
+        fields(t.present, t.bar, t.command, t.line, t.isr, t.status, t.select, t.subselect, t.deviceBank,
+               t.driverBank, t.accepted, t.current, t.pressed);
+        requireState((!t.present || attached) && !(t.bar & 0xfff) && t.line >= 9 && t.line <= 11);
+        for (auto& q : t.queues) {
+            fields(q.desc, q.avail, q.used, q.size, q.last, q.end, q.enabled);
+            requireState(q.size && q.size <= Tablet::capacity && !(q.size & (q.size - 1)));
+        }
+        requireState(!t.queues[0].enabled || t.queues[0].size >= 4);
+        u16 count = u16(t.pending.size());
+        field(count);
+        requireState(count <= Tablet::backlog);
+        if (reading)
+            t.pending.resize(count);
+        for (auto& p : t.pending) {
+            fields(p.x, p.y, p.down);
+            requireState(p.x <= 2047 && p.y <= 2047);
+        }
+    }
+
     void devices(Machine& v) {
         for (Pic* p : {&v.master, &v.slave}) {
             fields(p->base, p->mask, p->pending, p->service, p->stage, p->icw4, p->single, p->readISR,
@@ -200,7 +221,10 @@ class Checkpoint {
     void transfer(Machine& v, const Bytes& identity, Bytes& console) {
         // File starts with "LYRS", followed by a little-endian version.
         expect(u32(0x5352594c));
-        expect(u32(1));
+        u32 version = 2;
+        field(version);
+        if (version != 1 && version != 2)
+            throw Error("休眠版本不兼容");
         requireState(identity.size() == 32);
         for (u8 b : identity)
             expect(b);
@@ -231,6 +255,10 @@ class Checkpoint {
         if (v.longCpu)
             longMode(*v.longCpu);
         devices(v);
+        if (version == 2)
+            touchscreen(v.blocks.tablet);
+        else
+            v.blocks.tablet.attach(false);
         buffer(v.serial, 131072);
         buffer(console, 65536);
         field(v.display.written);

@@ -260,6 +260,106 @@ void checkVirtio() {
     require(!r.read(Ring::port + 8, 4), "reset");
 }
 
+void checkTablet() {
+    BlockBus pci;
+    Bytes ram(8192);
+    int line = -1;
+    u32 result = 0;
+    auto config = [&](u8 reg) {
+        require(pci.output(0xcf8, 4, 0x80001800 | reg, line, ram) && pci.input(0xcfc, 4, result),
+                "PCI input selection");
+        return result;
+    };
+    require(config(0) == UINT32_MAX, "no touchscreen before configuring a display");
+    auto& t = pci.tablet;
+    t.attach(true);
+    require(config(0) == 0x10521af4 && config(0x34) == 0x40 && config(0x40) == 0x01105009,
+            "touchscreen PCI vendor and capabilities");
+    const u32 bar = config(0x10);
+    require(t.mapped(bar) && !t.mapped(bar - 1) && !t.mapped(bar + 4096), "MMIO window");
+    auto write = [&](u32 a, int n, u64 value) { t.store(bar + a, n, value, ram); };
+    auto read = [&](u32 a, int n) { return t.load(bar + a, n); };
+    write(0x300, 2, 0x10);
+    require(read(0x302, 1) == 1 && read(0x308, 1) == 2, "direct input property");
+    write(0x300, 2, 0x311);
+    require(read(0x302, 1) == 1 && read(0x308, 1) == 3, "absolute axes");
+    write(0x300, 2, 0x112);
+    require(read(0x302, 1) == 20 && read(0x30c, 4) == 2047, "axis range");
+    write(0x300, 2, 0x712);
+    require(!read(0x302, 1), "invalid axis");
+    write(20, 1, 11);
+    require(!(read(20, 1) & 8), "reject missing version bit");
+    write(24, 2, 2);
+    write(28, 2, 1);
+    require(!read(28, 2) && (read(20, 1) & 64), "tiny event queue cannot hold one report");
+    auto configure = [&] {
+        write(20, 1, 0);
+        write(20, 1, 3);
+        write(0, 4, 1);
+        require(read(4, 4) == 1, "device features");
+        write(8, 4, 1);
+        write(12, 4, 1);
+        write(20, 1, 11);
+        write(22, 2, 0);
+        write(24, 2, 8);
+        write(32, 4, 1024);
+        write(36, 4, 0);
+        write(40, 8, 2048);
+        write(48, 8, 3072);
+        write(28, 2, 1);
+        write(20, 1, 15);
+        require(t.active(), "input queue ready");
+        std::fill(ram.begin(), ram.end(), 0);
+        for (unsigned i = 0; i < 8; i++) {
+            auto d = ram.data() + 1024 + i * 16;
+            put64(d, 4096 + i * 8);
+            put32(d + 8, 8);
+            put16(d + 12, 2);
+            put16(ram.data() + 2052 + 2 * i, i);
+        }
+    };
+    configure();
+    put16(ram.data() + 2050, 3);
+    t.contact(1309, 862, true, ram);
+    require(!le16(ram.data() + 3074) && t.irq() < 0, "wait for a complete group");
+    put16(ram.data() + 2050, 8);
+    write(0x100, 2, 0);
+    t.contact(1309, 862, false, ram);
+    require(le16(ram.data() + 3074) == 8 && t.irq() == 9, "input interrupt");
+    auto events = ram.data() + 4096;
+    require(le32(events) == 0x14a0001u && le32(events + 4) == 1 && le32(events + 12) == 1309 &&
+                    le32(events + 20) == 862 && le32(events + 24) == 0 && le32(events + 36) == 0,
+            "press, axes, sync, release");
+    require(read(0x200, 1) == 1 && t.irq() < 0, "read ISR clears interrupt");
+    for (int i = 0; i < 500; ++i)
+        t.contact(i, i, true, ram);
+    t.contact(3000, -1, false, ram);
+    put16(ram.data() + 2050, 16);
+    write(0x100, 2, 0);
+    require(le16(ram.data() + 3074) == 16 && le32(events + 12) == 499 && le32(events + 36) == 0 &&
+                    le32(events + 44) == 2047 && le32(events + 52) == 0,
+            "ring wrap and pending release");
+    for (int invalid = 0; invalid < 5; ++invalid) {
+        configure();
+        put16(ram.data() + 2050, invalid == 4 ? 9 : 8);
+        auto last = ram.data() + 1024 + 48;
+        if (invalid == 0)
+            put64(last, UINT64_MAX - 3);
+        if (invalid == 1)
+            put16(last + 12, 0);
+        if (invalid == 2)
+            put32(last + 8, 7);
+        if (invalid == 3)
+            put16(ram.data() + 2052 + 6, 9);
+        t.contact(1, 1, true, ram);
+        require(!t.active() && (read(20, 1) & 64) && !le16(ram.data() + 3074) && !le32(events),
+                "reject invalid buffers before writing");
+    }
+    configure();
+    write(20, 1, 0);
+    require(!t.active() && t.irq() < 0 && !read(20, 1), "device reset");
+}
+
 void checkIdleSpeed() {
     // A one-millisecond timer with a handler that increments BX then
     // acknowledges IRQ0. The same number of interrupts must fire per tick.
@@ -497,6 +597,49 @@ void checkLong() {
     require(legacy.halted && legacy.serial == "LAYER32 OK", "32-bit register and SIMD checks");
 }
 
+void checkDual() {
+    for (auto path : {"dual.iso", "dual.qcow2", "nested.iso", "hybrid.iso"}) {
+        Image img(path);
+        Disk disk(img);
+        for (unsigned bits : {0u, 32u, 64u}) {
+            auto boot = inspect(img, bits);
+            const bool large = bits != 32;
+            require(boot.dual && boot.kind == Boot::Kernel && boot.longKernel == large &&
+                            boot.description().ends_with("\ndual"),
+                    "dual architecture header");
+            auto rd = img.read(boot.initrd.start, boot.initrd.bytes);
+            require(std::string(rd.begin(), rd.end()) == (large ? "rd64" : "rd32"), "paired initrd");
+            Machine vm(64);
+            vm.boot(img, disk, boot);
+            vm.run(50000);
+            require(vm.halted && vm.serial == (large ? "LAYER64 OK" : "LAYER32 OK"),
+                    "selected kernel boot");
+        }
+    }
+    Image only("direct32.bin");
+    require(!inspect(only, 32).dual, "single architecture detection");
+    bad([&]() { inspect(only, 64); }, "reject missing architecture");
+    bad([&]() { inspect(only, 7); }, "reject invalid mode");
+    auto reason = [](const char* name) {
+        Image test(name);
+        auto b = inspect(test);
+        require(!b.bootable(), "incompatible media rejected");
+        return b.detail;
+    };
+    auto win = reason("win.iso");
+    require(win.find("Windows") != std::string::npos && win.find("x86-64") != std::string::npos,
+            "Windows boot media");
+    require(reason("nowim.iso").find("Windows") == std::string::npos, "do not trust filenames");
+    auto uefi = reason("uefi.iso");
+    require(uefi.find("UEFI") != std::string::npos && uefi.find("x86-64") != std::string::npos,
+            "EFI architecture");
+    require(reason("arm.iso").find("ARM64") != std::string::npos &&
+                    reason("arm.img").find("ARM64") != std::string::npos,
+            "ARM64 detection");
+    require(reason("badpe.iso").find("ARM64") == std::string::npos, "ignore invalid PE offset");
+    require(reason("pe.img").find("x86-64") != std::string::npos, "PE architecture");
+}
+
 void checkPointer() {
     Pointer p;
     require(!p.report(1, 1, true), "no events before enable");
@@ -584,8 +727,12 @@ int main(int argc, char** argv) {
         checkLab64();
         checkCheckpoint();
         checkIdleSpeed();
+        checkTablet();
+        std::cout << "Direct touchscreen, queue bounds and input interrupts OK\n";
         std::cout << "Suspend, restore and damaged records OK\n";
         checkInstalled();
+        checkDual();
+        std::cout << "Dual Linux media and architecture detection OK\n";
         std::cout << "Direct x86 and x86-64 boot OK\n";
         for (int i = 1; i < argc; i++) {
             try {
