@@ -1,8 +1,32 @@
 #include "vm.h"
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <sstream>
 using namespace layer;
+
+// Capture the guest framebuffer itself, without a host window or image libraries.
+// Create exclusively: even a mistaken IMAGE == OUTPUT must not truncate a disk.
+static void capture(const Display& screen, const std::string& name) {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> out(std::fopen(name.c_str(), "wbx"), std::fclose);
+    if (!out)
+        throw Error("Cannot create capture. Choose a new output file.");
+    if (std::fprintf(out.get(), "P6\n%u %u\n255\n", screen.width(), screen.height()) < 0)
+        throw Error("Cannot write capture header");
+    Bytes row(screen.width() * 3);
+    const auto* pixel = screen.bytes();
+    for (unsigned y = 0; y < screen.height(); ++y) {
+        for (unsigned x = 0; x < row.size(); x += 3, pixel += 4) {
+            row[x] = pixel[2];
+            row[x + 1] = pixel[1];
+            row[x + 2] = pixel[0];
+        }
+        if (std::fwrite(row.data(), 1, row.size(), out.get()) != row.size())
+            throw Error("Cannot write capture pixels");
+    }
+    if (std::fclose(out.release()))
+        throw Error("Cannot finish capture");
+}
 
 int main(int argc, char** argv) {
     try {
@@ -10,24 +34,45 @@ int main(int argc, char** argv) {
             std::cerr << "layer-run IMAGE [--ram MiB] [--steps N] [--cmd TEXT] [--trace N] [--keys TEXT] "
                          "[--initrd FILE] [--delta FILE] [--blank FILE] [--disk] [--upon TEXT] [--expect "
                          "TEXT] [--display WIDTHxHEIGHT] [--bits 32|64] [--arch x86|x86_64|arm64] "
-                         "[--sample INTERVAL]\n";
+                         "[--list] [--entry ID] [--root N] [--maintenance] "
+                         "[--sample INTERVAL] [--capture FILE.ppm]\n";
             return 2;
         }
         u64 limit = 50000000, trace = UINT64_MAX, sample = 0;
         unsigned mb = 128, width = 0, height = 0, arch = Boot::Auto;
-        std::string cmd, changes, blank, initrd, expect, stream;
+        std::string cmd, changes, blank, initrd, expect, stream, entry, screenshot;
+        int root = -1;
+        bool list = false, maintenance = false;
         std::vector<std::string> upon, keys;
         size_t sent = 0;
         bool fromHard = false, custom = false;
         for (int i = 2; i < argc; i++) {
             std::string opt = argv[i];
+            if (opt == "--list") {
+                list = true;
+                continue;
+            }
+            if (opt == "--maintenance") {
+                maintenance = true;
+                continue;
+            }
             if (opt == "--disk") {
                 fromHard = true;
                 continue;
             }
             if (++i >= argc)
                 throw Error("missing value");
-            if (opt == "--ram") {
+            if (opt == "--entry")
+                entry = argv[i];
+            else if (opt == "--capture")
+                screenshot = argv[i];
+            else if (opt == "--root") {
+                std::string value(argv[i]);
+                if (value.empty() || value.size() > 4 ||
+                    value.find_first_not_of("0123456789") != std::string::npos)
+                    throw Error("Invalid partition number");
+                root = std::stoi(value);
+            } else if (opt == "--ram") {
                 auto amount = std::stoull(argv[i]);
                 if (amount > Memory::maxMiB)
                     throw Error("Invalid RAM size");
@@ -88,13 +133,30 @@ int main(int argc, char** argv) {
         }
         if (upon.size() != keys.size() && !(upon.empty() && keys.size() == 1))
             throw Error("Pair each --upon with a --keys argument");
+        if (!screenshot.empty() && (!width || list))
+            throw Error("--capture requires --display and a booted machine");
         Image image(argv[1]);
-        Boot b = inspect(image, arch);
+        auto menu = scan(image);
+        if (list) {
+            std::cout << menu.description() << "\n";
+            return menu.entries.empty() ? 2 : 0;
+        }
+        Boot b = menu.select(arch, entry);
         std::cerr << b.format << " " << b.detail << "\n";
         if (!b.bootable())
             return 2;
+        if (root >= 0) {
+            if (!b.diskLinux() || fromHard || custom ||
+                std::find(menu.roots.begin(), menu.roots.end(), root) == menu.roots.end())
+                throw Error("--root requires an available Linux partition without a custom command");
+            b.rootPartition = root;
+        }
         Disk disk(image, changes);
-        if (!custom && !fromHard)
+        if (maintenance) {
+            if (!b.diskLinux() || b.initrd.bytes || !initrd.empty() || custom || fromHard)
+                throw Error("--maintenance requires direct disk boot without initrd or custom args");
+            cmd = b.defaultArgs(false) + " init=/bin/sh";
+        } else if (!custom && !fromHard)
             cmd = b.defaultArgs(disk.writable());
         std::unique_ptr<Image> target, rd;
         std::unique_ptr<Disk> writable;
@@ -143,6 +205,8 @@ int main(int argc, char** argv) {
                 break;
             last = vm.steps;
         }
+        if (!screenshot.empty())
+            capture(vm.display, screenshot);
         if (!vm.linuxBoot)
             std::cout << "\n" << vm.screen();
         bool matched = sent == upon.size() && !expect.empty() && stream.find(expect) != std::string::npos;

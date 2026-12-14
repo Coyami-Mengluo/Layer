@@ -47,7 +47,7 @@ python -B tests/check.py --runner-only
 
 ### 使用真实镜像
 
-自行从下表取得镜像并核对摘要，测试脚本不会下载系统、安装驱动或访问手机。以下选项可以单独使用。`--full` 将 Alpine 测试从 initramfs 快速终端改为 Live 登录。
+自行从下表取得镜像并核对摘要，测试脚本不会下载系统、安装驱动或访问手机。以下选项可以单独使用。`--full` 对 Alpine 和 Ubuntu Minimal 执行完整启动，检查是否到达登录提示。省略时检查终端输出。
 
 ```sh
 python -B tests/check.py --freedos x86BOOT.img
@@ -58,10 +58,15 @@ python -B tests/check.py --cirros-arm64 cirros-0.6.3-aarch64-disk.img
 python -B tests/check.py --debian amd64/mini.iso
 python -B tests/check.py --debian-arm64 arm64/mini.iso
 python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
+python -B tests/check.py --ubuntu-amd64 ubuntu-24.04-minimal-cloudimg-amd64.img --ubuntu-arm64 ubuntu-24.04-minimal-cloudimg-arm64.img --full
+python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso
 ```
 
 | 测试输入 | 本次样本的 SHA-256 |
 | --- | --- |
+| [Ubuntu Desktop 22.04.5 amd64](https://releases.ubuntu.com/22.04/) | `bfd1cee02bc4f35db939e69b934ba49a39a378797ce9aee20f6e3e3e728fefbf` |
+| [Ubuntu Minimal 24.04.5 amd64](https://cloud-images.ubuntu.com/minimal/releases/noble/release/) | `998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60` |
+| [Ubuntu Minimal 24.04.5 arm64](https://cloud-images.ubuntu.com/minimal/releases/noble/release/) | `7796da5675bf13d2a9b7308b51b655433c4d405b5740994c75bab60ecb72b200` |
 | [FreeDOS 1.4](https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.4/) 的 1.44 MB 启动软盘 `x86BOOT.img` | `552f7cbb0625960c050a3e682a4d2121cc2ffdfa9dc9d592ccd49edf179333dc` |
 | [Alpine virt 3.24.4 x86](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86/) | `cccf118b601128c81007b98260b9778be077c586c1fd12e04023cb975cc7f4a1` |
 | [Alpine virt 3.24.4 x86_64](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/) | `157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f` |
@@ -81,11 +86,15 @@ CirrOS 0.6.3 的 ARM64 样本在运行初始化脚本时报告过一次 `Segment
 ```sh
 build/layer-run build/lab64.img --ram 128 --steps 50000
 build/layer-run build/labarm.img --ram 177 --steps 50000 --arch arm64
+build/layer-run ubuntu-24.04-minimal-cloudimg-amd64.img --list
+build/layer-run ubuntu-22.04.5-desktop-amd64.iso --ram 2048 --display 1024x768 --steps 50000000000 --expect "Adding live session user"
 build/layer-run alpine-virt-3.24.4-x86_64.iso --ram 384 --steps 11000000000 --expect "localhost login:"
 build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delta --steps 30000000000 --expect "cirros login:"
 ```
 
 - `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
+- `--list` 只读列出启动项与分区。`--entry ID` 固定使用列表中的启动项。内核位置或文件系统变化后须重新列出。`--root 1` 选择 `vda1`，`--root 0` 表示没有分区表的整个卷。仅接受已识别的 Linux 根分区，不能和自定义命令行一起使用。
+- `--maintenance` 适用于不带 initrd 的 Linux 系统盘。默认只读挂载并使用 `init=/bin/sh`。`--ubuntu-desktop` 的自动测试检查屏幕、触摸设备、Casper 挂载、试用用户和原盘卷标。GNOME 桌面及交互需另行验证。
 - `--bits 32` 和 `--bits 64` 按位数选内核。要指定架构，请单独使用 `--arch x86`、`--arch x86_64` 或 `--arch arm64`。镜像不含此架构时会报告错误。
 - `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。支持多组 `--upon` 和 `--keys`，按顺序分别等待登录提示、shell 等新输出。`--expect` 在最后一次发送之后匹配串口输出并结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
 - `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。

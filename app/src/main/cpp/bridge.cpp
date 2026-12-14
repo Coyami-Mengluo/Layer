@@ -34,8 +34,9 @@ struct Session {
     Machine vm;
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
-                     const std::string& cmd, int width, int height, bool screenFirst, int target)
-        : base(dir + "/base"), config(inspect(base, target)),
+                     const std::string& cmd, int width, int height, bool screenFirst, int target,
+                     const std::string& entry)
+        : base(dir + "/base"), config(inspect(base, target, entry)),
           disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux())
                              ? dir + "/system.delta"
                              : ""),
@@ -92,11 +93,20 @@ jbyteArray bytes(JNIEnv* env, const void* p, size_t length) {
 } // namespace
 
 extern "C" {
+JNIEXPORT void JNICALL Java_dev_layer_vm_Core_checkPrefix(JNIEnv* e, jclass, jstring filename) {
+    try {
+        auto issue = packageIssue(utf(e, filename));
+        if (!issue.empty())
+            fail(e, issue.c_str());
+    } catch (const std::exception& x) {
+        fail(e, x.what());
+    }
+}
+
 JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstring filename) {
     try {
         Image img(utf(e, filename));
-        auto b = inspect(img);
-        return e->NewStringUTF(b.description().c_str());
+        return e->NewStringUTF(scan(img).description().c_str());
     } catch (const std::exception& x) {
         fail(e, x.what());
         return nullptr;
@@ -106,10 +116,10 @@ JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstr
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_open(JNIEnv* e, jclass, jstring dir, jint memory,
                                                     jboolean hard, jboolean externalInitrd, jstring cmd,
                                                     jint width, jint height, jboolean screenFirst,
-                                                    jint target) {
+                                                    jint target, jstring entry) {
     try {
         return reinterpret_cast<jlong>(new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd),
-                                                   width, height, screenFirst, target));
+                                                   width, height, screenFirst, target, utf(e, entry)));
     } catch (const std::bad_alloc&) {
         fail(e, "内存不足，请选择较小的虚拟内存");
     } catch (const std::exception& x) {

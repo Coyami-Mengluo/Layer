@@ -3,7 +3,8 @@
 #include <sstream>
 
 namespace layer {
-LongCpu::LongCpu(Machine& b, u64 entry, u64 params, bool android) : bus(b), androidTiming(android) {
+LongCpu::LongCpu(Machine& b, u64 entry, u64 params, u32 mask)
+    : bus(b), userTickMask(mask), tickMask(mask == liveTickMask ? mask : 0) {
     ip = entry;
     q[SI] = params;
     q[SP] = 0x8fff0;
@@ -354,6 +355,40 @@ void LongCpu::strings(u8 op, const Pref& p) {
     u64 count = p.rep ? reg(CX, a) : 1;
     const u64 delta = (flags & DF) ? u64(-n) : u64(n);
     int quota = 256;
+    // Copy or fill only a whole, forward, page-local chunk. The scalar path
+    // retains the exact fault boundary for split pages, forward overlap
+    // (which replicates earlier bytes), segment overrides and device memory.
+    const bool move = (op & 0xfe) == 0xa4;
+    if (count >= 8 && !(flags & DF) && !p.segment && (move || (op & 0xfe) == 0xaa)) {
+        const unsigned elements = unsigned(std::min<u64>(count, quota));
+        const unsigned bytes = elements * n;
+        const u64 i = reg(SI, a), j = reg(DI, a);
+        if ((j & 4095) + bytes <= 4096 && (!move || (i & 4095) + bytes <= 4096)) {
+            const u32 src = move ? translate(i, false) : 0;
+            if (src <= bus.ram.size() - bytes) {
+                const u32 dst = translate(j, true);
+                if (dst <= bus.ram.size() - bytes &&
+                    (!move || src + bytes <= dst || dst + bytes <= src)) {
+                    auto* out = bus.ram.data() + dst;
+                    if (move) {
+                        std::memcpy(out, bus.ram.data() + src, bytes);
+                        putreg(SI, a, i + bytes);
+                    } else if (n == 1 || !reg(AX, n)) {
+                        std::memset(out, u8(q[AX]), bytes);
+                    } else {
+                        storePhysical(dst, n, reg(AX, n));
+                        for (unsigned used = n; used < bytes; used *= 2)
+                            std::memcpy(out + used, out, std::min(used, bytes - used));
+                    }
+                    putreg(DI, a, j + bytes);
+                    putreg(CX, a, count - elements);
+                    if (count > elements)
+                        ip = start;
+                    return;
+                }
+            }
+        }
+    }
     while (count && quota--) {
         u64 i = reg(SI, a), j = reg(DI, a), src = linear(i + base(p));
         switch (op & 0xfe) {
@@ -427,6 +462,8 @@ bool LongCpu::cached() {
     ip += t.length;
     const unsigned a = t.a, b = t.b, n = t.width;
     int stack = compat32 ? 4 : 8;
+    if (t.kind >= Cached::XmmLoad && t.kind <= Cached::XmmMask && (cr0 & 8))
+        throw Fault{7};
     auto addr = [&] {
         u64 address = t.disp;
         if (b < 16)
@@ -531,6 +568,48 @@ bool LongCpu::cached() {
         case Cached::Literal:
             putreg(a, n, t.value);
             break;
+        case Cached::Indirect: {
+            const u64 target = t.big ? reg(b, stack) : mem(addr(), stack);
+            if (t.fn == 2)
+                push(ip, stack);
+            ip = target;
+            break;
+        }
+        case Cached::BitScan: {
+            const u64 v = t.big ? reg(b, n) : mem(addr(), n);
+            flag(ZF, v == 0);
+            if (v)
+                putreg(a, n, t.fn ? 63 - std::countl_zero(v) : std::countr_zero(v));
+            break;
+        }
+        case Cached::XmmLoad:
+            xmm[a] = t.big ? xmm[b] : vread({-1, addr()});
+            break;
+        case Cached::XmmStore:
+            if (t.big)
+                xmm[b] = xmm[a];
+            else
+                vwrite({-1, addr()}, xmm[a]);
+            break;
+        case Cached::XmmXor:
+            for (int k = 0; k < 16; ++k)
+                xmm[a].b[k] ^= xmm[b].b[k];
+            break;
+        case Cached::XmmEqual:
+            for (int k = 0; k < 16; ++k)
+                xmm[a].b[k] = xmm[a].b[k] == xmm[b].b[k] ? 255 : 0;
+            break;
+        case Cached::XmmMin:
+            for (int k = 0; k < 16; ++k)
+                xmm[a].b[k] = std::min(xmm[a].b[k], xmm[b].b[k]);
+            break;
+        case Cached::XmmMask: {
+            u32 bits = 0;
+            for (int k = 0; k < 16; ++k)
+                bits |= u32(xmm[b].b[k] >> 7) << k;
+            putreg(a, 4, bits);
+            break;
+        }
         case Cached::Nop:
             break;
         case Cached::Slow:
@@ -1112,8 +1191,10 @@ void LongCpu::cpuid() {
             break;
         case 1:
             q[AX] = 0x000006f6;
+            // Report the 64-byte cache line in EBX together with CLFSH.
+            // Some older Ubuntu kernels use this to align boot-time slabs.
             q[BX] = (1 << 16) | (8 << 8);
-            q[DX] = 0x0781a97f;
+            q[DX] = 0x0781a97f | (1u << 19);
             break;
         case 2:
             q[AX] = 1;
@@ -1257,11 +1338,10 @@ void LongCpu::run(unsigned budget) {
             if (bus.debug)
                 std::fprintf(stderr, "%llu %s\n", (unsigned long long)bus.steps, status().c_str());
             ++bus.steps;
-            // Keep the original boot clock during Linux calibration. After
-            // the first user task, give Android more instruction time per
-            // timer tick. HLT still takes the normal idle path.
-            if (androidTiming && !tickMask && (cs & 3) == 3)
-                tickMask = 63;
+            // Live media use one rate from kernel calibration through the
+            // large initramfs unpack. Android still slows at first userspace.
+            if (userTickMask && !tickMask && (cs & 3) == 3)
+                tickMask = userTickMask;
             bus.ticks += (bus.steps & tickMask) == 0;
             if (!cached())
                 step();

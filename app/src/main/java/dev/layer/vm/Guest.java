@@ -14,7 +14,7 @@ final class Guest {
     static final int MAX_MEMORY = 3072, MAX_DISK = 65536, MAX_MIPS = 1000;
     int kind, ram, blank, bits, maxMips;
     int idleScale = 1;
-    boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller;
+    boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller, customParams;
     boolean lab64, androidX86, arm64;
     // These values are shared with Boot::Target in media.h.
     static final int I386 = 1, AMD64 = 2, ARM64 = 4;
@@ -22,13 +22,10 @@ final class Guest {
     static final int SERIAL = 0, BOTH = 1, SCREEN = 2;
     int output, screenWidth = 800, screenHeight = 600;
     int columns = Terminal.DEFAULT_COLS;
-    static final String SHELL = "rdinit=/bin/sh";
-    int rootPartition = -1;
-    static final String ALPINE_BOOT = "modules=loop,squashfs,virtio_blk,isofs usbdelay=1";
-    static final String ARM_ALPINE_BOOT =
-            "modules=loop,squashfs,virtio_mmio,virtio_blk,virtio_input,isofs usbdelay=1";
-    static final String DEBIAN_BOOT = "DEBIAN_FRONTEND=text TERM=vt102 fb=false";
-    static final String ANDROID_BOOT = "root=/dev/ram0 SRC= DATA= nomodeset";
+    BootOptions routes;
+    BootOptions.Item current;
+    String entry = "";
+    int rootPartition = -1, rootOverride = -1;
 
     Guest(File folder) {
         dir = folder;
@@ -92,35 +89,27 @@ final class Guest {
         return linux() && !lab() && Integer.bitCount(architectures) > 1;
     }
 
-    void select(int target) {
-        if (!multiple())
-            return;
-        if (Integer.bitCount(target) != 1 || (architectures & target) == 0)
-            throw new IllegalArgumentException("镜像中没有对应的内核");
-        arm64 = target == ARM64;
-        bits = target == I386 ? 32 : 64;
-        androidX86 = (androidTargets & target) != 0;
-        debianInstaller = (debianTargets & target) != 0;
+    void selectEntry(String id, int root) throws IOException {
+        BootOptions.Item item = routes.selected(id, root);
+        entry = id;
+        rootOverride = root;
+        current = item;
+        kind = item.kind;
+        kindText = item.system();
+        arm64 = item.arch == ARM64;
+        bits = !item.linux() ? 16 : item.arch == I386 ? 32 : 64;
+        androidX86 = item.android();
+        debianInstaller = item.type.equals("debian");
+        alpine = item.type.equals("alpine");
+        rootPartition = root == -1 ? item.root : root;
     }
 
     String normalBoot() {
-        return normalBoot(target());
-    }
-
-    String normalBoot(int target) {
-        if (rootPartition >= 0)
-            return "root=/dev/vda" + (rootPartition == 0 ? "" : Integer.toString(rootPartition))
-                    + " rw rootwait";
-        boolean android = multiple() ? (androidTargets & target) != 0 : androidX86;
-        boolean installer = multiple() ? (debianTargets & target) != 0 : debianInstaller;
-        return android      ? ANDROID_BOOT + " DEBUG=1"
-                : installer ? DEBIAN_BOOT
-                : alpine    ? (target == ARM64 ? ARM_ALPINE_BOOT : ALPINE_BOOT)
-                            : "";
+        return current == null ? "" : current.parameters(rootOverride, false);
     }
 
     String alternateBoot() {
-        return androidX86 ? ANDROID_BOOT : SHELL;
+        return current == null ? "" : current.parameters(rootOverride, true);
     }
 
     boolean hasDisplay() {
@@ -135,6 +124,8 @@ final class Guest {
     String systemLabel() {
         if (lab())
             return arm64 ? "内置演示 · ARM64" : lab64 ? "内置演示 · x86-64" : "内置演示 · 16 位";
+        if (current != null)
+            return current.system();
         if (!linux())
             return kindText;
         String name = androidX86  ? "Android-x86"
@@ -164,7 +155,7 @@ final class Guest {
 
     String summary() {
         return arch() + "   ·   " + ram + " MiB   ·   "
-                + (lab()                   ? "演示"
+                + (lab() ? "演示"
                                 : fromDisk ? blank + " MiB"
                                            : format);
     }
@@ -178,8 +169,8 @@ final class Guest {
 
     static Guest examine(File folder, String label) throws IOException {
         Guest vm = new Guest(folder);
-        String[] data = Core.inspect(new File(folder, "base").getPath()).split("\n");
-        if (data.length != 10)
+        String[] data = Core.inspect(new File(folder, "base").getPath()).split("\n", 11);
+        if (data.length != 11)
             throw new IOException("无法识别镜像");
         vm.kind = Integer.parseInt(data[0]);
         vm.format = data[1];
@@ -192,21 +183,25 @@ final class Guest {
         vm.androidTargets = Integer.parseInt(data[9]);
         vm.name = clean(label.replaceFirst("(?i)\\.(img|ima|raw|bin|qcow2?|iso|vhd|disk|flp)$", ""));
         vm.added = System.currentTimeMillis();
-        vm.alpine = "alpine".equals(data[5]);
-        vm.debianInstaller = "debian-installer".equals(data[5]);
-        vm.androidX86 = "android-x86".equals(data[5]);
-        if (vm.androidX86) {
+        if (vm.bootable() && !vm.lab()) {
+            vm.routes = new BootOptions(data[10]);
+            vm.selectEntry("", -1);
+        }
+        if (vm.current != null && vm.current.desktop()) {
+            vm.output = SCREEN;
+            vm.screenWidth = 1024;
+            vm.screenHeight = 768;
+        } else if (vm.androidX86) {
             vm.output = BOTH;
             vm.screenWidth = 640;
             vm.screenHeight = 480;
         }
-        if (data[5].startsWith("root:"))
-            vm.rootPartition = Integer.parseInt(data[5].substring(5));
-        vm.ram = vm.androidX86       ? 1024
-                : vm.debianInstaller ? 1024
-                : vm.linux()         ? (vm.bits == 64 ? 384 : 256)
-                : vm.kind == FLOPPY  ? 16
-                                     : 64;
+        vm.ram = vm.current != null && vm.current.desktop()             ? 2048
+                : vm.androidX86 || vm.debianInstaller                   ? 1024
+                : vm.current != null && vm.current.type.equals("split") ? 768
+                : vm.linux()                                            ? (vm.bits == 64 ? 384 : 256)
+                : vm.kind == FLOPPY                                     ? 16
+                                                                        : 64;
         vm.blank = 0;
         vm.params = vm.normalBoot();
         return vm;
@@ -223,7 +218,7 @@ final class Guest {
             throw new IOException("启动格式不支持");
         if (ram < minRam() || ram > MAX_MEMORY)
             throw new IOException("内存范围为 " + minRam() + "–" + MAX_MEMORY + " MiB");
-        if (blank < 0 || blank > MAX_DISK || (!canTarget() && blank != 0))
+        if (blank < 0 || blank > MAX_DISK || (!canTarget() && blank != 0 && !installedDisk()))
             throw new IOException("硬盘范围为 0–" + MAX_DISK + " MiB");
         if (idleScale != 1 && idleScale != 8 && idleScale != 32)
             throw new IOException("无效的空闲快进速度");
@@ -279,9 +274,13 @@ final class Guest {
                                   .put("fullScreen", fullScreen)
                                   .put("externalInitrd", externalInitrd)
                                   .put("rootPartition", rootPartition)
+                                  .put("bootOptions", routes == null ? "" : routes.encoded)
+                                  .put("bootEntry", entry)
+                                  .put("rootOverride", rootOverride)
                                   .put("target", blank)
                                   .put("bootDisk", fromDisk)
                                   .put("params", params)
+                                  .put("customParams", customParams)
                                   .toString();
             out.write(text.getBytes("UTF-8"));
             file.finishWrite(out);
@@ -322,36 +321,43 @@ final class Guest {
             if (!validDisplay(vm.screenWidth, vm.screenHeight) || vm.output < SERIAL || vm.output > SCREEN)
                 throw new IOException("无效的显示设置");
             vm.params = j.optString("params", "");
-            // 0.1 stored BIOS vs kernel but not the CPU mode or root partition.
-            // Re-probe older disks without discarding custom settings.
-            if ((!j.has("bits") && vm.kind != FLOPPY)
-                    || (!j.has("architectures") && vm.linux() && vm.rootPartition < 0 && !vm.lab())) {
+            vm.customParams = j.optBoolean("customParams");
+            if (!vm.lab() && !j.optString("bootOptions").isEmpty()) {
+                vm.routes = new BootOptions(j.getString("bootOptions"));
+                vm.selectEntry(j.optString("bootEntry"), j.optInt("rootOverride", -1));
+            } else if (!vm.lab() && !vm.sleeping()) {
+                // A 0.6 or earlier machine has no menu. Match its old architecture
+                // and leave custom arguments intact. Don't mutate a resume record.
+                int previous = j.has("bits") ? vm.target() : 0;
+                int oldRoot = vm.rootPartition;
+                boolean wasLinux = vm.linux();
                 Guest detected = examine(folder, vm.name);
-                if (detected.linux()) {
-                    if (!vm.linux()) {
-                        vm.ram = Math.max(vm.ram, detected.ram);
-                        if (vm.params.isEmpty())
-                            vm.params = detected.normalBoot();
-                    }
-                    vm.kind = detected.kind;
-                    vm.kindText = detected.kindText;
-                    int previous = vm.target();
+                if (detected.routes != null) {
+                    vm.routes = detected.routes;
                     vm.architectures = detected.architectures;
                     vm.debianTargets = detected.debianTargets;
                     vm.androidTargets = detected.androidTargets;
-                    vm.arm64 = detected.arm64;
-                    vm.bits = detected.bits;
-                    vm.alpine = detected.alpine;
-                    vm.debianInstaller = detected.debianInstaller;
-                    vm.androidX86 = detected.androidX86;
-                    // Old metadata stores only the previously selected word size.
-                    if (j.has("bits") && (previous & vm.architectures) != 0)
-                        vm.select(previous);
-                    if (vm.androidX86 && !j.has("androidX86") && vm.params.isEmpty()) {
+                    String id = "";
+                    if (previous != 0 && previous != detected.target()) {
+                        for (BootOptions.Item option : vm.routes.items)
+                            if (option.arch == previous) {
+                                id = option.id;
+                                break;
+                            }
+                    }
+                    vm.selectEntry(id, -1);
+                    boolean wasDefaultRoot = oldRoot >= 0
+                            && vm.params.equals(
+                                    "root=/dev/" + BootOptions.device(oldRoot) + " rw rootwait");
+                    if (wasDefaultRoot || (vm.params.isEmpty() && (!wasLinux || !j.has("bits"))))
                         vm.params = vm.normalBoot();
+                    if (!wasLinux || (wasDefaultRoot && oldRoot != vm.rootPartition))
+                        vm.ram = Math.max(vm.ram, detected.ram);
+                    if (vm.androidX86 && !j.has("androidX86")) {
+                        if (vm.params.isEmpty())
+                            vm.params = vm.normalBoot();
                         vm.output = BOTH;
                     }
-                    vm.rootPartition = detected.rootPartition;
                 }
             }
             vm.maxMips = j.optInt("maxMips", 0);

@@ -40,16 +40,21 @@ x86 长模式及其 32 位兼容模式中的常用整数指令可以复用解析
 
 MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多核心。默认在 CPU 空闲时累计约 10 毫秒虚拟时间就把执行权交回 Android。**空闲快进** 将此预算乘以 8 或 32，遇到已启用的定时器中断时仍然唤醒 CPU 处理。它可以缩短等待 DHCP 之类的超时，但不会加速持续执行的计算，实际耗时比例也受负载影响。
 
+长模式的 `REP MOVS` 和 `REP STOS` 可以按块复制或填充。每批最多 256 个元素，仅在向前访问、源和目标不重叠、每个区间都在单个 RAM 页内时合并。设备内存、跨页和重叠区间保留逐个元素的行为。测试会比较内存、计数器、标志、下一指令位置以及批次边界。
+
 ## 启动方式
+
+[介质扫描器](../engine/media.cpp) 返回一组可选入口，包括适用的内核、匹配的 initrd、架构、根分区及 BIOS 入口。自动模式用第一项，手动模式保存入口 ID。ID 由卷和 inode、ISO 内的位置或引导目录项生成，不把用户显示名当作路径。启动时重读介质，原条目不存在时给出错误。休眠记录还会检查已选 ID 和根分区。
 
 - **传统 BIOS** 会装载第一个启动扇区或 El Torito 的默认 x86 项。带有启动签名并不保证后续需要的硬件或指令已经实现。
 - **x86 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
 - **ARM64 Linux** 支持原始 Image、[gzip](https://www.rfc-editor.org/rfc/rfc1952) 格式的 Image.gz 和部分 EFI zboot 封装的 gzip 内核。直接压缩的内核用前 1 KiB 输入试解出 64 字节的头部，启动时校验完整流的长度和 CRC32。解压上限为 128 MiB。引擎按 [ARM64 启动协议](https://www.kernel.org/doc/html/latest/arch/arm64/booting.html) 放置内核、[设备树](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html) 和初始内存盘，从 EL1 直接跳入内核。此路径不会执行 EFI 引导程序。
 - **Android-x86** 检查 ISO 根目录的 `kernel`、`initrd.img`、`ramdisk.img` 和 `system.sfs` 或 `system.img`。长模式支持平坦的 32 位兼容代码段，在中断、系统调用和返回时切换解码模式。为缓解软件解释时来宾服务超时，64 位 Android-x86 在首次进入用户态后每 64 条指令推进一个虚拟时钟计数。空闲跳时独立于这个比例，来宾时间与宿主时间不一定同步。
 - **ISO** 会检查根目录和常见启动目录中的内核及配套文件。Alpine virt/standard 可使用 Live 预设。匹配 Debian 安装器内核和 `initrd.gz` 时采用文本前端。Linux 驱动就绪后，ISO 通常作为只读 `/dev/vda`，可选目标盘为 `/dev/vdb`。
-- **多架构** 在已知目录中最多检查 32 个目录和 128 个候选文件。每种架构取第一个可识别的内核，优先匹配同目录、同后缀的 initrd。按内核头区分 x86、x86-64 与 ARM64。默认按 x86-64、ARM64、x86 的顺序选择，升级保留原先有效的架构。引导脚本、菜单和卷标不会作为命令执行。
-- **兼容性提示** 使用 [PE 机器类型](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) 和 [UEFI 启动路径](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) 识别部分 EFI 介质。Windows 识别要求启动管理器及 `sources/boot.wim` 的 WIM 签名。此检查只覆盖可读的 ISO 9660 目录，不解析 UDF。
-- **已安装系统** 会尝试从普通 ext2/3/4 布局的根目录或 `/boot` 加载 `vmlinuz`、`vmlinuz-*` 或 `bzImage`，并寻找相应的 initrd 或 initramfs。支持传统间接块和部分 extent 布局，不跟随符号链接。默认根分区取内核所在卷。单独的启动分区需要按实际情况自定义 `root=`。
+- **多架构** 在已知目录中最多检查 32 个目录和 128 个候选文件，保留最多 24 个内核。按内核头区分 x86、x86-64 与 ARM64。ISO 默认优先选 x86-64、ARM64、x86，同架构优先选择有配套 initrd 的内核。引导脚本、菜单和卷标不会作为命令执行。
+- **Ubuntu Desktop** 需要 Casper 内核、初始内存盘、带 SquashFS 标识的文件系统和包清单中的 Ubuntu 桌面包与 GNOME Shell。仅有 Casper 结构时使用通用 Live 预设。x86-64 在 Casper 和独立启动分区场景每 16 条指令推进一次虚拟时钟计数，给初始化和设备枚举留出执行时间。
+- **兼容性提示** 使用 [PE 机器类型](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) 和 [UEFI 启动路径](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) 识别部分 EFI 介质。ISO 9660 介质检查 Windows 启动管理器和 `sources/boot.wim`。对 UDF 桥接盘只核验卷识别序列、El Torito 引导目录和 Windows 装载程序特征，没有完整 UDF 文件系统驱动。对手机 OTA 只检查有限头部、首个未压缩的元数据条目及 CRC，不会解包或刷写。
+- **已安装系统** 会从普通 ext2/3/4 布局的根目录或 `/boot` 查找内核及配套 initrd。支持传统间接块和部分 extent 布局，不跟随符号链接。优先使用较新的版本。如果另一个卷的 `/etc/fstab` 能明确匹配自身和独立的启动卷，默认将其用作根分区。无法唯一匹配时保留内核所在卷，可在手动模式下改选。
 - **目标盘重启** 优先检查合并了磁盘改动的目标盘。找到兼容内核就作为 `/dev/vda` 直接启动，否则尝试 BIOS 路径。创建空白盘只提供空间，安装和分区需要由来宾完成。
 - **独立 bzImage 或 Image** 可在创建后通过高级参数挂载外部 initrd。自定义模式替换发行版附加参数，保留引擎设置的基础参数。导入器不会从镜像里的引导配置执行宿主命令。
 

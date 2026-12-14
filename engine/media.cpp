@@ -406,13 +406,16 @@ Region initrdFor(const Record& kernel, const std::vector<Record>& files, bool de
              (f.name == "initramfs" + suffix + ".img" || f.name == "initrd" + suffix + ".gz")) ||
             (debian && f.name == "initrd.gz"))
             return f.data;
-        if (f.name.starts_with("initrd") || f.name.starts_with("initramfs") || f.name == "core.gz" ||
-            f.name == "rootfs.gz") {
+        // A named kernel must not silently borrow a lone initrd from another
+        // release. A single generic initrd is common on installer media.
+        if (f.name == "initrd" || f.name == "initrd.img" || f.name == "initrd.gz" ||
+            f.name == "initramfs" || f.name == "initramfs.img" || f.name == "initramfs.gz" ||
+            f.name == "initrd.lz" || f.name == "initrd.xz" || f.name == "initrd.zst" ||
+            f.name == "core.gz" || f.name == "rootfs.gz") {
             fallback = f.data;
             ++possible;
         }
     }
-    // Never take an arbitrary initramfs from a set of unmatched versions.
     return possible == 1 ? fallback : Region{};
 }
 
@@ -436,17 +439,55 @@ bool armInstaller(Image& img, const std::vector<Record>& entries) {
     return text.starts_with("Debian GNU/Linux ") && text.find("arm64 - netboot") != std::string::npos;
 }
 
-bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot& b, unsigned target) {
+// Inspect the Live files instead of trusting a volume label or executing a
+// bootloader configuration. The package manifest is evidence of GNOME, not
+// proof that the guest has reached the desktop.
+void liveProfile(Image& img, const std::vector<Record>& files, Boot& b) {
+    if (!b.initrd.bytes)
+        return;
+    for (auto& f : files) {
+        if (f.directory || !f.name.ends_with(".squashfs") || f.data.bytes < 96)
+            continue;
+        if (le32(img.read(f.data.start, 4).data()) == 0x73717368) {
+            b.casper = true;
+            break;
+        }
+    }
+    if (!b.casper)
+        return;
+    auto manifest = findEntry(files, "filesystem.manifest");
+    if (!manifest || !manifest->data.bytes || manifest->data.bytes > 512 * 1024)
+        return;
+    auto bytes = img.read(manifest->data.start, manifest->data.bytes);
+    std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    bool desktop = false, gnome = false;
+    while (!text.empty()) {
+        auto line = text.substr(0, text.find('\n'));
+        auto name = line.substr(0, line.find_first_of(" \t"));
+        desktop |= name == "ubuntu-desktop" || name == "ubuntu-desktop-minimal";
+        gnome |= name == "gnome-shell";
+        text.remove_prefix(line.size() + (line.size() < text.size()));
+    }
+    b.ubuntuDesktop = desktop && gnome;
+    if (b.ubuntuDesktop)
+        b.detail = std::string("Ubuntu Desktop · ") + (b.arm64        ? "ARM64"
+                                                       : b.longKernel ? "x86-64"
+                                                                      : "x86");
+}
+
+void findLinux(Image& img, Region root, const std::vector<Record>& entries, const Boot& b,
+               BootMenu& menu) {
     struct Folder {
         Region data;
         unsigned level;
+        std::string path;
     };
 
-    std::vector<Folder> dirs{{root, 0}};
-    Boot i386, amd64, arm, rejected;
+    std::vector<Folder> dirs{{root, 0, "/"}};
     unsigned budget = 128;
     for (size_t i = 0; i < dirs.size() && budget; ++i) {
         const auto level = dirs[i].level;
+        const auto path = dirs[i].path;
         std::vector<Record> subdir;
         if (i)
             subdir = list(img, dirs[i].data);
@@ -457,7 +498,7 @@ bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot
                     std::none_of(
                             dirs.begin(), dirs.end(),
                             [&](const Folder& d) { return d.data.start == e.data.start; }))
-                    dirs.push_back({e.data, level + 1});
+                    dirs.push_back({e.data, level + 1, path + e.name + "/"});
                 continue;
             }
             if (!(e.name.starts_with("vmlinuz") || e.name == "bzimage" || e.name == "linux" ||
@@ -471,53 +512,38 @@ bool findLinux(Image& img, Region root, const std::vector<Record>& entries, Boot
             if (!kernelImage(img, e.data, candidate))
                 continue;
             if (candidate.kind != Boot::Kernel) {
-                rejected = std::move(candidate);
+                menu.rejected = std::move(candidate);
                 continue;
             }
-            auto& slot = candidate.arm64 ? arm : candidate.longKernel ? amd64 : i386;
-            if (slot.kind == Boot::Kernel)
-                continue;
+            candidate.title = path + e.name;
             candidate.debianInstaller =
                     !b.alpine && (candidate.arm64 ? (!i && e.name == "linux" && armInstaller(img, files))
                                                   : debianSetup(img, e, files));
             candidate.initrd = initrdFor(e, files, candidate.debianInstaller);
+            if (path == "/casper/")
+                liveProfile(img, files, candidate);
             candidate.androidX86 = !candidate.arm64 && !i && e.name == "kernel" &&
                                    candidate.initrd.bytes && findEntry(files, "initrd.img") &&
                                    findEntry(files, "ramdisk.img") &&
                                    (findEntry(files, "system.sfs") || findEntry(files, "system.img"));
-            slot = std::move(candidate);
-            if (i386.bootable() && amd64.bootable() && arm.bootable())
+            candidate.id =
+                    "iso-" + std::to_string(e.data.start) + "-" + std::to_string(candidate.initrd.start);
+            if (std::none_of(menu.entries.begin(), menu.entries.end(),
+                             [&](const Boot& known) { return known.id == candidate.id; }))
+                menu.entries.push_back(std::move(candidate));
+            if (menu.entries.size() == BootMenu::maxKernels)
                 break;
         }
-        if (i386.bootable() && amd64.bootable() && arm.bootable())
+        if (menu.entries.size() == BootMenu::maxKernels)
             break;
     }
-    // Preserve x86-64 as the default for existing dual images. For an
-    // i386 + AArch64 pair prefer the 64-bit kernel on a fresh import.
-    unsigned available = 0, debian = 0, android = 0;
-    for (auto* option : {&i386, &amd64, &arm}) {
-        available |= option->architecture();
-        if (option->androidX86)
-            android |= option->architecture();
-        if (option->debianInstaller)
-            debian |= option->architecture();
-    }
-    for (auto* choice : {&amd64, &arm, &i386}) {
-        if (!choice->bootable() || (target && !(target & choice->architecture())))
-            continue;
-        b = std::move(*choice);
-        b.choices = available;
-        b.debianTargets = debian;
-        b.androidTargets = android;
-        return true;
-    }
-    if (available)
-        throw Error("镜像中没有对应架构的内核");
-    if (rejected.kind == Boot::Unsupported)
-        b = std::move(rejected);
-    else
-        return false;
-    return true;
+    // Keep the historical architecture preference. Within an architecture
+    // prefer an identified kernel/initrd pair, then preserve directory order.
+    auto rank = [](const Boot& boot) {
+        return (boot.arm64 ? 2 : boot.longKernel ? 0 : 4) + (boot.initrd.bytes ? 0 : 1);
+    };
+    std::stable_sort(menu.entries.begin(), menu.entries.end(),
+                     [&](const Boot& x, const Boot& y) { return rank(x) < rank(y); });
 }
 
 // Inspect actual PE headers. A filename alone is not evidence of a CPU type.
@@ -584,7 +610,7 @@ bool windowsMedia(Image& img, const std::vector<Record>& entries) {
     return std::memcmp(sig.data(), "MSWIM\0\0\0", 8) == 0;
 }
 
-bool optical(Image& img, Boot& b, unsigned target) {
+bool optical(Image& img, Boot& b, BootMenu& menu) {
     if (img.size() < 18 * 2048)
         return false;
     Region root;
@@ -609,10 +635,10 @@ bool optical(Image& img, Boot& b, unsigned target) {
     if (!img.qcow())
         b.format = "ISO";
     auto entries = list(img, root);
-    if (root.bytes && findLinux(img, root, entries, b, target))
-        return true;
-    auto arch = efiArchitecture(img, entries);
-    if (windowsMedia(img, entries)) {
+    if (root.bytes)
+        findLinux(img, root, entries, b, menu);
+    auto arch = menu.entries.empty() ? efiArchitecture(img, entries) : std::string{};
+    if (menu.entries.empty() && windowsMedia(img, entries)) {
         b.kind = Boot::Unsupported;
         b.detail = "Windows 安装盘" + (arch.empty() ? "" : " · " + arch) + "，暂不支持启动";
         return true;
@@ -624,55 +650,88 @@ bool optical(Image& img, Boot& b, unsigned target) {
     };
     if (!catalog)
         return noBios();
-    Bytes c = img.read(catalog, 64);
-    u16 sum = 0;
-    for (unsigned i = 0; i < 32; i += 2)
-        sum += le16(c.data() + i);
-    if (sum || c[0] != 1 || c[30] != 0x55 || c[31] != 0xaa)
-        throw Error("光盘启动目录校验失败");
-    if (c[1] != 0 || c[32] != 0x88 || c[33] > 4)
-        return noBios();
-    b.segment = le16(&c[34]);
-    if (!b.segment)
-        b.segment = 0x7c0;
-    b.count = le16(&c[38]);
-    if (!b.count)
-        b.count = 4;
-    b.sector = u64(le32(&c[40])) * 2048;
-    b.emulation = c[33];
-    b.kind = Boot::Optical;
-    if (b.emulation) {
-        static const unsigned counts[] = {0, 2400, 2880, 5760, 0};
-        if (b.sector > img.size())
-            throw Error("无效的 El Torito 目录");
-        b.sectors = b.emulation == 4 ? (img.size() - b.sector) / 512 : counts[b.emulation];
-        checkRange(img.size(), b.sector, b.sectors * 512);
-        b.count = 1;
+    try {
+        // A corrupt or EFI-only fallback must not hide direct Linux kernels.
+        if (catalog > img.size() - 64)
+            throw Error("光盘启动目录不完整");
+        Bytes c = img.read(catalog, size_t(std::min<u64>(2048, img.size() - catalog)));
+        u16 sum = 0;
+        for (unsigned i = 0; i < 32; i += 2)
+            sum += le16(c.data() + i);
+        if (sum || c[0] != 1 || c[30] != 0x55 || c[31] != 0xaa)
+            throw Error("光盘启动目录校验失败");
+        auto add = [&](unsigned at) {
+            const u8* e = c.data() + at;
+            if (e[0] != 0x88 || e[1] > 4)
+                return;
+            Boot cd = b;
+            cd.segment = le16(e + 2);
+            if (!cd.segment)
+                cd.segment = 0x7c0;
+            cd.count = le16(e + 6);
+            if (!cd.count)
+                cd.count = 4;
+            cd.sector = u64(le32(e + 8)) * 2048;
+            cd.emulation = e[1];
+            cd.kind = Boot::Optical;
+            if (!cd.sector || cd.sector >= img.size())
+                throw Error("无效的 El Torito 目录");
+            if (cd.emulation) {
+                static const unsigned counts[] = {0, 2400, 2880, 5760, 0};
+                cd.sectors = cd.emulation == 4 ? (img.size() - cd.sector) / 512 : counts[cd.emulation];
+                checkRange(img.size(), cd.sector, cd.sectors * 512);
+                cd.count = 1;
+            }
+            checkRange(img.size(), cd.sector, u64(cd.count) * 512);
+            if (u32(cd.segment) * 16 + u32(cd.count) * 512 > 0xa0000 || cd.segment < 0x50)
+                throw Error("光盘启动地址无效");
+            cd.id = "cd-" + std::to_string(at / 32);
+            cd.title = "El Torito #" + std::to_string(cd.sector / 2048);
+            cd.detail = "El Torito · BIOS";
+            menu.entries.push_back(std::move(cd));
+        };
+        if (c[1] == 0)
+            add(32);
+        for (unsigned at = 64; at + 32 <= c.size() && (c[at] == 0x90 || c[at] == 0x91);) {
+            bool last = c[at] == 0x91, bios = c[at + 1] == 0;
+            unsigned count = le16(c.data() + at + 2);
+            at += 32;
+            if (!count || count > (c.size() - at) / 32)
+                break;
+            for (unsigned j = 0; j < count; ++j, at += 32)
+                if (bios && menu.entries.size() < 32)
+                    add(at);
+            if (last)
+                break;
+        }
+    } catch (const Error&) {
+        if (menu.entries.empty())
+            throw;
     }
-    checkRange(img.size(), b.sector, u64(b.count) * 512);
-    if (u32(b.segment) * 16 + u32(b.count) * 512 > 0xa0000 || b.segment < 0x50)
-        throw Error("光盘启动地址无效");
-    b.detail = "El Torito · BIOS";
-    return true;
+    return noBios();
 }
 
-Boot detect(Image& img, unsigned target) {
+Boot detect(Image& img, BootMenu& menu) {
     Boot b;
     b.bytes = img.size();
     b.format = img.qcow() ? "QCOW2" : "IMG";
+    if (auto issue = packageIssue(img); !issue.empty()) {
+        b.kind = Boot::Unsupported;
+        b.detail = issue;
+        if (!img.qcow()) {
+            auto magic = img.read(0, 4);
+            if (!std::memcmp(magic.data(), "PK\3\4", 4))
+                b.format = "ZIP";
+            else if (issue.starts_with("Windows"))
+                b.format = "ISO";
+        }
+        return b;
+    }
     auto h = img.read(0, 512);
-    if (same(h.data(), "ANDROID!") || same(h.data(), "VNDRBOOT") || le32(h.data()) == 0xed26ff3a) {
-        b.kind = Boot::Unsupported;
-        b.detail = "这是安卓分区，请选择完整的 PC 启动镜像";
-        return b;
-    }
-    if (same(h.data(), "PK\x03\x04")) {
-        b.kind = Boot::Unsupported;
-        b.detail = "压缩包或手机固件无法直接启动";
-        return b;
-    }
     if (img.size() <= 128 * 1024 * 1024 && kernelImage(img, {0, u32(img.size())}, b)) {
         b.format = b.arm64 ? "Image" : "bzImage";
+        b.id = "kernel";
+        b.title = b.format;
         return b;
     }
     if (le32(h.data() + 0x38) == 0x644d5241) {
@@ -681,12 +740,15 @@ Boot detect(Image& img, unsigned target) {
         b.detail = "ARM64 内核大小无效";
         return b;
     }
-    if (optical(img, b, target))
+    if (optical(img, b, menu))
         return b;
     if (img.size() >= 2 * 1024 * 1024 && !(img.size() % 512)) {
         Disk source(img);
-        if (findDiskLinux(source, b))
-            return b;
+        scanDiskLinux(source, menu);
+        for (auto& kernel : menu.entries) {
+            kernel.format = b.format;
+            kernel.bytes = b.bytes;
+        }
     }
     if (same(h.data(), "MZ")) {
         auto machine = peMachine(img, {0, u32(std::min<u64>(img.size(), UINT32_MAX))});
@@ -697,7 +759,8 @@ Boot detect(Image& img, unsigned target) {
             return b;
         }
     }
-    if (le16(&h[510]) != 0xaa55) {
+    if (le16(&h[510]) != 0xaa55 ||
+        std::none_of(h.begin(), h.begin() + 440, [](u8 v) { return v != 0; })) {
         b.detail = "没有找到可用的 PC 启动扇区";
         return b;
     }
@@ -710,6 +773,8 @@ Boot detect(Image& img, unsigned target) {
                      ? Boot::Floppy
                      : Boot::Hard;
     b.detail = (b.kind == Boot::Floppy ? "软盘" : "硬盘") + std::string(" · BIOS");
+    b.id = b.kind == Boot::Floppy ? "floppy" : "mbr";
+    b.title = b.kind == Boot::Floppy ? "Floppy" : "MBR";
     return b;
 }
 
@@ -734,19 +799,79 @@ bool Boot::armHeader(const u8* h, u32 length) {
     return true;
 }
 
-Boot inspect(Image& img, unsigned target) {
+BootMenu scan(Image& img) {
+    BootMenu menu;
+    auto other = detect(img, menu);
+    if (other.bootable())
+        menu.entries.push_back(std::move(other));
+    else if (menu.rejected.detail.empty())
+        menu.rejected = std::move(other);
+    return menu;
+}
+
+Boot BootMenu::select(unsigned target, const std::string& id) const {
     if (target != Boot::Auto && target != Boot::I386 && target != Boot::Amd64 &&
         target != Boot::Aarch64 && target != Boot::Any64)
         throw Error("无法识别目标架构");
-    auto b = detect(img, target);
-    if (target && !(target & b.architecture()))
-        throw Error("镜像中没有对应架构的内核");
-    if (!b.choices)
-        b.choices = b.architecture();
+    const Boot* selected = nullptr;
+    unsigned available = 0, debian = 0, android = 0;
+    for (auto& e : entries) {
+        unsigned arch = e.architecture();
+        available |= arch;
+        if (e.debianInstaller)
+            debian |= arch;
+        if (e.androidX86)
+            android |= arch;
+        if (!selected && (!target || (target & arch)) && (id.empty() || id == e.id))
+            selected = &e;
+    }
+    if (!selected) {
+        if (!id.empty())
+            throw Error("启动项已变化，请重新选择或切回自动识别");
+        if (target)
+            throw Error("镜像中没有对应架构的内核");
+        return rejected;
+    }
+    Boot b = *selected;
+    b.pinned = !id.empty();
+    b.choices = available;
+    b.debianTargets = debian;
+    b.androidTargets = android;
     return b;
 }
 
+Boot inspect(Image& img, unsigned target, const std::string& id) {
+    return scan(img).select(target, id);
+}
+
+std::string BootMenu::description() const {
+    std::string text = select().description() + "\nroots";
+    for (int n : roots)
+        text += "," + std::to_string(n);
+    for (const auto& e : entries) {
+        // Machine-readable fields never contain guest paths. The last field
+        // is display-only; replace delimiters, controls and non-ASCII bytes.
+        std::string name = e.title.substr(0, 140);
+        for (auto& ch : name)
+            if (ch < 32 || ch > 126 || ch == '|')
+                ch = '_';
+        std::string type = e.androidX86                         ? "android"
+                           : e.debianInstaller                  ? "debian"
+                           : e.ubuntuDesktop                    ? "ubuntu-desktop"
+                           : e.casper                           ? "casper"
+                           : e.separateBoot                     ? "split"
+                           : e.alpine && e.kind == Boot::Kernel ? "alpine"
+                                                                : "generic";
+        text += "\n" + e.id + "|" + std::to_string(e.kind) + "|" + std::to_string(e.architecture()) +
+                "|" + type + "|" + std::to_string(e.rootPartition) + "|" +
+                (e.initrd.bytes ? "1|" : "0|") + name;
+    }
+    return text;
+}
+
 std::string Boot::defaultArgs(bool writable) const {
+    if (casper)
+        return "boot=casper live-media=/dev/vda noprompt";
     if (diskLinux()) {
         std::string args = "root=/dev/vda";
         if (rootPartition > 0)

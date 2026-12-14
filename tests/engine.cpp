@@ -1,3 +1,4 @@
+#include "partition.h"
 #include "vm.h"
 #include <algorithm>
 #include <cstdio>
@@ -12,6 +13,44 @@ using namespace layer;
 // Reusing the same addresses exercises replacement and modified guest code.
 namespace layer {
 struct DecodeTest {
+    static void strings() {
+        auto left = std::make_unique<Machine>(4), right = std::make_unique<Machine>(4);
+        Machine &normal = *left, &bulk = *right;
+        LongCpu a(normal, 0, 0), b(bulk, 0, 0);
+        a.cr0 = b.cr0 = 0x11;
+        constexpr u32 base = 0x20000, length = 0x4000;
+        unsigned cases = 0;
+        for (int n : {1, 2, 4, 8})
+            for (bool copy : {true, false})
+                for (int count : {0, 1, 7, 8, 19, 128, 255, 256, 257, 1025})
+                    for (unsigned test = 0; test < 16; ++test) {
+                        LongCpu::Pref p;
+                        p.rep = 0xf3;
+                        p.rex = n == 8 ? 8 : 0;
+                        p.opsize = n == 2;
+                        p.addr = test & 1;
+                        for (u32 i = 0; i < length; ++i)
+                            normal.ram[base + i] = u8(i * 37 + i / 67);
+                        std::memcpy(&bulk.ram[base], &normal.ram[base], length);
+                        a.flags = b.flags = (test & 2) ? DF | 2 : 2;
+                        a.ip = b.ip = 0x8102;
+                        a.start = b.start = 0x8100;
+                        a.q[AX] = b.q[AX] = test & 4 ? 0 : 0x0123456789abcdefULL;
+                        a.q[CX] = b.q[CX] = count;
+                        a.q[SI] = b.q[SI] = base + 0x1003 + (p.addr ? (1ULL << 32) : 0);
+                        a.q[DI] = b.q[DI] = base + ((test & 8) ? (test & 4 ? 0x1007 : 0x1ffb) : 0x2005);
+                        u8 opcode = (copy ? 0xa4 : 0xaa) + (n != 1);
+                        b.strings(opcode, p);
+                        p.segment = 0x3e; // Flat DS forces one-element-at-a-time execution.
+                        a.strings(opcode, p);
+                        if (a.ip != b.ip || a.flags != b.flags || std::memcmp(a.q, b.q, sizeof(a.q)) ||
+                            std::memcmp(&normal.ram[base], &bulk.ram[base], length))
+                            throw std::runtime_error("REP prefix, page boundary or overlap");
+                        ++cases;
+                    }
+        std::cout << cases << " paired REP MOVS/STOS checks OK\n";
+    }
+
     static void compare() {
         Machine main(4), fast(4);
         LongCpu ref(main, 0, 0), trial(fast, 0, 0);
@@ -30,7 +69,7 @@ struct DecodeTest {
                           0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0xb9, 0xc0, 0xc1, 0xc3, 0xd0, 0xd1, 0xd2,
                           0xd3, 0xe8, 0xe9, 0xeb, 0xf6, 0xf7, 0x63, 0xc6, 0xc7, 0xa9, 0xa8, 0x05, 0x3c,
                           0xb4, 0x3d, 0x34, 0x2d, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f};
-        const u8 ext[] = {0x1f, 0x85, 0xb6, 0xb7, 0xbe, 0xbf, 0x41, 0x44, 0x4c};
+        const u8 ext[] = {0x1f, 0x85, 0xb6, 0xb7, 0xbe, 0xbf, 0x41, 0x44, 0x4c, 0xbc, 0xbd};
         unsigned checked = 0;
         for (unsigned round = 0; round < 500000; ++round) {
             ref.compat32 = trial.compat32 = round & 1;
@@ -90,6 +129,75 @@ struct DecodeTest {
         if (checked < 330000)
             throw std::runtime_error("insufficient coverage");
         std::cout << checked << " paired x86-64 and compatibility-mode instruction checks OK\n";
+        // Exercise real prefix combinations as well as invalid combinations
+        // which must fall back without changing the instruction pointer.
+        const u8 packed[] = {0x10, 0x11, 0x28, 0x29, 0x6f, 0x7f, 0x74, 0xef, 0xda, 0xd7};
+        unsigned vectors = 0;
+        for (unsigned i = 0; i < 20000; ++i) {
+            const u32 loc = 0x10420;
+            auto* p = &main.ram[loc];
+            ref.ip = trial.ip = loc;
+            ref.compat32 = trial.compat32 = i & 1;
+            ref.flags = trial.flags = 2 | (random() & mathFlags);
+            for (int k = 0; k < 16; ++k) {
+                ref.xmm[k].put<u64>(0, random());
+                ref.xmm[k].put<u64>(1, random());
+                trial.xmm[k] = ref.xmm[k];
+                ref.q[k] = trial.q[k] = 0x30000 + (random() & 0x1fff);
+            }
+            auto* s = p;
+            if ((i & 15) < 2) {
+                put32(p, i & 1 ? 0xfb1e0ff3 : 0xfa1e0ff3);
+            } else if ((i & 15) < 5) {
+                if (i & 1)
+                    *s++ = 0xf2;
+                *s++ = 0xff;
+                *s++ = ((random() & 1) ? 0x10 : 0x20) | (random() & 3) | (random() & 0xc0);
+                put32(s, 77);
+            } else {
+                const u8 op = packed[random() % std::size(packed)];
+                if (op >= 0x6f)
+                    *s++ = (op == 0x6f || op == 0x7f) && (random() & 1) ? 0xf3 : 0x66;
+                else if (random() & 1)
+                    *s++ = 0x66;
+                if (!trial.compat32)
+                    *s++ = 0x40 | (random() & 15);
+                *s++ = 0x0f;
+                *s++ = op;
+                const unsigned mod =
+                        (op == 0x7f || op <= 0x6f) && (random() & 1) ? (random() & 0x40) : 0xc0;
+                *s++ = (random() & 0x3b) | mod;
+                put32(s, 83);
+            }
+            std::memcpy(&fast.ram[loc], p, 16);
+            if (!trial.cached())
+                throw std::runtime_error("missing XMM or indirect fast path");
+            ref.step();
+            if (trial.ip != ref.ip || trial.flags != ref.flags ||
+                std::memcmp(ref.q, trial.q, sizeof(ref.q)) ||
+                std::memcmp(ref.xmm, trial.xmm, sizeof(ref.xmm)) ||
+                std::memcmp(&main.ram[0x2ff00], &fast.ram[0x2ff00], 0x2200))
+                throw std::runtime_error("packed or indirect mismatch " + std::to_string(i));
+            ++vectors;
+        }
+        trial.compat32 = false;
+        for (u32 raw : {0x90c18966u, 0xc1580ff3u, 0xc1100ff2u, 0x00850f66u}) {
+            trial.ip = 0x10420;
+            put32(&fast.ram[trial.ip], raw);
+            if (trial.cached() || trial.ip != 0x10420)
+                throw std::runtime_error("invalid prefix fast path");
+        }
+        trial.ip = 0x10420;
+        put32(&fast.ram[trial.ip], 0xc1ef0f66);
+        trial.cr0 |= 8;
+        try {
+            trial.cached();
+            throw std::runtime_error("missing SIMD device-not-available exception");
+        } catch (const Fault& f) {
+            if (f.number != 7)
+                throw;
+        }
+        std::cout << vectors << " paired XMM, indirect branch and ENDBR checks OK\n";
     }
 };
 } // namespace layer
@@ -219,12 +327,15 @@ struct Ring {
         write(port + 18, 1, 3);
         u32 offered = read(port, 4);
         require(bool(offered & 32) == readonly, "read-only feature");
+        require((offered & 6) == 6, "size and segment limits advertised");
         write(port + 4, 4, offered);
         write(port + 14, 2, 0);
         require(read(port + 12, 2) == 128, "queue length");
         write(port + 8, 4, 1);
         write(port + 18, 1, 7);
         require(read(port + 20, 4) == disk.size() / 512, "capacity");
+        require(read(port + 28, 4) == 65536 && read(port + 32, 4) == 16,
+                "limit each virtio request to one MiB");
     }
 
     void desc(int i, u64 address, u32 size, u16 flags, u16 next) {
@@ -843,6 +954,67 @@ void checkArm() {
     }
 }
 
+void checkBootMenu() {
+    Image live("desktop.iso"), other("other-live.iso"), fake("fake-live.iso");
+    auto desktop = inspect(live);
+    require(desktop.ubuntuDesktop && desktop.casper && desktop.initrd.bytes == 4 &&
+                    desktop.defaultArgs(false) == "boot=casper live-media=/dev/vda noprompt" &&
+                    scan(live).description().find("|ubuntu-desktop|") != std::string::npos,
+            "recognize Ubuntu Desktop and prepare a live session");
+    require(inspect(other).casper && !inspect(other).ubuntuDesktop && !inspect(fake).casper,
+            "distinguish other Live systems from unrelated kernel trees");
+    for (const char* filename : {"split.img", "split-uuid.img"}) {
+        Image image(filename);
+        auto menu = scan(image);
+        require(menu.entries.size() == 2 && menu.roots == std::vector<int>({1, 16}),
+                "both kernels and both ext volumes");
+        auto first = menu.select();
+        require(first.id == "disk-16-13" && !first.pinned && first.separateBoot &&
+                        first.title == "/vmlinuz-6.10" &&
+                        first.defaultArgs(true) == "root=/dev/vda1 rw rootwait",
+                "natural kernel version order and separate boot partition");
+        auto old = menu.select(Boot::Amd64, "disk-16-12");
+        require(old.pinned && old.title == "/vmlinuz-6.9" && old.rootPartition == 1,
+                "pin an older kernel");
+        Disk disk(image);
+        require(findDiskLinux(disk, old) && old.pinned && old.id == "disk-16-12",
+                "pinned kernel survives merged disk scan");
+        Machine vm(64);
+        vm.boot(image, disk, old, nullptr, false, old.defaultArgs(false));
+        vm.run(50000);
+        require(vm.halted && vm.serial == "LAYER64 OK", "execute manual boot");
+        bad([&] { menu.select(Boot::Aarch64, old.id); }, "kernel and architecture mismatch");
+        bad([&] { menu.select(Boot::Auto, "disk-16-14"); }, "unknown kernel");
+        old.id = "disk-16-999";
+        bad([&] { findDiskLinux(disk, old); }, "never silently replace a pinned entry");
+    }
+    Image ambiguous("split-invalid.img");
+    require(!inspect(ambiguous).separateBoot && inspect(ambiguous).rootPartition == 16,
+            "do not guess when fstab is ambiguous");
+    Image optical("choices.iso");
+    auto cd = scan(optical);
+    require(cd.entries.size() == 3 && cd.select().title == "/boot/vmlinuz-new" &&
+                    cd.select().initrd.bytes == 3 && !cd.entries[1].initrd.bytes &&
+                    cd.entries[1].title == "/boot/vmlinuz-old",
+            "list two same-arch kernels, no cross-pairing");
+    auto bios = cd.select(Boot::Auto, "cd-1");
+    require(bios.kind == Boot::Optical && bios.pinned && !bios.longKernel,
+            "manual El Torito boot on a Linux ISO");
+    bad([&] { cd.select(Boot::I386, "cd-1"); }, "BIOS is not a kernel");
+    Image badCatalog("bad-catalog.iso");
+    require(scan(badCatalog).entries.size() == 2, "malformed BIOS fallback leaves Linux entries");
+    Image udf("udf.iso");
+    require(!inspect(udf).bootable() && packageIssue(udf).find("Windows") != std::string::npos &&
+                    packageIssue("udf.iso") == packageIssue(udf) && packageIssue("other-udf.iso").empty(),
+            "do not boot Windows UDF or infer it from UDF markers alone");
+    require(packageIssue("Xiaomi.bin").starts_with("小米") &&
+                    packageIssue("Generic.bin").starts_with("Android") &&
+                    packageIssue("bad-crc.zip").find("OTA") == std::string::npos &&
+                    packageIssue("partition.img").starts_with("Android") &&
+                    packageIssue("ota.img").find("OTA") != std::string::npos,
+            "distinguish Android partition, verified OTA metadata and generic ZIP");
+}
+
 void checkDual() {
     for (auto path : {"dual.iso", "dual.qcow2", "nested.iso", "hybrid.iso"}) {
         Image img(path);
@@ -986,6 +1158,7 @@ void checkMath() {
 int main(int argc, char** argv) {
     try {
         checkMath();
+        DecodeTest::strings();
         DecodeTest::compare();
         checkPointer();
         std::cout << "Integer flags OK\n";
@@ -1005,6 +1178,8 @@ int main(int argc, char** argv) {
         std::cout << "Direct touchscreen, queue bounds and input interrupts OK\n";
         std::cout << "Suspend, restore and damaged records OK\n";
         checkInstalled();
+        checkBootMenu();
+        std::cout << "Boot menu, split root, ISO alternatives and package checks OK\n";
         checkDual();
         checkArm();
         std::cout << "ARM64 Image, gzip, FDT, arithmetic, UART and checkpoint OK\n";

@@ -60,6 +60,67 @@ start:
     cmp w5, w6
     b.ne fail
 
+    // Scalar instructions must clear the upper lane. Cover the sign,
+    // widening and rounding cases used in 64-bit userspace.
+    mov w19, #'S'
+    movi v8.16b, #255
+    cmeq d8, d8, d8
+    umov x7, v8.d[1]
+    cbnz x7, fail
+    cmgt d9, d8, #0
+    fmov x7, d9
+    cbnz x7, fail
+    cmlt d9, d8, #0
+    fmov x7, d9
+    cmn x7, #1
+    b.ne fail
+    add d9, d9, d8
+    sub d9, d9, d8
+    shl d9, d9, #3
+    fmov x7, d9
+    cmn x7, #8
+    b.ne fail
+    movi v8.8h, #13
+    movi v9.16b, #255
+    saddw v10.8h, v8.8h, v9.8b
+    saddlv s11, v10.8h
+    fmov w7, s11
+    cmp w7, #96
+    b.ne fail
+    ssubw2 v10.8h, v8.8h, v9.16b
+    uaddlv s11, v10.8h
+    fmov w7, s11
+    cmp w7, #112
+    b.ne fail
+    movi v10.8h, #0
+    mov w7, #123
+    ins v10.h[1], w7
+    rev32 v11.8h, v10.8h
+    umov w7, v11.h[0]
+    cmp w7, #123
+    b.ne fail
+    fmov d8, #2.5
+    fmov d9, #-1.0
+    fabd d10, d9, d8
+    fcvtns x7, d10
+    cmp x7, #4
+    b.ne fail
+    frintn d10, d8
+    fcvtzu x7, d10
+    cmp x7, #2
+    b.ne fail
+    frinta d10, d8
+    fcvtzs x7, d10
+    cmp x7, #3
+    b.ne fail
+    fmov d8, #-2.5
+    fcvtms x7, d8
+    cmn x7, #3
+    b.ne fail
+    fcvtps x7, d8
+    cmn x7, #2
+    b.ne fail
+
     // Program a match one second from now. The host test takes a checkpoint
     // in the middle of this wait and restores the remaining interval.
     mov w19, #'R'

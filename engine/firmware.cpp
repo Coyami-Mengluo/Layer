@@ -642,7 +642,12 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     r[SP] = 0x8fff0;
     ip = load;
     if (b.longKernel)
-        longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero, b.androidX86);
+        // A separate /boot requires udev to enumerate the virtio disk
+        // before the mount timeout. Keep the previous Android rate.
+        longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero,
+                                            b.androidX86                   ? 63u
+                                            : (b.separateBoot || b.casper) ? LongCpu::liveTickMask
+                                                                           : 0u);
     master.mask = slave.mask = 0xff;
 }
 

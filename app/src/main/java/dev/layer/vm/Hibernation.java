@@ -18,6 +18,10 @@ final class Hibernation {
         out.writeBoolean(g.fromDisk);
         out.writeBoolean(g.externalInitrd);
         out.writeUTF(g.params);
+        if (!g.entry.isEmpty()) {
+            out.writeUTF(g.entry);
+            out.writeInt(g.rootOverride);
+        }
         out.writeInt(g.output);
         out.writeInt(g.ram);
         out.writeInt(g.screenWidth);

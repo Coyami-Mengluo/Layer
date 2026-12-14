@@ -285,7 +285,11 @@ void LongCpu::extended(Pref& p) {
                 mxcsr = read(o, 4);
             else if (f == 3)
                 write(o, 4, mxcsr);
-            else if (f != 7)
+            else if (f == 7)
+                // CLFLUSH checks the addressed page. This single CPU has
+                // coherent guest memory and no separate data-cache copy.
+                (void)translate(o.addr, false);
+            else
                 throw Fault{6};
             break;
         }

@@ -10,6 +10,8 @@ import java.util.Arrays;
 final class ConsoleView extends View {
     interface Send {
         void type(String s);
+        void paste();
+        void pasteText(String text);
         void special(int key);
         void contact(int event);
     }
@@ -184,11 +186,26 @@ final class ConsoleView extends View {
         info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
         info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                | EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_FORCE_ASCII;
+                | EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_FORCE_ASCII
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         return new BaseInputConnection(this, false) {
             @Override
+            public boolean performContextMenuAction(int id) {
+                if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                    target.paste();
+                    return true;
+                }
+                return super.performContextMenuAction(id);
+            }
+
+            @Override
             public boolean commitText(CharSequence s, int end) {
-                target.type(s.toString());
+                // Some keyboards send a clipboard suggestion as one IME
+                // commit. Validate the entire line before passing any keys.
+                if (s.length() > 1)
+                    target.pasteText(s.toString());
+                else if (s.length() == 1)
+                    target.type(s.toString());
                 return true;
             }
             @Override
@@ -207,6 +224,12 @@ final class ConsoleView extends View {
 
     @Override
     public boolean onKeyDown(int code, KeyEvent event) {
+        if (code == KeyEvent.KEYCODE_PASTE
+                || (code == KeyEvent.KEYCODE_V && event.isCtrlPressed() && event.isShiftPressed())) {
+            if (event.getRepeatCount() == 0)
+                target.paste();
+            return true;
+        }
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_VOLUME_DOWN
                 || code == KeyEvent.KEYCODE_VOLUME_UP)
             return super.onKeyDown(code, event);

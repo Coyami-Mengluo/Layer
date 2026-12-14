@@ -41,11 +41,13 @@ void Arm64::vector(u32 i) {
         return uns ? u64(x) : u64(i64(x));
     };
     u32 tag = i & 0xbf20fc00;
-    if ((i & 0xbffffc00) == 0x2e200800 || (i & 0xbffffc00) == 0x0e200800 ||
+    if ((i & 0xbf3ffc00) == 0x2e200800 || (i & 0xbf3ffc00) == 0x0e200800 ||
         (i & 0xbffffc00) == 0x0e201800) {
-        unsigned size = u ? 4 : (i & 4096) ? 2 : 8;
-        for (unsigned j = 0; j < width / 8; j++)
-            put(j, 8, lane(a, j ^ (size - 1), 8));
+        unsigned group = u ? 32 : (i & 4096) ? 16 : 64;
+        if (bits >= group)
+            unsupported("SIMD reverse width");
+        for (unsigned j = 0; j < width / bits; j++)
+            put(j, bits, lane(a, j ^ (group / bits - 1), bits));
     } else if ((i & 0xbfe08400) == 0x2e000000) {
         unsigned off = (i >> 11) & 15;
         for (unsigned j = 0; j < width / 8; j++) {
@@ -85,7 +87,8 @@ void Arm64::vector(u32 i) {
         unsigned count = i & (1 << 28) ? 1 : width / w;
         for (unsigned j = 0; j < count; j++)
             put(j, w, v);
-    } else if ((i & 0x9f800400) == 0x0f000400 && (i & 0x00780000)) {
+    } else if (((i & 0x9f800400) == 0x0f000400 && (i & 0x00780000)) ||
+               (i & 0xdfc00400) == 0x5f400400) {
         unsigned imm = (i >> 16) & 127, w = 1u << (31 - std::countl_zero(imm));
         unsigned k = (i >> 11) & 31;
         if (k == 20 && w <= 32) {
@@ -104,7 +107,7 @@ void Arm64::vector(u32 i) {
             vec[d] = out;
             return;
         }
-        for (unsigned j = 0; j < width / w; j++) {
+        for (unsigned j = 0; j < (i & (1 << 28) ? 1 : width / w); j++) {
             u64 v = lane(a, j, w), o = lane(dest, j, w);
             if (k == 0 || k == 2) {
                 unsigned shift = 2 * w - imm;
@@ -127,6 +130,14 @@ void Arm64::vector(u32 i) {
             out = dest;
         for (unsigned j = 0; j < 64 / bits; j++)
             put(j + (q ? 64 / bits : 0), bits, lane(a, j, 2 * bits));
+    } else if ((i & 0x9f3ffc00) == 0x0e303800 && bits <= 32 && (q || bits != 32)) {
+        // SADDLV/UADDLV reduce all lanes into one double-width scalar.
+        u64 sum = 0;
+        for (unsigned j = 0; j < width / bits; j++) {
+            u64 value = lane(a, j, bits);
+            sum += u ? value : u64(sign(value, bits));
+        }
+        out.lo = sum & mask(2 * bits);
     } else if ((i & 0x9f3efc00) == 0x0e30a800 || (i & 0xbf3ffc00) == 0x0e31b800 ||
                (i & 0xfffffc00) == 0x5ef1b800) {
         u64 best = lane(a, 0, bits);
@@ -158,6 +169,15 @@ void Arm64::vector(u32 i) {
         }
     } else if ((i & 0xbffffc00) == 0x2e205800) {
         out = {~a.lo, q ? ~a.hi : 0};
+    } else if ((i & 0x9f20dc00) == 0x0e201000 && bits <= 32) {
+        // ADDW/SUBW widen only the second operand. Q selects its high half.
+        for (unsigned j = 0; j < 64 / bits; j++) {
+            u64 x = lane(a, j, 2 * bits);
+            u64 y = lane(b, j + (q ? 64 / bits : 0), bits);
+            if (!u)
+                y = u64(sign(y, bits));
+            put(j, 2 * bits, (i & 8192) ? x - y : x + y);
+        }
     } else if (((i & 0x9f20dc00) == 0x0e200000 || (i & 0x9f20fc00) == 0x0e20c000) && bits <= 32) {
         for (unsigned j = 0; j < 64 / bits; j++) {
             unsigned k = j + (q ? 64 / bits : 0);
@@ -180,7 +200,8 @@ void Arm64::vector(u32 i) {
                 put(j + (q ? 2 : 0), 32,
                     std::bit_cast<u32>(float(std::bit_cast<double>(lane(a, j, 64)))));
         }
-    } else if ((i & 0x9f20c400) == 0x0e20c400 || (i & 0x8fbffc00) == 0x0e21d800 ||
+    } else if ((i & 0x9f20c400) == 0x0e20c400 || (i & 0xffa0fc00) == 0x7ea0d400 ||
+               (i & 0x8fbffc00) == 0x0e21d800 ||
                (i & 0x8fbffc00) == 0x0ea1b800 || (i & 0xffbffc00) == 0x7e30d800) {
         bool dbl = i & 0x400000, scalar = i & 0x10000000;
         if ((dbl || scalar) && !q)
@@ -198,7 +219,9 @@ void Arm64::vector(u32 i) {
                 } else if ((i & 0x8fbffc00) == 0x0ea1b800) {
                     put(j, w, toInteger(x, w, u));
                     continue;
-                } else if (scalar)
+                } else if ((i & 0xafa0fc00) == 0x2ea0d400) // FABD, vector or scalar
+                    result = std::abs(x - y);
+                else if (scalar)
                     result = elem(a, 0) + elem(a, 1);
                 else
                     switch (kind) {
@@ -253,8 +276,9 @@ void Arm64::vector(u32 i) {
             calc(double{});
         else
             calc(float{});
-    } else if ((i & 0x9f200400) == 0x0e200400) {
-        for (unsigned j = 0; j < width / bits; j++) {
+    } else if ((i & 0x9f200400) == 0x0e200400 || (i & 0xdfe0f400) == 0x5ee08400 ||
+               (i & 0xdfe0f400) == 0x5ee03400 || (i & 0xdfe0fc00) == 0x5ee04400) {
+        for (unsigned j = 0; j < (i & (1 << 28) ? 1 : width / bits); j++) {
             u64 x = lane(a, j, bits), y = lane(b, j, bits), z;
             switch (tag & 0xfc00) {
                 case 0x4400: {
@@ -372,9 +396,20 @@ void Arm64::vector(u32 i) {
         return;
     } else if ((i & 0xffbffc00) == 0x1e204000) {
         out.lo = (i & (1 << 22)) ? a.lo : u32(a.lo);
-    } else if ((i & 0xbf3ffc00) == 0x0e209800) {
-        for (unsigned j = 0; j < width / bits; j++)
-            put(j, bits, !lane(a, j, bits) ? ~0ULL : 0);
+    } else if ((i & 0x8f3ffc00) == 0x0e209800 || (i & 0x8f3ffc00) == 0x0e208800 ||
+               (i & 0xaf3ffc00) == 0x0e20a800) {
+        // Signed integer comparisons against zero. The scalar encoding uses
+        // Dn only, even though the Q bit is set, and clears the high half.
+        const bool scalar = i & (1 << 28);
+        if ((scalar && (!q || bits != 64)) || (!q && bits == 64))
+            unsupported("SIMD compare width");
+        for (unsigned j = 0; j < (scalar ? 1 : width / bits); j++) {
+            i64 v = sign(lane(a, j, bits), bits);
+            bool yes = (i & 0x2000) ? v < 0
+                       : (i & 0x1000) ? (u ? v <= 0 : v == 0)
+                                      : (u ? v >= 0 : v > 0);
+            put(j, bits, yes ? ~0ULL : 0);
+        }
     } else if ((i & 0xbf3ffc00) == 0x0e205800) {
         for (unsigned j = 0; j < width / 8; j++)
             put(j, 8, std::popcount(lane(a, j, 8)));
@@ -386,15 +421,35 @@ void Arm64::vector(u32 i) {
         auto raw = [&](double v) {
             return dbl ? std::bit_cast<u64>(v) : u64(std::bit_cast<u32>(float(v)));
         };
+        auto integral = [](double value, unsigned mode) {
+            switch (mode) {
+                case 1:
+                    return std::ceil(value);
+                case 2:
+                    return std::floor(value);
+                case 3:
+                    return std::trunc(value);
+                case 4:
+                    return std::round(value);
+                default: {
+                    // Nearest, ties to even, independent of host rounding.
+                    double v = std::round(value);
+                    if (std::abs(v - value) == 0.5 && std::fmod(v, 2.0) != 0)
+                        return std::trunc(value);
+                    return v;
+                }
+            }
+        };
         double left = fp(a.lo), right = fp(b.lo);
         u32 op = i & 0xffbffc00;
         if ((i & 0x7fbefc00) == 0x1e220000) {
             u64 x = sf ? get(n) : u32(get(n));
             out.lo = raw((i & 65536) ? double(x) : double(sign(x, sf ? 64 : 32)));
-        } else if ((i & 0x7fbefc00) == 0x1e380000) {
+        } else if ((i & 0x7fa6fc00) == 0x1e200000 || (i & 0x7fbefc00) == 0x1e240000) {
             bool uns = i & 65536;
             unsigned width = sf ? 64 : 32;
-            set(d, toInteger(left, width, uns), sf);
+            unsigned mode = (i & (1 << 18)) ? 4 : (i >> 19) & 3;
+            set(d, toInteger(integral(left, mode), width, uns), sf);
             return;
         } else if ((i & 0xffa00c00) == 0x1e200800) {
             switch ((i >> 12) & 15) {
@@ -448,7 +503,15 @@ void Arm64::vector(u32 i) {
             out.lo = raw(-left);
         else if (op == 0x1e21c000)
             out.lo = raw(std::sqrt(left));
-        else if (op == 0x1e22c000)
+        else if (op >= 0x1e244000 && op <= 0x1e27c000 && (op & 0x7c00) == 0x4000) {
+            unsigned mode = (op >> 15) & 7;
+            if (mode == 5)
+                unsupported("FP rounding");
+            double value = integral(left, mode >= 6 ? (fpcr >> 22) & 3 : mode);
+            if (mode == 6 && std::isfinite(left) && left != value)
+                fpsr |= 16;
+            out.lo = raw(value);
+        } else if (op == 0x1e22c000)
             out.lo = std::bit_cast<u64>(left);
         else if (op == 0x1e224000)
             out.lo = std::bit_cast<u32>(float(left));

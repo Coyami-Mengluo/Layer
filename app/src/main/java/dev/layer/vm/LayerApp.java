@@ -254,13 +254,15 @@ public final class LayerApp extends Application {
                     }
                 if (initrdFor == null
                         && label.toLowerCase(Locale.ROOT)
-                                .matches(".*\\.(ipsw|apk|zip|rar|7z|xz|ova|vmdk|vhdx|vdi)$"))
+                                .matches(".*\\.(ipsw|apk|rar|7z|xz|ova|vmdk|vhdx|vdi)$"))
                     throw new IOException("请选择完整的 IMG、ISO 或 QCOW2 镜像");
+                if (initrdFor == null && label.toLowerCase(Locale.ROOT).matches(".*\\.(tgz|tar\\.gz)$"))
+                    throw new IOException("压缩归档或线刷包无法直接启动");
                 ensure(folder);
                 long space = Math.min(
                         folder.getUsableSpace() - (128L << 20), initrdFor == null ? 1L << 38 : 256L << 20);
-                if (total > space)
-                    throw new IOException(initrdFor != null ? "初始内存盘过大" : "可用空间不足");
+                if (total > space && initrdFor != null)
+                    throw new IOException("初始内存盘过大");
                 try (AssetFileDescriptor afd = local != null
                                 ? null
                                 : getContentResolver().openAssetFileDescriptor(uri, "r")) {
@@ -274,6 +276,9 @@ public final class LayerApp extends Application {
                         byte[] buf = new byte[512 * 1024];
                         int n;
                         long last = 0;
+                        // The provider can return short reads. Probe a bounded prefix of
+                        // the staged file, never an initrd or an untrusted URI path.
+                        long probe = initrdFor == null ? 16384 : Long.MAX_VALUE;
                         while ((n = in.read(buf)) != -1) {
                             if (cancelled.get())
                                 throw new CancellationException();
@@ -281,11 +286,14 @@ public final class LayerApp extends Application {
                                 throw new IOException("镜像读取中断");
                             if (n > space - done)
                                 throw new IOException("可用空间不足");
-                            if (done == 0 && initrdFor == null && n >= 4 && buf[0] == 'P' && buf[1] == 'K'
-                                    && buf[2] == 3 && buf[3] == 4)
-                                throw new IOException("压缩包或手机固件无法直接启动");
                             out.write(buf, 0, n);
                             done += n;
+                            if (done >= probe) {
+                                Core.checkPrefix(dest.getPath());
+                                probe = probe == 16384 ? 2L << 20 : Long.MAX_VALUE;
+                                if (probe == Long.MAX_VALUE && total > space)
+                                    throw new IOException("可用空间不足");
+                            }
                             long now = android.os.SystemClock.uptimeMillis();
                             if (now - last > 130) {
                                 signal();

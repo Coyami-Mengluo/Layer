@@ -35,6 +35,16 @@ verify_stack:
 after_call:
     cmp rsp,0x8fff0
     jne failed
+    mov eax,1
+    cpuid
+    bt edx,19
+    jnc failed
+    cmp bh,8
+    jne failed
+    mov dword ptr [rsp - 64],0x1234
+    clflush byte ptr [rsp - 64]
+    cmp dword ptr [rsp - 64],0x1234
+    jne failed
     call across_page
     movabs rdx,0x8877665544332211
     cmp rax,rdx

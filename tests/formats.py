@@ -12,7 +12,22 @@ def qcow2(blob, version=3):
     data = bytearray(5 * size)
     # One header, refcount table, refcount block, L1 and L2.
     struct.pack_into(
-        ">IIQIIQIIQQIIQ", data, 0, 0x514649FB, version, 0, 0, 16, len(blob), 0, 1, 3 * size, size, 1, 0, 0
+        ">IIQIIQIIQQIIQ",
+        data,
+        0,
+        0x514649FB,
+        version,
+        0,
+        0,
+        16,
+        len(blob),
+        0,
+        1,
+        3 * size,
+        size,
+        1,
+        0,
+        0,
     )
     if version == 3:
         struct.pack_into(">QQQII", data, 72, 0, 0, 0, 4, 104)
@@ -100,7 +115,9 @@ def eltorito(blob):
     p = 22 * size
     result[p] = 1
     result[p + 30 : p + 32] = b"\x55\xaa"
-    struct.pack_into("<H", result, p + 28, -sum(struct.unpack_from("<16H", result, p)) & 65535)
+    struct.pack_into(
+        "<H", result, p + 28, -sum(struct.unpack_from("<16H", result, p)) & 65535
+    )
     struct.pack_into("<BBHHHI", result, p + 32, 0x88, 2, 0, 0, 1, first)
     return result
 
@@ -164,7 +181,7 @@ def pe_header(machine, offset=128):
     return file
 
 
-def linux_disk(kernel, table="gpt", extents=True):
+def linux_disk(kernel, table="gpt", extents=True, mounts=None):
     """Minimal ext metadata exercised by the reader. This is not a mountable OS."""
     import binascii
 
@@ -205,7 +222,9 @@ def linux_disk(kernel, table="gpt", extents=True):
                     idx += 1
 
     def entry(where, num, name, is_dir=False):
-        struct.pack_into("<IHBB", vol, where * block, num, block, len(name), 2 if is_dir else 1)
+        struct.pack_into(
+            "<IHBB", vol, where * block, num, block, len(name), 2 if is_dir else 1
+        )
         vol[where * block + 8 : where * block + 8 + len(name)] = name
 
     inode(2, 0x41ED, block, [(10, 1)])
@@ -220,7 +239,38 @@ def linux_disk(kernel, table="gpt", extents=True):
     vol[32 * block : 32 * block + tail] = kernel[block:]
     if not table:
         return vol
-    disk = bytearray(sector * 512) + vol + bytearray(64 * 512)
+    if mounts is not None:
+        # A standalone /boot (partition 16) plus / (partition 1), like
+        # Ubuntu Minimal. Two kernel inodes exercise numeric version ranking.
+        def directory(where, items):
+            at = where * block
+            vol[at : at + block] = bytes(block)
+            for i, (num, name, kind) in enumerate(items):
+                width = (where + 1) * block - at if i + 1 == len(items) else 32
+                struct.pack_into("<IHBB", vol, at, num, width, len(name), kind)
+                vol[at + 8 : at + 8 + len(name)] = name
+                at += width
+
+        def identify(label, tag):
+            vol[sb + 104 : sb + 120] = bytes([tag]) * 16
+            vol[sb + 120 : sb + 136] = label.ljust(16, b"\0")
+
+        identify(b"BOOT", 0xBB)
+        directory(10, [(12, b"vmlinuz-6.9", 1), (13, b"vmlinuz-6.10", 1)])
+        inode(13, 0x81A4, len(kernel), [(48, (len(kernel) + block - 1) // block)])
+        vol[48 * block : 48 * block + len(kernel)] = kernel
+        boot = bytes(vol)
+        identify(b"ROOT", 0xAA)
+        directory(10, [(11, b"etc", 2), (13, b"boot", 2), (14, b"usr", 2)])
+        directory(12, [(12, b"fstab", 1)])
+        for n in (13, 14):
+            inode(n, 0x41ED, block, [(n, 1)])
+            directory(n, [(n, b".", 2)])
+        inode(12, 0x81A4, len(mounts), [(17, 1)])
+        vol[17 * block : 17 * block + len(mounts)] = mounts
+    else:
+        boot = b""
+    disk = bytearray(sector * 512) + vol + boot + bytearray(64 * 512)
     disk[510:512] = b"\x55\xaa"
     size = len(disk) // 512
     if table == "mbr":
@@ -232,6 +282,12 @@ def linux_disk(kernel, table="gpt", extents=True):
     disk[1024:1040] = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
     disk[1040:1056] = bytes(range(16))
     struct.pack_into("<QQ", disk, 1056, sector, sector + len(vol) // 512 - 1)
+    if boot:
+        second = 1024 + 15 * 128
+        disk[second : second + 16] = disk[1024:1040]
+        disk[second + 16 : second + 32] = bytes(range(16, 32))
+        first = sector + len(vol) // 512
+        struct.pack_into("<QQ", disk, second + 32, first, first + len(boot) // 512 - 1)
     entries = binascii.crc32(disk[1024 : 1024 + 128 * 128])
     struct.pack_into(
         "<8sIIIIQQQQ16sQIII",

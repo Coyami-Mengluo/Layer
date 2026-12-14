@@ -2,22 +2,35 @@
 
 namespace layer {
 // Called with at least 15 available bytes on one translated page. This
-// bounded parser reads at most one REX, one opcode pair, ModR/M, SIB,
-// one displacement and one immediate. Only cache lengths up to 8 bytes.
-// Decoded forms of common integer operations. The general interpreter
-// handles page boundaries, segment prefixes and uncommon encodings.
+// bounded parser reads at most one mandatory prefix, one REX, one opcode
+// pair, ModR/M, SIB, one displacement and one immediate. Only cache lengths
+// up to 8 bytes. The general interpreter handles other encodings.
 void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
     *this = Cached{};
     bytes = raw;
     compat = compat32;
     const u8* p = ptr;
     u8 op = *p++;
+    // ENDBR32/64 are no-ops when CET is unavailable.
+    if ((u32(raw) & 0xfeffffffu) == 0xfa1e0ff3u) {
+        kind = Nop;
+        length = 4;
+        return;
+    }
+    u8 mandatory = 0;
+    if (op == 0x66 || op == 0xf2 || op == 0xf3) {
+        mandatory = op;
+        op = *p++;
+    }
     Pref pref;
     if (!compat && (op & 0xf0) == 0x40) {
         pref.rex = op;
         prefix = true;
         op = *p++;
     }
+    // Do not interpret the operand-size prefix as an ordinary dword op.
+    if (mandatory && !(mandatory == 0xf2 && op == 0xff) && !(op == 0x0f && (*p & 0xf0) != 0x80))
+        return;
     width = (op & 1) ? pref.size() : 1;
     auto dword = [&] {
         auto v = le32(p);
@@ -85,7 +98,34 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
             if (mod == 2)
                 disp = dword();
         }
-        if (op >= 0x88 && op <= 0x8b) {
+        if (op == 0xff && (fn == 2 || fn == 4)) {
+            kind = Indirect;
+            big = mod == 3;
+        } else if (op == 0x0f && (mandatory == 0x66 || mandatory == 0xf3) &&
+                   (ext == 0x6f || ext == 0x7f)) {
+            kind = ext == 0x6f ? XmmLoad : XmmStore;
+            big = mod == 3;
+        } else if (op == 0x0f && (!mandatory || mandatory == 0x66) &&
+                   (ext == 0x10 || ext == 0x11 || ext == 0x28 || ext == 0x29)) {
+            kind = ext & 1 ? XmmStore : XmmLoad;
+            big = mod == 3;
+        } else if (mandatory == 0x66 && op == 0x0f && mod == 3) {
+            if (ext == 0xef)
+                kind = XmmXor;
+            if (ext == 0x74)
+                kind = XmmEqual;
+            if (ext == 0xda)
+                kind = XmmMin;
+            if (ext == 0xd7)
+                kind = XmmMask;
+        } else if (mandatory) {
+            return;
+        } else if (op == 0x0f && (ext == 0xbc || ext == 0xbd)) {
+            kind = BitScan;
+            width = pref.size();
+            big = mod == 3;
+            fn = ext & 1;
+        } else if (op >= 0x88 && op <= 0x8b) {
             if (mod == 3) {
                 if (!(op & 2))
                     std::swap(a, b);

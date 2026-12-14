@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <set>
 #include <string_view>
 
 namespace layer {
@@ -106,6 +105,48 @@ struct Entry {
     u32 number;
 };
 
+// Sort version components as numbers without parsing an untrusted name
+// into a fixed-width integer (for example 6.10 should precede 6.9).
+bool newer(const Entry& x, const Entry& y) {
+    std::string_view a(x.name), b(y.name);
+    auto digits = [](std::string_view v) {
+        auto n = v.find_first_not_of("0123456789");
+        return n == v.npos ? v.size() : n;
+    };
+    while (!a.empty() && !b.empty()) {
+        auto na = digits(a), nb = digits(b);
+        if (na && nb) {
+            auto p = a.substr(0, na), q = b.substr(0, nb);
+            p.remove_prefix(std::min(p.size(), p.find_first_not_of('0')));
+            q.remove_prefix(std::min(q.size(), q.find_first_not_of('0')));
+            if (p.size() != q.size())
+                return p.size() > q.size();
+            if (p != q)
+                return p > q;
+            a.remove_prefix(na);
+            b.remove_prefix(nb);
+        } else {
+            if (a.front() != b.front())
+                return a.front() > b.front();
+            a.remove_prefix(1);
+            b.remove_prefix(1);
+        }
+    }
+    return a.size() != b.size() ? a.size() > b.size() : x.name > y.name;
+}
+
+// A kernel at the top of an ext partition may be on a separate /boot.
+// Match both ends of the mount using the disk's own metadata. Never pass
+// fstab strings, paths, or mount options on to the host or kernel command line.
+struct Mount {
+    int number;
+    std::string label, uuid, boot;
+
+    bool matches(std::string_view spec) const {
+        return (!label.empty() && spec == label) || (!uuid.empty() && spec == uuid);
+    }
+};
+
 struct Node {
     u16 mode = 0;
     u32 size = 0, flags = 0;
@@ -122,6 +163,7 @@ class Ext {
     u32 block = 0, groupInodes = 0, descSize = 0, inodeSize = 0, inodes = 0;
     u64 blocks = 0, gdt = 0;
     unsigned metadataReads = 0;
+    std::vector<Entry> root;
 
     Bytes read(u64 offset, u32 bytes) {
         check(offset <= vol.length && bytes <= vol.length - offset && bytes <= 65536 &&
@@ -228,66 +270,76 @@ class Ext {
         return out;
     }
 
-    bool search(const std::vector<Entry>& entries, Boot& b) {
+    void search(const std::vector<Entry>& entries, bool top, BootMenu& menu) {
         std::vector<Entry> candidates;
         for (const auto& e : entries) {
             if (e.name == "vmlinuz" || e.name.starts_with("vmlinuz-") || e.name == "bzImage" ||
                 e.name == "Image" || e.name == "Image.gz" || e.name.starts_with("Image-"))
                 candidates.push_back(e);
         }
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const auto& x, const auto& y) { return x.name > y.name; });
+        std::sort(candidates.begin(), candidates.end(), newer);
         int tried = 0;
         for (const auto& e : candidates) {
-            if (++tried > 24)
+            if (++tried > 24 || menu.entries.size() >= BootMenu::maxKernels)
                 break;
-            auto node = inode(e.number);
-            if (!node.regular() || node.size < 512)
+            std::string key = "disk-" + std::to_string(vol.number) + "-" + std::to_string(e.number);
+            if (std::any_of(menu.entries.begin(), menu.entries.end(),
+                            [&](const Boot& b) { return b.id == key; }))
                 continue;
-            Region candidate = contents(node, 128 << 20);
-            u8 h[1024]{};
-            readRegion(disk, candidate, 0, h, std::min<size_t>(candidate.bytes, sizeof h));
-            Boot header;
-            if (!header.armHeader(h, candidate.bytes) &&
-                (candidate.bytes < 4096 || std::memcmp(h + 0x202, "HdrS", 4) || le16(h + 0x206) < 0x203 ||
-                 !(h[0x211] & 1)))
-                continue;
-            Region initrd;
-            std::string suffix =
-                    e.name.substr(std::min<size_t>(e.name.starts_with("Image") ? 5 : 7, e.name.size()));
-            for (const auto& rd : entries) {
-                if (rd.name != "initrd.img" + suffix && rd.name != "initramfs" + suffix &&
-                    rd.name != "initramfs" + suffix + ".img" && rd.name != "initrd" + suffix &&
-                    rd.name != "initrd" + suffix + ".img")
-                    continue;
-                auto initNode = inode(rd.number);
-                if (initNode.regular()) {
-                    initrd = contents(initNode, 256 << 20);
-                    break;
-                }
+            try {
+                addKernel(entries, e, key, top, menu);
+            } catch (InvalidFs&) {
+                // One stale kernel must not hide a valid alternative.
             }
-            b.linuxImage = std::move(candidate);
-            b.initrd = std::move(initrd);
-            b.kind = Boot::Kernel;
-            b.rootPartition = vol.number;
-            b.arm64 = header.arm64;
-            b.compressedArm = header.compressedArm;
-            b.longKernel = b.arm64 || (le16(h + 0x206) >= 0x20c && (le16(h + 0x236) & 1));
-            b.detail = b.arm64        ? "Linux · ARM64 · 硬盘"
-                       : b.longKernel ? "Linux · x86-64 · 硬盘"
-                                      : "Linux · x86 · 硬盘";
-            return true;
         }
-        return false;
+    }
+
+    void addKernel(const std::vector<Entry>& entries, const Entry& e, const std::string& key, bool top,
+                   BootMenu& menu) {
+        auto node = inode(e.number);
+        if (!node.regular() || node.size < 512)
+            return;
+        Region candidate = contents(node, 128 << 20);
+        u8 h[1024]{};
+        readRegion(disk, candidate, 0, h, std::min<size_t>(candidate.bytes, sizeof h));
+        Boot b;
+        if (!b.armHeader(h, candidate.bytes) &&
+            (candidate.bytes < 4096 || std::memcmp(h + 0x202, "HdrS", 4) || le16(h + 0x206) < 0x203 ||
+             !(h[0x211] & 1)))
+            return;
+        Region initrd;
+        std::string suffix =
+                e.name.substr(std::min<size_t>(e.name.starts_with("Image") ? 5 : 7, e.name.size()));
+        for (const auto& rd : entries) {
+            if (rd.name != "initrd.img" + suffix && rd.name != "initramfs" + suffix &&
+                rd.name != "initramfs" + suffix + ".img" && rd.name != "initrd" + suffix &&
+                rd.name != "initrd" + suffix + ".img")
+                continue;
+            auto initNode = inode(rd.number);
+            if (initNode.regular()) {
+                initrd = contents(initNode, 256 << 20);
+                break;
+            }
+        }
+        b.linuxImage = std::move(candidate);
+        b.initrd = std::move(initrd);
+        b.kind = Boot::Kernel;
+        b.rootPartition = vol.number;
+        b.id = key;
+        b.title = std::string(top ? "/" : "/boot/") + e.name;
+        b.longKernel = b.arm64 || (le16(h + 0x206) >= 0x20c && (le16(h + 0x236) & 1));
+        b.detail = b.arm64        ? "Linux · ARM64 · 硬盘"
+                   : b.longKernel ? "Linux · x86-64 · 硬盘"
+                                  : "Linux · x86 · 硬盘";
+        menu.entries.push_back(std::move(b));
     }
 
   public:
     Ext(Disk& source, Volume v) : disk(source), vol(v) {}
 
-    bool find(Boot& b) {
+    Mount open() {
         auto sb = read(1024, 1024);
-        if (le16(sb.data() + 56) != 0xef53)
-            return false;
+        check(le16(sb.data() + 56) == 0xef53);
         u32 shift = le32(sb.data() + 24);
         check(shift <= 6);
         block = 1024u << shift;
@@ -304,25 +356,132 @@ class Ext {
         check(groupInodes && descSize >= 32 && descSize <= block && std::has_single_bit(descSize));
         check(inodeSize >= 128 && inodeSize <= block && std::has_single_bit(inodeSize));
         gdt = u64(block == 1024 ? 2 : 1) * block;
-        auto root = directory(2);
+        root = directory(2);
+        Mount m{vol.number, {}, {}, {}};
+        if (sb[120]) {
+            auto end = std::find(sb.begin() + 120, sb.begin() + 136, 0);
+            m.label = "LABEL=" + std::string(sb.begin() + 120, end);
+        }
+        if (le64(sb.data() + 104) || le64(sb.data() + 112)) {
+            m.uuid = "UUID=";
+            constexpr auto hex = "0123456789abcdef";
+            for (unsigned i = 0; i < 16; i++) {
+                if (i == 4 || i == 6 || i == 8 || i == 10)
+                    m.uuid += '-';
+                m.uuid += hex[sb[104 + i] >> 4];
+                m.uuid += hex[sb[104 + i] & 15];
+            }
+        }
+        return m;
+    }
+
+    std::string mountBoot(const Mount& m) {
+        auto find = [](const std::vector<Entry>& es, const char* name) -> u32 {
+            for (auto& e : es)
+                if (e.name == name)
+                    return e.number;
+            return 0;
+        };
+        auto etc = find(root, "etc");
+        if (!etc || !find(root, "boot") || !find(root, "usr"))
+            return {};
+        auto table = find(directory(etc), "fstab");
+        if (!table)
+            return {};
+        auto node = inode(table);
+        check(node.regular());
+        auto file = contents(node, 65536);
+        std::string data(file.bytes, '\0');
+        readRegion(disk, file, 0, data.data(), data.size());
+        std::string_view lines(data), slash, boot;
+        auto field = [](std::string_view& line) {
+            auto at = line.find_first_not_of(" \t\r");
+            if (at == line.npos)
+                return std::string_view{};
+            line.remove_prefix(at);
+            auto token = line.substr(0, line.find_first_of(" \t\r"));
+            line.remove_prefix(token.size());
+            return token;
+        };
+        while (!lines.empty()) {
+            auto line = lines.substr(0, lines.find('\n'));
+            lines.remove_prefix(line.size() + (line.size() < lines.size()));
+            auto source = field(line);
+            if (source.empty() || source.front() == '#')
+                continue;
+            auto path = field(line);
+            if (path != "/" && path != "/boot")
+                continue;
+            auto& slot = path == "/" ? slash : boot;
+            if (!slot.empty() || field(line).empty())
+                return {};
+            slot = source;
+        }
+        return m.matches(slash) && !m.matches(boot) ? std::string(boot) : std::string{};
+    }
+
+    void find(BootMenu& menu) {
         for (const auto& e : root)
-            if (e.name == "boot" && inode(e.number).directory() && search(directory(e.number), b))
-                return true;
-        return search(root, b);
+            if (e.name == "boot" && inode(e.number).directory()) {
+                search(directory(e.number), false, menu);
+                break;
+            }
+        search(root, true, menu);
     }
 };
 } // namespace
 
-bool findDiskLinux(Disk& disk, Boot& b) {
+void scanDiskLinux(Disk& disk, BootMenu& menu) {
+    std::vector<Mount> mounts;
     for (const Volume& volume : volumes(disk)) {
         try {
-            if (Ext(disk, volume).find(b))
-                return true;
+            Ext ext(disk, volume);
+            auto m = ext.open();
+            menu.roots.push_back(volume.number);
+            if (volume.number)
+                mounts.push_back(m);
+            ext.find(menu);
+            if (volume.number && (!m.label.empty() || !m.uuid.empty()))
+                mounts.back().boot = ext.mountBoot(m);
         } catch (InvalidFs&) {
             // Other filesystems, incomplete metadata and unsupported layouts
             // can still contain valid BIOS boot code. Try the next volume.
         }
     }
-    return false;
+    for (auto& b : menu.entries) {
+        if (b.rootPartition <= 0 || b.title.starts_with("/boot/"))
+            continue;
+        int target = -1;
+        for (auto& root : mounts) {
+            if (root.boot.empty())
+                continue;
+            auto match = [&](const Mount& part) { return part.matches(root.boot); };
+            auto at = std::find_if(mounts.begin(), mounts.end(), match);
+            if (at == mounts.end() || at->number != b.rootPartition ||
+                std::count_if(mounts.begin(), mounts.end(), match) != 1)
+                continue;
+            if (target >= 0) {
+                target = -1;
+                break;
+            }
+            target = root.number;
+        }
+        if (target > 0) {
+            b.rootPartition = target;
+            b.separateBoot = true;
+        }
+    }
+}
+
+bool findDiskLinux(Disk& disk, Boot& b) {
+    BootMenu menu;
+    scanDiskLinux(disk, menu);
+    if (menu.entries.empty())
+        return false;
+    auto current = menu.select(b.architecture(), b.pinned ? b.id : "");
+    current.bytes = disk.size();
+    current.format = b.format;
+    b = std::move(current);
+    return true;
 }
 } // namespace layer

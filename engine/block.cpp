@@ -8,7 +8,11 @@ namespace {
 constexpr unsigned QueueSize = 128, Page = 4096, IoBytes = 64;
 constexpr u32 HEADER = 16, STATUS = 1, MAX_IO = 1024 * 1024;
 constexpr u16 NEXT = 1, WRITE = 2;
-constexpr u32 SEG_MAX = 1 << 2, READ_ONLY = 1 << 5, FLUSH = 1 << 9;
+constexpr u32 SIZE_LIMIT = 1 << 1, SEG_MAX = 1 << 2, READ_ONLY = 1 << 5, FLUSH = 1 << 9;
+// A single virtio segment can span many guest pages. Advertise a total
+// that fits the request decoder even when Linux coalesces adjacent pages.
+constexpr u32 SegmentBytes = 64 * 1024, Segments = MAX_IO / SegmentBytes;
+static_assert(Segments + 2 <= QueueSize && SegmentBytes * Segments == MAX_IO);
 
 constexpr u32 mask(int n) {
     return n == 4 ? 0xffffffffu : (1u << (8 * n)) - 1;
@@ -129,7 +133,7 @@ bool BlockBus::output(u16 port, int n, u32 data, int& irq, std::span<u8> ram) {
 }
 
 u32 BlockBus::Device::offered() const {
-    return SEG_MAX | FLUSH | (ro ? READ_ONLY : 0);
+    return SIZE_LIMIT | SEG_MAX | FLUSH | (ro ? READ_ONLY : 0);
 }
 
 u32 BlockBus::Device::read(u8 reg, int n) {
@@ -157,7 +161,8 @@ u32 BlockBus::Device::read(u8 reg, int n) {
     // Legacy device-specific config is at offset 20 when MSI-X is absent.
     u8 cfg[IoBytes - 20]{};
     put64(cfg, disk->size() / 512);
-    put32(cfg + 12, QueueSize - 2);
+    put32(cfg + 8, SegmentBytes);
+    put32(cfg + 12, Segments);
     u32 v = 0;
     if (reg >= 20 && reg + n <= int(IoBytes))
         std::memcpy(&v, cfg + reg - 20, n);

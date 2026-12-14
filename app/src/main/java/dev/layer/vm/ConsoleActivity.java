@@ -13,6 +13,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private ConsoleView display;
     private final ArrayBlockingQueue<Integer> input = new ArrayBlockingQueue<>(1024);
     private final AtomicBoolean posted = new AtomicBoolean();
+    private final Pacer.Meter meter = new Pacer.Meter();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean foreground, paused, quit, ended;
     private volatile boolean saving;
@@ -29,6 +30,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private boolean wasPaused;
     private FrameLayout panel;
     private LinearLayout loading;
+    private TextView loadingTitle;
+    private int verifying = -1;
     private static final ExecutorService cpu = Executors.newSingleThreadExecutor();
 
     @Override
@@ -125,8 +128,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             loading = box(LinearLayout.VERTICAL, Gravity.CENTER);
             add(loading, new Prism(this, guest.kind, true), 76, 70);
             gap(loading, 12);
-            add(loading, center((restoring ? "正在恢复 " : "正在启动 ") + guest.name, 16, 600, PAPER),
-                    MATCH, WRAP);
+            loadingTitle = center(loadingText(), 16, 600, PAPER);
+            add(loading, loadingTitle, MATCH, WRAP);
             gap(loading, 8);
             add(loading, center(guest.arch() + "   ·   " + guest.ram + " MiB", 13, 450, MIST), MATCH, WRAP);
             gap(loading, 21);
@@ -195,6 +198,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 extra = false;
                 shortcuts();
             });
+            shortcut(row, "粘贴", this::paste);
             shortcut(row, "Del", () -> special(KeyEvent.KEYCODE_FORWARD_DEL));
             for (int f = 0; f < 12; f++) {
                 final int num = f;
@@ -295,6 +299,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                                 + (guest.maxMips > 0 ? "   ·   ≤ " + guest.maxMips + " MIPS" : ""),
                         13, 500, MIST),
                 MATCH, WRAP);
+        if (ready && meter.mips() >= 0) {
+            long t = meter.seconds();
+            gap(inner, 5);
+            String duration =
+                    String.format(java.util.Locale.ROOT, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+            add(inner, label("本次运行 " + duration + "   ·   " + meter.mips() + " MIPS", 13, 500, MIST),
+                    MATCH, WRAP);
+        }
         gap(inner, 20);
         add(inner, button(wasPaused ? "play" : "pause", wasPaused ? "继续运行" : "暂停运行", true, () -> {
             wasPaused = !wasPaused;
@@ -377,6 +389,22 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         }
     }
 
+    private String loadingText() {
+        return verifying >= 0 ? "正在校验原盘  " + verifying + "%"
+                              : (restoring ? "正在恢复 " : "正在启动 ") + guest.name;
+    }
+
+    private boolean progress(int percent) {
+        if (quit)
+            return false;
+        ui.post(() -> {
+            verifying = percent;
+            if (!quit && loadingTitle != null)
+                loadingTitle.setText(loadingText());
+        });
+        return true;
+    }
+
     private void execute() {
         long handle = 0;
         try {
@@ -387,9 +415,18 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             int h = guest.hasDisplay() ? guest.screenHeight : 0;
             if (mem.availMem - mem.threshold < ((long) guest.ram << 20) + 12L * w * h)
                 throw new IOException("可用内存不足，请调低虚拟机内存");
-            String args = guest.fromDisk && guest.bootMode() == 0 ? "" : guest.params;
+            // The installation medium can have unrelated custom arguments or an
+            // external initrd. The target disk supplies its own kernel and root.
+            String args = guest.fromDisk ? "" : guest.params;
+            if (!guest.fromDisk && !guest.externalInitrd && !guest.customParams && !guest.sleeping()
+                    && guest.current != null && guest.current.desktop()) {
+                args = VerifiedMedia.trial(new File(guest.dir, "base"), args, this::progress);
+                if (!progress(-1))
+                    return;
+            }
             handle = Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk,
-                    guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN, guest.target());
+                    !guest.fromDisk && guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN,
+                    guest.target(), guest.entry);
             int[] video = w > 0 ? new int[w * h] : null;
             boolean seenScreen = false;
             serialInput = Core.display(handle) == 1;
@@ -423,6 +460,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 }
                 if (!foreground || paused) {
                     pacer.reset();
+                    meter.pause();
                     Thread.sleep(30);
                     continue;
                 }
@@ -430,13 +468,15 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     Hibernation.consume(guest);
                     restored = false;
                 }
-                sendPending(handle, 128);
+                sendPending(handle, guest.direct() || serialInput ? 128 : 8);
                 long start = System.nanoTime();
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
                 int result = Core.run(handle, batch, guest.idleScale);
                 int source = Core.display(handle);
                 boolean showVideo = source == 1 && video != null && screenRequested;
                 long now = SystemClock.uptimeMillis();
+                if (meter.due(now))
+                    meter.sample(now, Core.count(handle));
                 if (!posted.get() && (now >= next || result >= 2)) {
                     next = now + (source == 2 || showVideo ? 16 : 32);
                     byte[] data = Core.frame(handle);
@@ -535,6 +575,35 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     public void contact(int event) {
         if (!ended && ((event & Touch.CONTACT) == 0 || (!paused && input.remainingCapacity() > 2)))
             input.offer(event);
+    }
+
+    @Override
+    public void paste() {
+        try {
+            pasteText(clipboardText());
+        } catch (IllegalArgumentException e) {
+            toast(e.getMessage());
+        }
+    }
+
+    @Override
+    public void pasteText(String text) {
+        try {
+            String line = PasteText.console(text);
+            if (!guest.direct() && !serialInput && line.length() > 120) {
+                toast("BIOS 键盘每次最多粘贴 120 个字符");
+                return;
+            }
+            if (!ready || paused || ended || input.remainingCapacity() < line.length() + 2) {
+                toast("当前无法粘贴，请稍后再试");
+                return;
+            }
+            ctrl = false;
+            shortcuts();
+            type(line);
+        } catch (IllegalArgumentException e) {
+            toast(e.getMessage());
+        }
     }
 
     @Override

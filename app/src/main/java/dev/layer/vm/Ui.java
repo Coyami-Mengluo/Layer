@@ -1,6 +1,8 @@
 package dev.layer.vm;
 
 import android.app.*;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.*;
@@ -248,6 +250,21 @@ abstract class Ui extends Activity {
 
     void toast(String text) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    // Called only for an explicit paste. Ignore file/URI clips and rich spans.
+    String clipboardText() {
+        ClipboardManager service = getSystemService(ClipboardManager.class);
+        try {
+            ClipData clip = service == null ? null : service.getPrimaryClip();
+            if (clip != null && clip.getItemCount() == 1) {
+                CharSequence text = clip.getItemAt(0).getText();
+                if (text != null && text.length() > 0 && text.length() <= 4096)
+                    return text.toString();
+            }
+        } catch (SecurityException ignored) {
+        }
+        throw new IllegalArgumentException("请先复制一段短文本");
     }
 
     final class Glass extends Drawable {

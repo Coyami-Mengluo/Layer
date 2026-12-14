@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 from formats import compressed, eltorito, install_iso, linux_disk, pe_header, qcow2
@@ -19,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 JAVA = ROOT / "app/src/main/java/dev/layer/vm"
 EXE = ".exe" if os.name == "nt" else ""
-HOST = {"Darwin": "darwin", "Windows": "windows", "Linux": "linux"}[platform.system()] + "-x86_64"
+HOST = {"Darwin": "darwin", "Windows": "windows", "Linux": "linux"}[
+    platform.system()
+] + "-x86_64"
 
 
 def run(*args, **kwargs):
@@ -37,7 +40,11 @@ def build(main, output, sanitize=False):
     sources = sorted((ROOT / "engine").glob("*.cpp"))
     flags = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"]
     if sanitize:
-        flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+        flags += [
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+        ]
     elif os.name == "nt":
         flags += ["-static"]
     run(compiler(), *flags, "-I", ROOT / "engine", *sources, ROOT / main, "-o", output)
@@ -75,6 +82,65 @@ def direct_kernel(temp, tool, bits):
     (temp / f"direct{bits}.bin").write_bytes(data)
 
 
+def boot_fixtures(tmp, cd, kernel):
+    casper = {
+        "vmlinuz": kernel,
+        "initrd": b"test",
+        "filesystem.squashfs": b"hsqs" + bytes(92),
+        "filesystem.manifest": b"ubuntu-desktop\t1.0\ngnome-shell\t42.9\n",
+    }
+    (tmp / "desktop.iso").write_bytes(install_iso({"casper": casper}))
+    casper["filesystem.manifest"] = b"gnome-shell-doc\t42.9\n"
+    (tmp / "other-live.iso").write_bytes(install_iso({"casper": casper}))
+    casper["filesystem.squashfs"] = b"none" + bytes(92)
+    (tmp / "fake-live.iso").write_bytes(install_iso({"casper": casper}))
+    label = b"# test\nLABEL=ROOT  / ext4 defaults 0 1\nLABEL=BOOT\t/boot ext4 defaults 0 2\n"
+    uuid = label.replace(
+        b"LABEL=ROOT", b"UUID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    ).replace(b"LABEL=BOOT", b"UUID=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    (tmp / "split.img").write_bytes(linux_disk(kernel, mounts=label))
+    (tmp / "split-uuid.img").write_bytes(linux_disk(kernel, mounts=uuid))
+    (tmp / "split-invalid.img").write_bytes(linux_disk(kernel, mounts=label + label))
+
+    # A real boot catalog plus two kernels of one architecture. The earlier
+    # kernel has no matching initrd. Don't borrow a different kernel's initrd.
+    iso = install_iso(
+        {"boot": {"vmlinuz-old": kernel, "vmlinuz-new": kernel, "initrd-new": b"new"}}
+    )
+    sector = len(iso) // 2048
+    iso[17 * 2048 : 18 * 2048] = cd[17 * 2048 : 18 * 2048]
+    iso[18 * 2048 : 19 * 2048] = cd[18 * 2048 : 19 * 2048]
+    struct.pack_into("<I", iso, 17 * 2048 + 71, sector)
+    iso += cd[22 * 2048 :]
+    struct.pack_into("<I", iso, sector * 2048 + 40, sector + 2)
+    (tmp / "choices.iso").write_bytes(iso)
+    iso[sector * 2048 + 28] ^= 1
+    (tmp / "bad-catalog.iso").write_bytes(iso)
+
+    # Synthetic Windows-style UDF boot records, not system binaries.
+    udf = bytearray(cd[: 26 * 2048])
+    for index, magic in enumerate((b"BEA01", b"NSR02", b"TEA01"), 19):
+        off = 2048 * index
+        udf[off : off + 2048] = (b"\0" + magic + b"\1").ljust(2048, b"\0")
+    udf[22 * 2048 + 33] = 0
+    udf[24 * 2048 :] = b"CDBOOT: BOOTMGR BOOTFIX.BIN".ljust(4096, b"\0")
+    (tmp / "udf.iso").write_bytes(udf)
+    udf[24 * 2048] = 0
+    (tmp / "other-udf.iso").write_bytes(udf)
+    for oem in ("Xiaomi", "Generic"):
+        dest = tmp / (oem + ".bin")
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr(
+                "META-INF/com/android/metadata", f"ota-type=AB\npost-build={oem}/test\n"
+            )
+            z.writestr("payload.bin", b"CrAU" + bytes(512))
+        data = bytearray(dest.read_bytes())
+        data[14] ^= 1
+        (tmp / "bad-crc.zip").write_bytes(data)
+    (tmp / "partition.img").write_bytes(b"ANDROID!" + bytes(504))
+    (tmp / "ota.img").write_bytes(b"CrAU" + struct.pack(">Q", 2) + bytes(500))
+
+
 def fixtures(tmp):
     ndk = Path(os.environ["ANDROID_NDK"]).resolve()
     tool = ndk / "toolchains/llvm/prebuilt" / HOST / "bin"
@@ -104,7 +170,9 @@ def fixtures(tmp):
     (tmp / "arm-disk.qcow2").write_bytes(qcow2(linux_disk(arm)))
     compressed_arm = gzip.compress(arm, mtime=0)
     (tmp / "Image.gz").write_bytes(compressed_arm)
-    (tmp / "arm-gzip.iso").write_bytes(install_iso({"boot": {"Image.gz": compressed_arm}}))
+    (tmp / "arm-gzip.iso").write_bytes(
+        install_iso({"boot": {"Image.gz": compressed_arm}})
+    )
     # A stored DEFLATE block, extra data, original filename, comment and FHCRC.
     stored = gzip.compress(arm, compresslevel=0, mtime=0)
     header = stored[:3] + b"\x1e" + stored[4:10] + b"\x02\x00ABImage\x00test\x00"
@@ -112,9 +180,13 @@ def fixtures(tmp):
     (tmp / "arm-gzip.qcow2").write_bytes(qcow2(linux_disk(header + stored[10:])))
     (tmp / "data.gz").write_bytes(gzip.compress(bytes(4096), compresslevel=0, mtime=0))
     wrapper = bytearray(4096)
-    struct.pack_into("<2s2x4sII8x4s", wrapper, 0, b"MZ", b"zimg", 4096, len(compressed_arm), b"gzip")
+    struct.pack_into(
+        "<2s2x4sII8x4s", wrapper, 0, b"MZ", b"zimg", 4096, len(compressed_arm), b"gzip"
+    )
     struct.pack_into("<I4sH", wrapper, 60, 64, b"PE\0\0", 0xAA64)
-    (tmp / "arm-zboot.iso").write_bytes(install_iso({"boot": {"vmlinuz_virt": wrapper + compressed_arm}}))
+    (tmp / "arm-zboot.iso").write_bytes(
+        install_iso({"boot": {"vmlinuz_virt": wrapper + compressed_arm}})
+    )
     for name, offset, value in (
         ("bad-size", 16, 2**64 - 1),
         ("bad-start", 8, 2**64 - 4),
@@ -140,8 +212,14 @@ def fixtures(tmp):
     for bits in (32, 64):
         direct_kernel(tmp, tool, bits)
     kernel = (tmp / "direct64.bin").read_bytes()
+    boot_fixtures(tmp, cd, kernel)
     small = (tmp / "direct32.bin").read_bytes()
-    files = {"VMLINUZ_32": small, "VMLINUZ_64": kernel, "INITRAMFS_64": b"rd64", "INITRAMFS_32": b"rd32"}
+    files = {
+        "VMLINUZ_32": small,
+        "VMLINUZ_64": kernel,
+        "INITRAMFS_64": b"rd64",
+        "INITRAMFS_32": b"rd32",
+    }
     (tmp / "dual.iso").write_bytes(install_iso(files))
     branches = {
         "boot": {
@@ -151,7 +229,9 @@ def fixtures(tmp):
     }
     (tmp / "nested.iso").write_bytes(install_iso(branches))
     arm_branch = {"arm64": {"image": arm, "initrd.img": b"rdarm"}}
-    (tmp / "triple.iso").write_bytes(install_iso({"boot": {**branches["boot"], **arm_branch}}))
+    (tmp / "triple.iso").write_bytes(
+        install_iso({"boot": {**branches["boot"], **arm_branch}})
+    )
     (tmp / "mixed.iso").write_bytes(
         install_iso({"boot": {"i386": branches["boot"]["i386"], **arm_branch}})
     )
@@ -161,7 +241,9 @@ def fixtures(tmp):
     (tmp / "win.iso").write_bytes(install_iso({**uefi, **win}))
     (tmp / "hybrid.iso").write_bytes(install_iso({**uefi, **branches}))
     (tmp / "uefi.iso").write_bytes(install_iso(uefi))
-    (tmp / "arm.iso").write_bytes(install_iso({"efi": {"boot": {"bootaa64.efi": pe_header(0xAA64)}}}))
+    (tmp / "arm.iso").write_bytes(
+        install_iso({"efi": {"boot": {"bootaa64.efi": pe_header(0xAA64)}}})
+    )
     (tmp / "badpe.iso").write_bytes(
         install_iso({"efi": {"boot": {"bootaa64.efi": pe_header(0xAA64, 0xFFFFFFFF)}}})
     )
@@ -234,6 +316,9 @@ def java_test(tmp):
         JAVA / "Terminal.java",
         JAVA / "Touch.java",
         JAVA / "Pacer.java",
+        JAVA / "BootOptions.java",
+        JAVA / "VerifiedMedia.java",
+        JAVA / "PasteText.java",
         ROOT / "tests/ConsoleTest.java",
     )
     run(java / ("java" + EXE), "-cp", tmp, "dev.layer.vm.ConsoleTest")
@@ -247,6 +332,116 @@ def digest(path):
     return value.hexdigest()
 
 
+def capture_test(runner, tmp):
+    # The ARM fixture writes an unaligned 64-bit value across a framebuffer
+    # page. Check that BGRX rows are exported as exact packed RGB triples.
+    dest = tmp / "capture.ppm"
+    cmd = [
+        runner,
+        tmp / "armcheck.img",
+        "--ram",
+        64,
+        "--display",
+        "640x480",
+        "--steps",
+        1000,
+        "--capture",
+        dest,
+    ]
+    run(*cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    frame = dest.read_bytes()
+    header = b"P6\n640 480\n255\n"
+    offset = len(header) + 1023 * 3
+    if (
+        not frame.startswith(header)
+        or len(frame) != len(header) + 640 * 480 * 3
+        or frame[offset : offset + 9] != bytes.fromhex("778800334455000011")
+    ):
+        raise RuntimeError("Framebuffer capture mismatch")
+    guard = b"keep this file"
+    dest.write_bytes(guard)
+    result = subprocess.run([str(a) for a in cmd], capture_output=True, timeout=30, check=False)
+    if result.returncode != 2 or dest.read_bytes() != guard:
+        raise RuntimeError("Capture did not protect existing file")
+    print("RGB capture and file protection OK")
+
+
+def desktop_session(runner, path, tmp):
+    """Check the Live user's GNOME session and the rendered framebuffer."""
+    expected = "bfd1cee02bc4f35db939e69b934ba49a39a378797ce9aee20f6e3e3e728fefbf"
+    if digest(path) != expected:
+        raise RuntimeError(
+            "This session test is for the official Ubuntu Desktop 22.04.5 amd64 ISO"
+        )
+    # Only skip the guest's full-disc check after verifying the original ISO
+    # above. The Snap services stay out of this Live session.
+    args = (
+        "boot=casper live-media=/dev/vda noprompt fsck.mode=skip plymouth.enable=0 systemd.show_status=1 "
+        "systemd.mask=snapd.service systemd.mask=snapd.socket systemd.mask=snapd.seeded.service "
+        "systemd.mask=snapd.apparmor.service"
+    )
+    # Use the Live session's own serial prompt. Split the final marker to
+    # avoid a false match against the terminal echo.
+    command = (
+        "until systemctl --user is-active -q graphical-session.target && "
+        "journalctl -b _COMM=gnome-shell --no-pager | grep -q 'Registering session with GDM'; "
+        "do sleep 5; done; sleep 8; "
+        "systemctl --user is-active -q org.gnome.Shell@x11.service && "
+        "printf 'LAYER_%s_OK\\n' GNOME\r"
+    )
+    dest = tmp / "gnome.ppm"
+    print("Starting GNOME on the original Ubuntu Desktop Live ISO", flush=True)
+    result = run(
+        runner,
+        path,
+        "--ram",
+        2048,
+        "--display",
+        "1024x768",
+        "--cmd",
+        args,
+        "--upon",
+        "ubuntu login:",
+        "--keys",
+        "ubuntu\r",
+        "--upon",
+        "ubuntu@ubuntu:~$ ",
+        "--keys",
+        command,
+        "--expect",
+        "LAYER_GNOME_OK",
+        "--sample",
+        10000000000,
+        "--steps",
+        320000000000,
+        "--capture",
+        dest,
+        stdout=subprocess.PIPE,
+        timeout=14400,
+    )
+    frame = dest.read_bytes()
+    header = b"P6\n1024 768\n255\n"
+    if not frame.startswith(header) or len(frame) != len(header) + 1024 * 768 * 3:
+        raise RuntimeError("Invalid desktop framebuffer")
+    pixels = frame[len(header) :]
+    # Sample away from the dock and panel to reject text consoles, blank
+    # monitors and isolated mouse cursors.
+    colors = set()
+    for y in range(96, 704, 9):
+        for x in range(128, 960, 11):
+            i = (y * 1024 + x) * 3
+            colors.add(pixels[i : i + 3])
+    if len(colors) < 256 or b"LAYER_GNOME_OK" not in result.stdout:
+        raise RuntimeError(
+            f"GNOME was not confirmed on screen ({len(colors)} sampled colors)"
+        )
+    if digest(path) != expected:
+        raise RuntimeError("The Live ISO changed during boot")
+    print(
+        f"GNOME X11 session and 1024x768 framebuffer OK ({len(colors)} sampled colors)"
+    )
+
+
 def guest_test(runner, path, arch, full, tmp):
     base = digest(path)
     ram = {
@@ -257,19 +452,91 @@ def guest_test(runner, path, arch, full, tmp):
         "x86_64": 384,
         "cirros": 384,
         "cirros-arm64": 384,
+        "ubuntu-amd64": 768,
+        "ubuntu-arm64": 768,
+        "ubuntu-desktop": 2048,
     }.get(arch, 256)
     cmd = [runner, path, "--ram", ram]
     cirros = arch in ("cirros", "cirros-arm64")
-    if cirros:
+    ubuntu = arch in ("ubuntu-amd64", "ubuntu-arm64")
+    desktop = arch == "ubuntu-desktop"
+    if desktop:
+        # The Live medium must be mounted and the real user created. This is
+        # an early-boot gate, not evidence of an interactive GNOME session.
+        menu = run(runner, path, "--list", stdout=subprocess.PIPE).stdout
+        if b"|4|2|ubuntu-desktop|-1|1|/casper/vmlinuz" not in menu:
+            raise RuntimeError("Ubuntu Desktop entry missing: " + repr(menu))
+        cmd += [
+            "--display",
+            "1024x768",
+            "--steps",
+            50000000000,
+            "--expect",
+            "Found label 'Ubuntu 22.04.5 LTS",
+        ]
+        expected = [
+            b"boot=casper live-media=/dev/vda",
+            b"fb0: simpledrmdrmfb",
+            b"eGalax Touchscreen",
+            b"/scripts/casper-bottom",
+            b"Adding live session user",
+        ]
+    elif ubuntu:
+        # Ubuntu Minimal 24.04 keeps vmlinuz on partition 16 and / on 1.
+        # No seed image, network, passwords or desktop are required here.
+        menu = run(runner, path, "--list", stdout=subprocess.PIPE).stdout
+        arch_id = b"4" if arch.endswith("arm64") else b"2"
+        options = [row for row in menu.splitlines() if row.startswith(b"disk-16-")]
+        if not options or b"|4|" + arch_id + b"|split|1|" not in options[0]:
+            raise RuntimeError("Ubuntu kernel/root selection failed: " + repr(menu))
+        cmd += ["--steps", 32000000000, "--delta", tmp / f"{arch}.delta"]
+        expected = [
+            b"root=/dev/vda1",
+            b"console=ttyAMA0" if arch.endswith("arm64") else b"console=ttyS0",
+        ]
+        if full:
+            cmd += ["--expect", "ubuntu login:"]
+            expected += [b"Ubuntu 24.04", b"ubuntu login:"]
+        else:
+            cmd += [
+                "--entry",
+                options[0].split(b"|")[0].decode("ascii"),
+                "--root",
+                1,
+                "--maintenance",
+                "--upon",
+                "# ",
+                "--keys",
+                "uname -m\rcat /etc/os-release\r",
+                "--expect",
+                "UBUNTU_CODENAME=noble",
+            ]
+            expected += [
+                b"aarch64" if arch.endswith("arm64") else b"x86_64",
+                b"UBUNTU_CODENAME=noble",
+            ]
+    elif cirros:
         # Cold boot generates host keys and waits for metadata without a NIC.
         # The work before the login prompt varies significantly between boots.
-        cmd += ["--steps", 36000000000, "--delta", tmp / f"{arch}.delta", "--expect", "cirros login:"]
+        cmd += [
+            "--steps",
+            36000000000,
+            "--delta",
+            tmp / f"{arch}.delta",
+            "--expect",
+            "cirros login:",
+        ]
         expected = [b"cirros login:", b"initramfs loading root"]
         if arch == "cirros-arm64":
             expected.append(b"console=ttyAMA0")
     elif arch in ("debian", "debian-arm64"):
         cmd += ["--steps", 11000000000, "--expect", "English [*]"]
-        expected = [b"DEBIAN_FRONTEND=text", b"Select a language", b"Language:", b"English"]
+        expected = [
+            b"DEBIAN_FRONTEND=text",
+            b"Select a language",
+            b"Language:",
+            b"English",
+        ]
     elif arch == "android9":
         cmd += [
             "--display",
@@ -294,7 +561,14 @@ def guest_test(runner, path, arch, full, tmp):
             b"960,600",
         ]
     elif arch == "dos":
-        cmd += ["--delta", tmp / "dos.delta", "--keys", "1\rn\rver\r", "--steps", 35000000]
+        cmd += [
+            "--delta",
+            tmp / "dos.delta",
+            "--keys",
+            "1\rn\rver\r",
+            "--steps",
+            35000000,
+        ]
         expected = [b"FreeDOS", b"FreeCom"]
     elif full:
         cmd += [
@@ -311,7 +585,12 @@ def guest_test(runner, path, arch, full, tmp):
             "--expect",
             "LayerLiveOK",
         ]
-        expected = [b"Welcome to Alpine Linux", arch.encode(), b"localhost:~#", b"LayerLiveOK"]
+        expected = [
+            b"Welcome to Alpine Linux",
+            arch.encode(),
+            b"localhost:~#",
+            b"LayerLiveOK",
+        ]
         if arch == "aarch64":
             expected += [b"rtc-pl031", b"setting system clock to"]
     else:
@@ -330,7 +609,20 @@ def guest_test(runner, path, arch, full, tmp):
         ]
         expected = [b"Run /bin/sh", arch.encode(), b"LayerBootOK"]
     print(f"Running {path.name} ({arch})", flush=True)
-    result = run(*cmd, stdout=subprocess.PIPE, timeout=1200)
+    result = run(*cmd, stdout=subprocess.PIPE, timeout=2400 if desktop else 1200)
+    if ubuntu and any(
+        problem in result.stdout
+        for problem in (
+            b"I/O error",
+            b"potential data loss",
+            b"Segmentation fault",
+            b"Failed to start",
+            b"[FAILED]",
+            b"emergency mode",
+            b"Kernel panic",
+        )
+    ):
+        raise RuntimeError("Ubuntu startup error: " + repr(result.stdout[-512:]))
     if cirros:
         if b"copying initramfs" not in result.stdout or any(
             part not in result.stdout for part in expected
@@ -339,11 +631,15 @@ def guest_test(runner, path, arch, full, tmp):
         result = run(*cmd, stdout=subprocess.PIPE, timeout=1200)
         if b"copying initramfs" in result.stdout:
             raise RuntimeError("CirrOS failed to preserve the root filesystem")
-    if any(part not in result.stdout for part in expected) or b"Kernel panic" in result.stdout:
+    if (
+        any(part not in result.stdout for part in expected)
+        or b"Kernel panic" in result.stdout
+    ):
         raise RuntimeError("Boot check failed: " + repr(result.stdout[-512:]))
     if base != digest(path):
         raise RuntimeError("The source media changed during the test")
-    print(f"{arch} boot OK. SHA-256 {base}")
+    milestone = "Casper Live mount and user setup" if desktop else "boot"
+    print(f"{arch} {milestone} OK. SHA-256 {base}")
 
 
 def main():
@@ -355,23 +651,51 @@ def main():
     parser.add_argument("--alpine-arm64", type=Path)
     parser.add_argument("--freedos", type=Path)
     parser.add_argument(
-        "--android9", type=Path, help="Android-x86 9.0-r2 x86_64 ISO debug terminal and LFB"
-    )
-    parser.add_argument("--cirros", type=Path, help="Boot and reboot a CirrOS x86-64 0.6.3 QCOW2")
-    parser.add_argument("--cirros-arm64", type=Path, help="Boot and reboot a CirrOS arm64 0.6.3 QCOW2")
-    parser.add_argument(
-        "--debian", type=Path, help="Start the Debian 13 amd64 text installer from mini.iso"
+        "--android9",
+        type=Path,
+        help="Android-x86 9.0-r2 x86_64 ISO debug terminal and LFB",
     )
     parser.add_argument(
-        "--debian-arm64", type=Path, help="Start the Debian 13 arm64 text installer from mini.iso"
+        "--cirros", type=Path, help="Boot and reboot a CirrOS x86-64 0.6.3 QCOW2"
     )
     parser.add_argument(
-        "--full", action="store_true", help="Boot an Alpine virt Live ISO through local login"
+        "--cirros-arm64", type=Path, help="Boot and reboot a CirrOS arm64 0.6.3 QCOW2"
+    )
+    parser.add_argument(
+        "--debian",
+        type=Path,
+        help="Start the Debian 13 amd64 text installer from mini.iso",
+    )
+    parser.add_argument(
+        "--debian-arm64",
+        type=Path,
+        help="Start the Debian 13 arm64 text installer from mini.iso",
+    )
+    parser.add_argument(
+        "--ubuntu-amd64", type=Path, help="Ubuntu 24.04 Minimal amd64 QCOW2"
+    )
+    parser.add_argument(
+        "--ubuntu-arm64", type=Path, help="Ubuntu 24.04 Minimal arm64 QCOW2"
+    )
+    parser.add_argument(
+        "--ubuntu-desktop",
+        type=Path,
+        help="Ubuntu Desktop 22.04.5 amd64 ISO through Live user setup",
+    )
+    parser.add_argument(
+        "--full", action="store_true", help="Boot Alpine and Ubuntu through login"
+    )
+    parser.add_argument(
+        "--gnome",
+        action="store_true",
+        help="Also start the Ubuntu Desktop Live session and verify graphics",
     )
     args = parser.parse_args()
+    if args.gnome and (not args.ubuntu_desktop or args.runner_only):
+        parser.error("--gnome requires --ubuntu-desktop and a boot test")
     BUILD.mkdir(exist_ok=True)
     runner = BUILD / ("layer-run" + EXE)
-    if any(
+    have_runner = any(
         (
             args.runner_only,
             args.alpine32,
@@ -383,8 +707,12 @@ def main():
             args.debian,
             args.debian_arm64,
             args.android9,
+            args.ubuntu_amd64,
+            args.ubuntu_arm64,
+            args.ubuntu_desktop,
         )
-    ):
+    )
+    if have_runner:
         build("tools/runner.cpp", runner, args.sanitize)
         if args.runner_only:
             print(runner)
@@ -396,6 +724,8 @@ def main():
         build("tests/engine.cpp", test, args.sanitize)
         run(test, *invalid, cwd=tmp, timeout=120)
         java_test(tmp)
+        if have_runner:
+            capture_test(runner, tmp)
         for path, arch in (
             (args.freedos, "dos"),
             (args.android9, "android9"),
@@ -406,9 +736,14 @@ def main():
             (args.cirros_arm64, "cirros-arm64"),
             (args.debian, "debian"),
             (args.debian_arm64, "debian-arm64"),
+            (args.ubuntu_amd64, "ubuntu-amd64"),
+            (args.ubuntu_arm64, "ubuntu-arm64"),
+            (args.ubuntu_desktop, "ubuntu-desktop"),
         ):
             if path:
                 guest_test(runner, path.resolve(), arch, args.full, tmp)
+        if args.gnome:
+            desktop_session(runner, args.ubuntu_desktop.resolve(), tmp)
 
 
 if __name__ == "__main__":

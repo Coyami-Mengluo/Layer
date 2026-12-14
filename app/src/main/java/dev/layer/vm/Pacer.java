@@ -26,4 +26,36 @@ final class Pacer {
         next += retired * 1000L / mips;
         return Math.max(0L, next - now);
     }
+
+    /** The counter can start at a saved instruction number on resume. */
+    static final class Meter {
+        private long last = -1, steps;
+        private volatile long active;
+        private volatile int rate = -1;
+
+        boolean due(long ms) {
+            return last < 0 || ms - last >= 1000;
+        }
+
+        void sample(long ms, long count) {
+            if (last >= 0 && ms > last && count >= steps) {
+                active += ms - last;
+                rate = (int) Math.round((count - steps) / (1000.0 * (ms - last)));
+            }
+            last = ms;
+            steps = count;
+        }
+
+        void pause() {
+            last = -1;
+        }
+
+        long seconds() {
+            return active / 1000;
+        }
+
+        int mips() {
+            return rate;
+        }
+    }
 }

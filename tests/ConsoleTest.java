@@ -17,7 +17,120 @@ public final class ConsoleTest {
         return t.cells[(x + y * t.columns) * 2] & 255;
     }
 
+    private static void bootOptions() throws java.io.IOException {
+        String menu = "roots,1,16\n"
+                + "disk-16-4|4|4|split|1|0|/vmlinuz-6.10\n"
+                + "disk-16-3|4|4|split|1|0|/vmlinuz-6.9\n"
+                + "disk-16-8|4|2|split|1|0|/vmlinuz-6.8\n"
+                + "mbr|2|0|generic|-1|0|MBR";
+        BootOptions routes = new BootOptions(menu);
+        BootOptions.Item first = routes.selected("", -1);
+        BootOptions.Draft draft =
+                new BootOptions.Draft(routes, first, false, -1, "root=/dev/vda1 rw rootwait");
+        require(routes.hasLinux() && draft.mode == 0 && draft.id().isEmpty()
+                        && draft.item.name.endsWith("6.10") && first.arch == BootOptions.ARM,
+                "automatic boot defaults");
+        draft.setManual(true);
+        require(draft.group(0).size() == 2 && draft.group(1).size() == 2 && draft.group(2).size() == 2,
+                "filter by boot method, architecture and actual kernel");
+        draft.choose(draft.group(2).get(1), 16);
+        draft.setMode(1);
+        require(draft.args().equals("root=/dev/vda16 ro rootwait init=/bin/sh")
+                        && draft.id().equals("disk-16-3"),
+                "pin nondefault kernel and root");
+        draft.setMode(2);
+        require(draft.custom.equals("root=/dev/vda16 ro rootwait init=/bin/sh"), "copy chosen preset");
+        draft.custom = "root=/dev/vda1 quiet";
+        draft.setMode(0);
+        draft.setMode(2);
+        require(draft.args().equals("root=/dev/vda1 quiet"), "keep edits on switching presets");
+        BootOptions again = new BootOptions(routes.encoded);
+        require(again.selected(draft.id(), draft.root).name.endsWith("6.9"), "exact saved selection");
+        draft.choose(draft.group(0).get(1), -1);
+        require(draft.id().equals("mbr") && draft.args().isEmpty(), "BIOS has no Linux arguments");
+        draft.setManual(false);
+        require(draft.item == first && draft.root == -1 && draft.id().isEmpty(), "restore automatic");
+        BootOptions live = new BootOptions("roots\niso-10-20|4|2|ubuntu-desktop|-1|1|/casper/vmlinuz");
+        BootOptions.Item desktop = live.selected("", -1);
+        require(desktop.desktop() && desktop.live()
+                        && desktop.parameters(-1, false).equals(BootOptions.CASPER)
+                        && desktop.parameters(-1, true).equals(BootOptions.SHELL),
+                "desktop preset");
+        BootOptions.Draft trial = new BootOptions.Draft(live, desktop, false, -1, BootOptions.CASPER);
+        require(!trial.deferSnap && trial.mode == 0 && trial.args().equals(BootOptions.CASPER),
+                "standard Live boot unchanged");
+        trial.deferSnap = true;
+        require(trial.args().contains("systemd.mask=snapd.socket")
+                        && !trial.args().contains("fsck.mode=skip")
+                        && !trial.args().contains("systemd.mask=apparmor.service"),
+                "optional Snap setting keeps normal media and system checks");
+        trial = new BootOptions.Draft(live, desktop, false, -1, trial.args());
+        require(trial.deferSnap && trial.mode == 0, "reopen the Live profile");
+        trial.setMode(2);
+        require(trial.args().equals(BootOptions.NO_SNAP), "copy Live profile into editor");
+        trial.setMode(1);
+        require(trial.args().equals(BootOptions.SHELL), "no Live switches in initrd terminal");
+        trial.setMode(0);
+        trial.deferSnap = false;
+        require(trial.args().equals(BootOptions.CASPER), "restore full trial");
+        for (String key : new String[] {"", "mbr", "disk-16-2", "disk-16-4"}) {
+            try {
+                routes.selected(key, key.equals("disk-16-4") ? 2 : 1);
+                throw new AssertionError("forged boot request accepted " + key);
+            } catch (java.io.IOException expected) {
+            }
+        }
+        for (String invalid : new String[] {"roots", menu + "\n" + menu.split("\n")[1],
+                     menu.replace("roots,1,16", "roots,16"), menu.replace("4|4|split", "4|3|split"),
+                     menu.replace("disk-16-3", "../other"), menu.replace("mbr|2", "mbr|x")}) {
+            try {
+                new BootOptions(invalid);
+                throw new AssertionError("bad boot metadata accepted");
+            } catch (java.io.IOException expected) {
+            }
+        }
+        System.out.println("Boot selection, root and argument tests passed");
+    }
+
+    private static void mediaCheck() throws java.io.IOException {
+        var data = java.nio.file.Files.createTempFile("layer-iso-test", ".bin");
+        String abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        try {
+            java.nio.file.Files.writeString(data, "abc");
+            require(VerifiedMedia.matches(data.toFile(), 3, abc, n -> true), "verified whole file");
+            require(!VerifiedMedia.matches(data.toFile(), 3, abc, n -> false), "cancel check");
+            require(!VerifiedMedia.matches(data.toFile(), 4, abc, n -> true), "truncated ISO");
+            java.nio.file.Files.writeString(data, "abd");
+            require(!VerifiedMedia.matches(data.toFile(), 3, abc, n -> true), "changed final byte");
+            for (String args : new String[] {BootOptions.CASPER, BootOptions.NO_SNAP, "custom"})
+                require(VerifiedMedia.trial(data.toFile(), args, n -> true).equals(args),
+                        "unknown media keep guest check");
+        } finally {
+            java.nio.file.Files.delete(data);
+        }
+    }
+
     public static void main(String[] args) throws java.io.IOException {
+        mediaCheck();
+        bootOptions();
+        String line = "boot=casper live-media=/dev/vda noprompt";
+        require(PasteText.parameters("bad", 0, 3, line).equals(line), "replace selected parameters");
+        require(PasteText.parameters("abc", 2, 1, "x\r\ny").equals("ax yc"), "paste reversed selection");
+        require(PasteText.console("uname -m\r\n").equals("uname -m"), "never send pasted Enter");
+        for (String bad : new String[] {"a\nb", "\033[2J", "a\0b", "中文", "x".repeat(513)}) {
+            try {
+                PasteText.console(bad);
+                throw new AssertionError("unsafe or partially supported paste");
+            } catch (IllegalArgumentException expected) {
+            }
+        }
+        for (String text : new String[] {"123\u202e", "a\0b", "é".repeat(801)}) {
+            try {
+                PasteText.parameters("", 0, 0, text);
+                throw new AssertionError("invalid parameter paste");
+            } catch (IllegalArgumentException expected) {
+            }
+        }
         for (int cols : new int[] {40, 60, 80}) {
             Terminal narrow = new Terminal(cols), copy = new Terminal(cols);
             send(narrow, "X".repeat(cols) + "Y");
@@ -115,6 +228,16 @@ public final class ConsoleTest {
         cap.reset();
         require(cap.remaining(400000000L, 409000000L, 12000) == 0, "slow host");
         require(new Pacer(0).remaining(1, 2, 60000) == 0, "unlimited mode");
+        Pacer.Meter meter = new Pacer.Meter();
+        require(meter.due(500) && meter.mips() == -1, "no throughput estimate before first sample");
+        meter.sample(500, 20_000_000_000L);
+        require(!meter.due(1499) && meter.due(1500), "sample once a second");
+        meter.sample(1500, 20_047_000_000L);
+        require(meter.mips() == 47 && meter.seconds() == 1, "exclude checkpoint history");
+        meter.pause();
+        meter.sample(601500, 20_047_000_000L);
+        meter.sample(603500, 20_087_000_000L);
+        require(meter.mips() == 20 && meter.seconds() == 3, "exclude background and pause");
         System.out.println("Terminal and instruction pacing OK");
     }
 }

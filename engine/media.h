@@ -151,6 +151,11 @@ struct Boot {
     bool longKernel = false, alpine = false, debianInstaller = false, androidX86 = false;
     bool arm64 = false, compressedArm = false;
     int rootPartition = -1;
+    bool separateBoot = false, casper = false, ubuntuDesktop = false;
+    // IDs are generated locally. An incoming selection only indexes the
+    // candidates discovered on this medium, never a path or byte offset.
+    std::string id, title;
+    bool pinned = false;
 
     Target architecture() const {
         return kind != Kernel ? Auto : arm64 ? Aarch64 : longKernel ? Amd64 : I386;
@@ -169,5 +174,19 @@ struct Boot {
     std::string description() const;
 };
 
-Boot inspect(Image& img, unsigned target = Boot::Auto);
+struct BootMenu {
+    static constexpr size_t maxKernels = 24;
+    std::vector<Boot> entries;
+    std::vector<int> roots;
+    Boot rejected;
+    Boot select(unsigned target = Boot::Auto, const std::string& id = {}) const;
+    std::string description() const;
+};
+
+BootMenu scan(Image& img);
+Boot inspect(Image& img, unsigned target = Boot::Auto, const std::string& id = {});
+// Reports only positive identifications. A short prefix never establishes
+// that a complete image is bootable.
+std::string packageIssue(const std::string& path);
+std::string packageIssue(Image& img);
 } // namespace layer

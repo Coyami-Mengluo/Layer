@@ -28,7 +28,7 @@ class LongCpu {
     friend struct DecodeTest;
     friend struct SseOperation;
     Machine& bus;
-    bool androidTiming;
+    u32 userTickMask;
     u32 tickMask = 0;
     u64 q[16]{}, ip = 0, flags = 2, start = 0;
     u64 fs = 0, gs = 0, kgs = 0, gdtr = 0, idtr = 0, tss = 0, ldt = 0;
@@ -212,6 +212,14 @@ class LongCpu {
             PushReg,
             PopReg,
             Literal,
+            BitScan,
+            Indirect,
+            XmmLoad,
+            XmmStore,
+            XmmXor,
+            XmmEqual,
+            XmmMin,
+            XmmMask,
             Nop
         };
 
@@ -234,7 +242,8 @@ class LongCpu {
     void floating(u8 code, Pref& p);
 
   public:
-    LongCpu(Machine& b, u64 entry, u64 params, bool android = false);
+    static constexpr u32 liveTickMask = 15;
+    LongCpu(Machine& b, u64 entry, u64 params, u32 userTickMask = 0);
     void run(unsigned budget);
     std::string status() const;
 };

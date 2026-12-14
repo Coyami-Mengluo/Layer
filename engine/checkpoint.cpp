@@ -140,7 +140,7 @@ class Checkpoint {
     }
 
     void longMode(LongCpu& c) {
-        expect(c.androidTiming);
+        expect(c.userTickMask == 63); // v1/v2 stored a boolean for Android timing
         fields(c.tickMask, c.q, c.ip, c.flags, c.start, c.fs, c.gs, c.kgs, c.gdtr, c.idtr, c.tss, c.ldt);
         fields(c.cs, c.ss, c.ds, c.es, c.fsSel, c.gsSel, c.tr, c.ldtr, c.gdtrLimit, c.idtrLimit);
         fields(c.cr0, c.cr2, c.cr3, c.cr4, c.dr, c.efer, c.star, c.lstar, c.cstar, c.sysmask, c.pat,
@@ -149,7 +149,7 @@ class Checkpoint {
                c.mmActive);
         fields(c.inhibit, c.previousFault, c.previousPage, c.previousRoot, c.previousVector, c.repeats,
                c.compat32);
-        requireState((c.tickMask == 0 || (c.androidTiming && c.tickMask == 63)) && c.inhibit >= 0 &&
+        requireState((c.tickMask == 0 || c.tickMask == c.userTickMask) && c.inhibit >= 0 &&
                      c.inhibit <= 2);
         if (reading)
             c.reset();
