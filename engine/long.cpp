@@ -24,6 +24,9 @@ LongCpu::LongCpu(Machine& b, u64 entry, u64 params, u32 mask)
 
 void LongCpu::reset() {
     codeTag = ~0ULL;
+    entering=true;
+    stamp+=2;
+    if(stamp>=4096){fast.fill({});stamp=2;}
     // A CR3 write can happen on every syscall. Invalidate in O(1), including
     // entries for huge pages, and clear the table once per generation wrap.
     if (!++epoch) {
@@ -33,10 +36,14 @@ void LongCpu::reset() {
     }
 }
 
-u64 LongCpu::loadPhysical(u32 addr, int n) const {
+u64 LongCpu::loadPhysical(u32 addr, int n) {
+    if (addr>bus.ram.size()-n) serialize();
+    if (group && (addr & ~4095u) == LocalApic::base && n == 4)
+        return group->local[core].read(core,addr & 4095,clock());
     if (addr > bus.ram.size() - n)
         return bus.ioRead(addr, n) & mask(n);
     const auto* p = bus.ram.data() + addr;
+    if (gate) return sharedRead(p,n);
     switch (n) {
         case 1:
             return *p;
@@ -52,11 +59,20 @@ u64 LongCpu::loadPhysical(u32 addr, int n) const {
 }
 
 void LongCpu::storePhysical(u32 addr, int n, u64 value) {
+    if (addr>bus.ram.size()-n) serialize();
+    if (group && (addr & ~4095u) == LocalApic::base && n == 4) {
+        unsigned offset = addr & 4095;
+        group->local[core].write(offset,u32(value),clock());
+        if (offset==0x300 && group->local[core].enabled)
+            group->send(core,u32(value));
+        return;
+    }
     if (addr > bus.ram.size() - n) {
         bus.ioWrite(addr, n, value);
         return;
     }
     auto* p = bus.ram.data() + addr;
+    if (gate) return sharedWrite(p,n,value);
     switch (n) {
         case 1:
             *p = u8(value);
@@ -88,7 +104,7 @@ u32 LongCpu::walk(u64 addr, bool write, bool user, bool exec) {
         u64 loc = page + ((addr >> shift) & 511) * 8;
         if (loc > bus.ram.size() - 8)
             fault(0);
-        u64 v = loadPhysical(u32(loc), 8);
+        u64 v = gate ? sharedRead(bus.ram.data()+loc,8) : le64(bus.ram.data()+loc);
         if (!(v & 1))
             fault(0);
         writable = writable && bool(v & 2);
@@ -99,8 +115,17 @@ u32 LongCpu::walk(u64 addr, bool write, bool user, bool exec) {
             ((user && !usr) || (exec && noexec) || (write && !writable && (user || (cr0 & 0x10000)))))
             fault(1);
         u64 touched = v | 32 | (write && leaf ? 64 : 0);
-        if (v != touched)
-            storePhysical(u32(loc), 8, touched);
+        if (v != touched) {
+            if (gate) {
+                auto* entry = reinterpret_cast<u64*>(bus.ram.data()+loc);
+                u64 prior = v;
+                if (!__atomic_compare_exchange_n(entry, &prior, touched, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    // A concurrent page-table edit must never be overwritten.
+                    serialize();
+                    return walk(addr,write,user,exec);
+                }
+            } else storePhysical(u32(loc),8,touched);
+        }
         page = v & 0x000ffffffffff000ULL;
         if (leaf) {
             const u64 offset = (1ULL << shift) - 1;
@@ -116,7 +141,9 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
         return u32(addr);
     bool user = !sys && bool(cs & 3);
     u64 tag = ((addr >> 12) << 3) | (user ? 4 : 0) | (write ? 2 : 0) | (exec ? 1 : 0);
-    auto& t = tlb[(tag ^ (tag >> 12)) & 4095];
+    // Mix the access type into the page number, rather than reserving seven
+    // neighbours of every instruction entry for the other access types.
+    auto& t = tlb[((tag >> 3) ^ (tag >> 15) ^ ((tag & 7) * 607)) & 4095];
     if (t.tag != tag || t.epoch != epoch) {
         u32 phys = walk(addr, write, user, exec);
         t = {tag, phys & ~4095u, epoch};
@@ -138,7 +165,24 @@ u64 LongCpu::fetchSlow(int n, u64 tag) {
     return result;
 }
 
+// Fast data entries never cover MMIO, page boundaries or instruction fetches.
+// The full walk remains authoritative for access, dirty and user/supervisor bits.
+u8* LongCpu::ramPage(u64 addr,bool writing){
+    auto& slot=fast[((addr>>12)&(fastPages-1))+(writing?fastPages:0)];
+    const u64 tag=(addr&~4095ULL)|stamp|unsigned(bool(cs&3));
+    if(slot.match!=tag) [[unlikely]] {
+        u32 pa=translate(addr,writing)&~4095u;
+        if(pa>bus.ram.size()-4096)return nullptr;
+        slot={tag,bus.ram.data()+pa};
+    }
+    return slot.host+(addr&4095);
+}
+
 u64 LongCpu::mem(u64 addr, int n, bool sys, bool exec) {
+    if(!sys && !exec && (cr0&0x80000000) && (addr&4095)+n<=4096){
+        if(auto* p=ramPage(addr,false))
+            return gate?sharedRead(p,n):n==8?le64(p):n==4?le32(p):n==2?le16(p):*p;
+    }
     if ((addr & 4095) + n <= 4096)
         return loadPhysical(translate(addr, false, sys, exec), n);
     u64 v = 0;
@@ -148,6 +192,13 @@ u64 LongCpu::mem(u64 addr, int n, bool sys, bool exec) {
 }
 
 void LongCpu::store(u64 addr, int n, u64 v, bool sys) {
+    if(!sys && (cr0&0x80000000) && (addr&4095)+n<=4096){
+        if(auto* p=ramPage(addr,true)){
+            if(gate)return sharedWrite(p,n,v);
+            if(n==8)put64(p,v);else if(n==4)put32(p,u32(v));else if(n==2)put16(p,u16(v));else *p=u8(v);
+            return;
+        }
+    }
     if ((addr & 4095) + n <= 4096) {
         storePhysical(translate(addr, true, sys), n, v);
         return;
@@ -355,6 +406,7 @@ void LongCpu::strings(u8 op, const Pref& p) {
     u64 count = p.rep ? reg(CX, a) : 1;
     const u64 delta = (flags & DF) ? u64(-n) : u64(n);
     int quota = 256;
+    if (op < 0x70) serialize();
     // Copy or fill only a whole, forward, page-local chunk. The scalar path
     // retains the exact fault boundary for split pages, forward overlap
     // (which replicates earlier bytes), segment overrides and device memory.
@@ -370,7 +422,17 @@ void LongCpu::strings(u8 op, const Pref& p) {
                 if (dst <= bus.ram.size() - bytes &&
                     (!move || src + bytes <= dst || dst + bytes <= src)) {
                     auto* out = bus.ram.data() + dst;
-                    if (move) {
+                    if (gate) {
+                        // Copy in atomic bus words, with a final partial word.
+                        u64 pat = reg(AX,n);
+                        for (int lane=n;lane<8;lane*=2) pat |= pat<<(8*lane);
+                        for(unsigned pos=0;pos<bytes;) {
+                            int k=bytes-pos>=8?8:n;
+                            sharedWrite(out+pos,k,move?sharedRead(bus.ram.data()+src+pos,k):pat);
+                            pos+=k;
+                        }
+                        if(move)putreg(SI,a,i+bytes);
+                    } else if (move) {
                         std::memcpy(out, bus.ram.data() + src, bytes);
                         putreg(SI, a, i + bytes);
                     } else if (n == 1 || !reg(AX, n)) {
@@ -452,14 +514,26 @@ bool LongCpu::cached() {
     if (codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
         return false;
     const u8* p = code + offset;
-    const u64 raw = le64(p);
+    const u64 raw = gate ? sharedRead(p,8) : le64(p);
     auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
-    if (t.bytes != raw || t.compat != compat32) [[unlikely]]
-        t.parse(p, raw, compat32);
+    if (t.bytes != raw || t.compat != compat32 ||
+        (t.length>8 && t.suffix!=(gate?u32(sharedRead(p+8,4)):le32(p+8)))) [[unlikely]] {
+        if (gate) {
+            u8 snapshot[16]{};
+            put64(snapshot,raw);
+            if (offset<=4096-16) put64(snapshot+8,sharedRead(p+8,8));
+            else for (int i=8;i<15;++i)snapshot[i]=u8(sharedRead(p+i,1));
+            t.parse(snapshot,raw,compat32);
+        } else t.parse(p, raw, compat32);
+    }
+    entering=t.kind==Cached::Slow || (t.kind>=Cached::Cond && t.kind<=Cached::Return) || t.kind==Cached::Indirect;
     if (t.kind == Cached::Slow)
         return false;
     rex = t.prefix;
     ip += t.length;
+    // Sample long straight-line runs independently of the heat of their
+    // first block. This also re-enters the translator after an early exit.
+    if((ip&31)<t.length)entering=true;
     const unsigned a = t.a, b = t.b, n = t.width;
     int stack = compat32 ? 4 : 8;
     if (t.kind >= Cached::XmmLoad && t.kind <= Cached::XmmMask && (cr0 & 8))
@@ -472,6 +546,8 @@ bool LongCpu::cached() {
             address += ip;
         if (t.index != 16)
             address += q[t.index] << t.scale;
+        if(t.segment && t.kind!=Cached::Lea)
+            address+=t.segment==0x64?fs:gs;
         return linear(address);
     };
     switch (t.kind) {
@@ -498,10 +574,22 @@ bool LongCpu::cached() {
             flag(CF, carry);
             break;
         }
+        case Cached::IncMem: {
+            bool carry=flags&CF;
+            u64 at=addr();
+            auto v=alu(t.fn,mem(at,n),1,n);
+            store(at,n,v);
+            flag(CF,carry);
+            break;
+        }
+        case Cached::SetIf:
+            if(t.big)putreg(a,1,test(t.fn));
+            else store(addr(),1,test(t.fn));
+            break;
         case Cached::MoveIf: {
             u64 v = t.big ? reg(b, n) : mem(addr(), n);
-            if (test(t.fn))
-                putreg(a, n, v);
+            // A 32-bit CMOV clears the high half even when not taken.
+            putreg(a,n,test(t.fn)?v:reg(a,n));
             break;
         }
         case Cached::TestMem:
@@ -566,7 +654,7 @@ bool LongCpu::cached() {
             putreg(a, stack, pop(stack));
             break;
         case Cached::Literal:
-            putreg(a, n, t.value);
+            putreg(a, n, t.constant());
             break;
         case Cached::Indirect: {
             const u64 target = t.big ? reg(b, stack) : mem(addr(), stack);
@@ -582,6 +670,15 @@ bool LongCpu::cached() {
                 putreg(a, n, t.fn ? 63 - std::countl_zero(v) : std::countr_zero(v));
             break;
         }
+        case Cached::ByteSwap:
+            q[a]=n==8?__builtin_bswap64(q[a]):__builtin_bswap32(u32(q[a]));
+            break;
+        case Cached::Invert:
+            putreg(a,n,~reg(a,n));
+            break;
+        case Cached::Negate:
+            putreg(a,n,alu(5,0,reg(a,n),n));
+            break;
         case Cached::XmmLoad:
             xmm[a] = t.big ? xmm[b] : vread({-1, addr()});
             break;
@@ -652,6 +749,7 @@ void LongCpu::step() {
                 p.rex = 0;
                 continue;
             case 0xf0:
+                serialize();
                 p.rex = 0;
                 continue;
             case 0xf2:
@@ -663,6 +761,10 @@ void LongCpu::step() {
         break;
     }
     rex = p.rex != 0;
+    if (op==0xc4 || op==0xc5) {
+        vex(op,p);
+        return;
+    }
     int w = p.size(), n = op & 1 ? w : 1, stack = p.opsize && !(p.rex & 8) ? 2 : compat32 ? 4 : 8;
     int nearSize = compat32 ? stack : 8;
     int k = (op & 7) | p.B();
@@ -817,6 +919,7 @@ void LongCpu::step() {
             if (op < 0x86)
                 alu(4, read(o, n), reg(j, n), n);
             else if (op < 0x88) {
+                if (o.k<0) serialize();
                 u64 v = read(o, n);
                 write(o, n, reg(j, n));
                 putreg(j, n, v);
@@ -1002,6 +1105,7 @@ void LongCpu::step() {
         case 0xee:
         case 0xef: {
             u16 port = (op & 8) ? u16(q[DX]) : byte();
+            serialize();
             n = std::min(4, n);
             if (op & 2)
                 bus.output(port, u32(reg(AX, n)), n);
@@ -1020,8 +1124,19 @@ void LongCpu::step() {
             ip += disp;
             break;
         }
+        case 0xea: {
+            if (!compat32)
+                throw Fault{6};
+            u64 target=fetch(w);
+            farCode(u16(fetch(2)));
+            ip=target;
+            break;
+        }
         case 0xf4:
-            bus.halted = true;
+            if (group)
+                asleep = true;
+            else
+                bus.halted = true;
             break;
         case 0xf5:
             flags ^= CF;
@@ -1089,6 +1204,10 @@ void LongCpu::step() {
                 if (f == 2)
                     push(ip, nearSize);
                 ip = target;
+            } else if (f == 5 && compat32 && o.k < 0) {
+                auto dest = mem(o.addr,w);
+                farCode(u16(mem(o.addr+w,2)));
+                ip = dest;
             } else if (f == 6)
                 push(read(o, stack), stack);
             else
@@ -1167,7 +1286,10 @@ void LongCpu::interrupt(int number, int code, bool software) {
     flags &= ~u64(RF | TF | NT | VM);
     if (type == 14)
         flags &= ~u64(IF);
-    bus.halted = false;
+    if (group)
+        asleep = false;
+    else
+        bus.halted = false;
     push(oldSs);
     push(oldStack);
     push(oldFlags);
@@ -1178,13 +1300,17 @@ void LongCpu::interrupt(int number, int code, bool software) {
     ip = target;
 }
 
+// This opt-in CPU profile is restricted to the x86_64_virt image. Ordinary
+// PC guests keep their previous feature set and saved state format.
+bool LongCpu::wideVectors() const {return bus.bundled[0]!=nullptr;}
+
 void LongCpu::cpuid() {
-    u32 leaf = q[AX];
+    u32 leaf = q[AX], subleaf = q[CX];
     q[AX] = q[BX] = q[CX] = q[DX] = 0;
-    // A conservative, single-core x86-64 v1 profile.
+    // Offer APIC and the actual CPU topology only for a configured cluster.
     switch (leaf) {
         case 0:
-            q[AX] = 4;
+            q[AX] = group || wideVectors() ? 0x15 : 4;
             q[BX] = 0x756e6547;
             q[DX] = 0x49656e69;
             q[CX] = 0x6c65746e;
@@ -1195,9 +1321,47 @@ void LongCpu::cpuid() {
             // Some older Ubuntu kernels use this to align boot-time slabs.
             q[BX] = (1 << 16) | (8 << 8);
             q[DX] = 0x0781a97f | (1u << 19);
+            if(wideVectors()){
+                // The bundled image has unconditional VEX instructions. Its
+                // kernel must save the YMM component on context switches.
+                // User-mode code generators should target the complete SSE2
+                // baseline, not infer a full AVX implementation from that.
+                q[CX]=(1u<<26)|((cr4 & (1u<<18)) ? (1u<<27) : 0);
+                if(!(cs&3))q[CX]|=1u<<28;
+            }
+            if (group) {
+                q[BX] = (core << 24) | (group->count << 16) | (8 << 8);
+                q[DX] |= (1u<<9) | (1u<<28);
+            }
             break;
         case 2:
             q[AX] = 1;
+            break;
+        case 4:
+            if (group && !subleaf) {
+                q[AX] = 0x123 | ((group->count-1)<<26);
+                q[BX] = (7u<<22)|63;
+                q[CX] = 511;
+            }
+            break;
+        case 0xd:
+            if(wideVectors()){
+                if (subleaf==0){
+                    q[AX]=7;
+                    q[BX]=(xcr0&4)?832:576;
+                    q[CX]=832;
+                } else if(subleaf==2){
+                    q[AX]=256;
+                    q[BX]=576;
+                }
+            }
+            break;
+        case 0x15:
+            if (group) {
+                // Both TSC and LAPIC count 16 cycles per 16x PIT bus tick.
+                q[AX] = q[BX] = 1;
+                q[CX] = 1193182u * 16 * 16;
+            }
             break;
         case 0x80000000:
             q[AX] = 0x80000008;
@@ -1208,7 +1372,7 @@ void LongCpu::cpuid() {
             break;
         case 0x80000002:
             q[AX] = 0x6579614c;
-            q[BX] = 0x38722072;
+            q[BX] = 0x38782072;
             q[CX] = 0x34362d36;
             q[DX] = 0x55504320;
             break;
@@ -1217,6 +1381,8 @@ void LongCpu::cpuid() {
             break;
         case 0x80000008:
             q[AX] = (48 << 8) | 36;
+            if (group)
+                q[CX] = group->count-1;
             break;
     }
 }
@@ -1227,9 +1393,18 @@ void LongCpu::msr(bool write) {
     switch (u32(q[CX])) {
         case 0x10:
             if (write)
-                tscBias = val - bus.ticks * 16;
+                tscBias = val - clock() * 16;
             else
-                val = bus.ticks * 16 + tscBias;
+                val = clock() * 16 + tscBias;
+            break;
+        case 0x1b:
+            serialize();
+            if (!group)
+                val=0;
+            else if (write)
+                group->local[core].enabled=bool(val&0x800);
+            else
+                val=LocalApic::base|(!core?0x100:0)|(group->local[core].enabled?0x800:0);
             break;
         case 0x174:
             ptr = &sysCS;
@@ -1306,6 +1481,8 @@ std::string LongCpu::status() const {
 }
 
 void LongCpu::run(unsigned budget) {
+    enableTranslation();
+    bool fastBlocks=blocks && bus.translateBlocks && !bus.debug;
     for (unsigned i = 0; i < budget && !bus.stopped; i++) {
         u64 savedFlags = flags, savedSp = q[SP];
         start = ip;
@@ -1332,6 +1509,22 @@ void LongCpu::run(unsigned budget) {
                 bus.ticks += 1024;
                 return;
             }
+            if(fastBlocks && entering && !inhibit){
+                if(userTickMask && !tickMask && (cs&3)==3)tickMask=userTickMask;
+                unsigned left=std::min(budget-i,64u-unsigned(bus.steps&63));
+                // A translated block may cross a polling boundary only if
+                // the clock and every input device would have been idle.
+                if(left<24 && left<budget-i && bus.ticks+left<bus.nextTick &&
+                    !bus.slave.pending && bus.rawKeys.empty() && bus.comIn.empty() &&
+                    !bus.pointer.pending() && !(bus.cmos[11]&64))
+                    left=std::min(budget-i,64u);
+                unsigned done=accelerate(left);
+                if(done){
+                    bus.ticks+=((bus.steps&tickMask)+done)/(tickMask+1);
+                    bus.steps+=done;i+=done-1;
+                    continue;
+                }
+            }
             savedFlags = flags;
             savedSp = q[SP];
             start = ip;
@@ -1343,45 +1536,111 @@ void LongCpu::run(unsigned budget) {
             if (userTickMask && !tickMask && (cs & 3) == 3)
                 tickMask = userTickMask;
             bus.ticks += (bus.steps & tickMask) == 0;
-            if (!cached())
+            if (!cached()){
+                entering=true;
                 step();
+            }
             if (compat32)
                 ip = u32(ip);
+            if (repeats && start==previousFault && cr3==previousRoot)
+                repeats=0;
         } catch (Fault f) {
-            ip = start;
-            flags = savedFlags;
-            q[SP] = savedSp;
-            // A single REP may legitimately demand hundreds of new pages.
-            // Only count retries that aren't making progress in this address space.
-            if (start == previousFault && previousVector == f.number && cr3 == previousRoot &&
-                (f.number != 14 || previousPage == cr2))
-                ++repeats;
-            else
-                repeats = 0;
-            previousFault = start;
-            previousVector = f.number;
-            previousPage = cr2;
-            previousRoot = cr3;
-#ifndef __ANDROID__
-            if (bus.debug || (f.number != 14 && repeats < 2))
-                std::fprintf(stderr, "trap %d (%d) after %llu %s\n", f.number, f.code,
-                             (unsigned long long)bus.steps, status().c_str());
-#endif
-            if (repeats > 128) {
-                bus.stopped = true;
-                bus.error = "重复的来宾异常 " + std::to_string(f.number);
-                return;
-            }
-            try {
-                interrupt(f.number, f.code);
-            } catch (...) {
-                bus.error = "未处理的 64 位异常 " + std::to_string(f.number);
-                bus.stopped = true;
-            }
+            fault(f.number,f.code,savedFlags,savedSp);
         } catch (const Error& e) {
-            ip = start;
-            bus.error = e.what();
-            bus.stopped = true;
+            fail(e.what());
+        }
+    }
+}
+
+u64 LongCpu::clock() const { return group ? currentTick : bus.ticks; }
+
+void LongCpu::fail(const std::string& reason) {
+    serialize();
+    ip = start;
+    bus.error=reason;
+    bus.stopped=true;
+}
+
+void LongCpu::fault(int number, int code, u64 savedFlags, u64 savedSp) {
+    ip=start;
+    flags=savedFlags;
+    q[SP]=savedSp;
+    // A single REP may legitimately demand hundreds of new pages.
+    // Only count retries that aren't making progress in this address space.
+    // A successfully retried instruction clears this streak. A user allocator
+    // may remap the same address and legitimately fault on every first write.
+    if (start==previousFault && previousVector==number && cr3==previousRoot &&
+        (number!=14 || previousPage==cr2)) ++repeats;
+    else repeats=0;
+    previousFault=start;previousVector=number;previousPage=cr2;previousRoot=cr3;
+#ifndef __ANDROID__
+    if (bus.debug || (number!=14 && repeats<2))
+        std::fprintf(stderr, "trap %d (%d) after %llu %s\n", number, code,
+                     (unsigned long long)bus.steps, status().c_str());
+#endif
+    if (repeats>128) {
+        fail("重复的来宾异常 "+std::to_string(number));return;
+    }
+    try {
+        interrupt(number,code);
+    } catch (...) {
+        fail("未处理的 64 位异常 "+std::to_string(number));
+    }
+}
+
+void LongCpu::slice(unsigned budget) {
+    enableTranslation();
+    bool fastBlocks=blocks && bus.translateBlocks && !bus.debug;
+    if (delivery>=0) {
+        try {
+            interrupt(delivery);
+        } catch(Fault) {
+            start=ip;
+            fail("本地中断无法投递 "+std::to_string(delivery));
+            return;
+        }
+    }
+    if (reserved) release();
+    while (completed<budget && !asleep && (gate || !bus.stopped)) {
+        if (gate && (!(completed&15) || (fastBlocks && entering)) && gate->load(std::memory_order_relaxed)>=busRequest)
+            checkpoint();
+        if(fastBlocks && entering && !inhibit){
+            if(userTickMask && !tickMask && (cs&3)==3)tickMask=userTickMask;
+            unsigned left=budget-completed;
+            unsigned done=accelerate(left);
+            if(done){
+                currentTick+=((retired&tickMask)+done)/(tickMask+1);
+                completed+=done;retired+=done;
+                continue;
+            }
+        }
+        u64 oldFlags=flags, oldSp=q[SP];
+        start=ip;
+        if(inhibit)--inhibit;
+        if(bus.debug)
+            std::fprintf(stderr,"cpu%u %llu %s\n",core,(unsigned long long)retired,status().c_str());
+        ++completed;++retired;
+        if (userTickMask && !tickMask && (cs&3)==3)
+            tickMask=userTickMask;
+        currentTick+=(retired & tickMask)==0;
+        try {
+            if (!cached()){
+                entering=true;
+                step();
+            }
+            if (compat32)
+                ip=u32(ip);
+            if (repeats && start==previousFault && cr3==previousRoot)
+                repeats=0;
+        } catch(Fault f){
+            fault(f.number,f.code,oldFlags,oldSp);
+        } catch(const Error& e) {
+            fail(e.what());
+        }
+        if (reserved) {
+            bool stop=bus.stopped;
+            release();
+            if (stop) break;
         }
     }
 }

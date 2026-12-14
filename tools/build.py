@@ -1,6 +1,7 @@
 """Build an offline Java + C++ Android application with the stock SDK, NDK and JDK."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import platform
@@ -85,40 +86,43 @@ def engine(ndk, abi):
     dst = BUILD / abi / "liblayer.so"
     dst.parent.mkdir(exist_ok=True)
     sources = sorted((ROOT / "engine").glob("*.cpp")) + [APP / "cpp/bridge.cpp"]
-    if not dst.exists() or any(
-        p.stat().st_mtime_ns > dst.stat().st_mtime_ns
-        for p in sources
-        + list((ROOT / "engine").glob("*.h"))
-        + [Path(__file__), ndk / "source.properties"]
-    ):
-        run(
-            compiler,
-            "--target=" + TARGETS[abi] + "-linux-android29",
-            "-std=c++20",
-            "-O3",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fPIC",
-            "-fvisibility=hidden",
-            "-fstack-protector-strong",
-            "-D_FORTIFY_SOURCE=2",
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-fno-ident",
-            "-Iengine",
-            "-shared",
-            "-static-libstdc++",
-            *sources,
-            "-Wl,-z,max-page-size=16384",
-            "-Wl,-z,relro,-z,now",
-            "-Wl,--gc-sections",
-            "-Wl,-soname,liblayer.so",
-            "-Wl,--no-undefined",
-            "-Wl,-s",
-            "-o",
-            dst,
-        )
+    # Each translation unit is compiled to ThinLTO bitcode. Invalidate on
+    # toolchain or header changes, including checkouts with older mtimes.
+    prefix=hashlib.sha256()
+    for path in [Path(__file__),ndk/"source.properties",*sorted((ROOT/"engine").glob("*.h"))]:
+        prefix.update(path.name.encode())
+        prefix.update(hashlib.sha256(path.read_bytes()).digest())
+    common = [compiler, "--target="+TARGETS[abi]+"-linux-android29","-O3","-flto=thin"]
+    cache=dst.parent/"objects"
+    cache.mkdir(exist_ok=True)
+    def compile_unit(source):
+        obj=cache/(source.name+".o")
+        tag=cache/(source.name+".sha256")
+        fingerprint=prefix.copy()
+        fingerprint.update(source.read_bytes())
+        key=fingerprint.hexdigest()
+        if not obj.is_file() or not tag.is_file() or tag.read_text("ascii")!=key:
+            partial=cache/(source.name+".tmp")
+            run(*common, "-std=c++20","-Wall","-Wextra","-Werror","-fPIC",
+                "-fvisibility=hidden","-fstack-protector-strong","-D_FORTIFY_SOURCE=2",
+                "-ffunction-sections","-fdata-sections","-fno-ident","-Iengine",
+                "-c",source,"-o",partial)
+            partial.replace(obj)
+            tag.write_text(key,"ascii")
+        return obj, key
+
+    with ThreadPoolExecutor(max_workers=min(6,os.cpu_count() or 1)) as pool:
+        units=list(pool.map(compile_unit,sources))
+    stamp=dst.with_suffix(".sha256")
+    key=hashlib.sha256("".join(key for _,key in units).encode()).hexdigest()
+    if not dst.is_file() or not stamp.is_file() or stamp.read_text("ascii")!=key:
+        partial=dst.with_suffix(".tmp")
+        run(*common, "-shared","-static-libstdc++",*(o for o,_ in units),
+            "-ldl","-landroid","-Wl,-z,max-page-size=16384","-Wl,-z,relro,-z,now",
+            "-Wl,--gc-sections","-Wl,-soname,liblayer.so","-Wl,--no-undefined","-Wl,-s",
+            "-o",partial)
+        partial.replace(dst)
+        stamp.write_text(key,"ascii")
     return dst
 
 

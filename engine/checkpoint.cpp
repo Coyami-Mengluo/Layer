@@ -149,10 +149,90 @@ class Checkpoint {
                c.mmActive);
         fields(c.inhibit, c.previousFault, c.previousPage, c.previousRoot, c.previousVector, c.repeats,
                c.compat32);
+        if(c.wideVectors()){
+            fields(c.xcr0,c.ymmHigh);
+            requireState(c.xcr0==1 || c.xcr0==3 || c.xcr0==7);
+        }
         requireState((c.tickMask == 0 || c.tickMask == c.userTickMask) && c.inhibit >= 0 &&
                      c.inhibit <= 2);
         if (reading)
             c.reset();
+    }
+
+    void clusterState(CpuCluster& g) {
+        // Guests are stopped at a dispatch boundary. Host thread state and
+        // cached translations are never serialised.
+        expect(g.count);
+        requireState(!g.gate.load());
+        // Small clusters retain the original v5 layout, including unused
+        // padding for four APICs. g.count is configuration-checked above.
+        const unsigned slots=g.count<=4 ? 4 : maxCores;
+        bytes(g.state.data(),slots);
+        bytes(g.vector.data(),slots);
+        fields(g.accounted,g.parallelSteps,g.selected);
+        requireState(g.state[0]==2 && g.selected<g.count && g.parallelSteps<=g.accounted);
+        for(unsigned i=0;i<g.count;++i) {
+            auto& c=*g.cores[i];
+            auto& a=g.local[i];
+            requireState(g.state[i]<=3 && !c.gate && !c.reserved);
+            if(i)longMode(c);
+            fields(c.asleep,c.retired);
+            fields(a.pending,a.service,a.priority,a.logical,a.format,a.spurious,
+                   a.command,a.target,a.lvt,a.initial,a.divide,a.deadline,a.enabled);
+            requireState(a.priority<=255 && !(a.divide&~11u) &&
+                         (!(a.pending[0]&65535)) && !(a.service[0]&65535));
+            if(reading){
+                c.currentTick=g.vm.ticks;
+                c.completed=0;
+                c.delivery=-1;
+            }
+        }
+    }
+
+    void graphics(VirtGpu& g, u64 mem){
+        if(g.renderer())throw Error("实验性 3D 暂不支持休眠");
+        fields(g.bar,g.command,g.line,g.isr,g.status,g.deviceBank,g.driverBank,g.accepted,g.select);
+        requireState(!(g.bar&4095) && g.line<16);
+        for(auto& q:g.rings){
+            fields(q.desc,q.available,q.used,q.size,q.read,q.written,q.enabled);
+            requireState(q.size && q.size<=g.slots && !(q.size&(q.size-1)));
+        }
+        fields(g.selected,g.cursor,g.cursorX,g.cursorY,g.hotX,g.hotY,g.region.x,g.region.y,
+                g.region.w,g.region.h,g.submitted,g.frames,g.rejected);
+        u32 count=u32(g.objects.size());
+        field(count);
+        requireState(count<=g.resourceLimit);
+        if(reading)g.objects.clear();
+        auto item=g.objects.begin();
+        unsigned allocated=0;
+        for(u32 i=0;i<count;++i){
+            u32 id=reading?0:item->first;
+            field(id);
+            requireState(id && (!reading || !g.objects.contains(id)));
+            auto& obj=reading?g.objects[id]:(item++)->second;
+            fields(obj.format,obj.w,obj.h);
+            requireState(obj.w && obj.h && obj.w<=4096 && obj.h<=4096 && g.validFormat(obj.format));
+            unsigned size=obj.w*obj.h*4;
+            requireState(size<=g.byteLimit-allocated);
+            allocated+=size;
+            if(reading)obj.pixels.resize(size);
+            requireState(obj.pixels.size()==size);
+            bytes(obj.pixels.data(),size);
+            u32 pieces=u32(obj.pages.size());
+            field(pieces);
+            requireState(pieces<=g.scatterLimit);
+            if(reading)obj.pages.resize(pieces);
+            u64 total=0;
+            for(auto& page:obj.pages){
+                fields(page.address,page.length);
+                total+=page.length;
+                requireState(page.length && page.address<=mem && page.length<=mem-page.address && total<=g.byteLimit);
+            }
+        }
+        g.allocated=allocated;
+        requireState(!g.selected || (g.objects.contains(g.selected) && g.objects.at(g.selected).fits(g.region)));
+        requireState(!g.cursor || (g.objects.contains(g.cursor) && g.objects.at(g.cursor).w==64 &&
+                                   g.objects.at(g.cursor).h==64 && g.hotX<64 && g.hotY<64));
     }
 
     void armState(Arm64& c) {
@@ -207,7 +287,8 @@ class Checkpoint {
                ata.status, ata.command, ata.control, ata.data, ata.pos, ata.left, ata.lba);
         requireState(ata.pos <= 512 && ata.left <= 256);
         field(v.blocks.address);
-        for (auto& drive : v.blocks.devices) {
+        for (unsigned i=0; i<(v.bundled[0]?6u:2u); ++i) {
+            auto& drive=v.blocks.devices[i];
             expect(bool(drive.disk));
             expect(drive.ro);
             fields(drive.command, drive.bar, drive.features, drive.pfn, drive.queue, drive.last,
@@ -242,11 +323,19 @@ class Checkpoint {
         // File starts with "LYRS", followed by a little-endian version.
         expect(u32(0x5352594c));
         // ARM v3 stores the CPU and keyboard. v4 adds the real-time clock.
-        // x86 continues to write v2. Never restore into a different CPU.
-        u32 version = v.arm ? 4 : 2;
+        // Keep the old single-core x86 layout. v5 adds a topology record.
+        bool extended=v.cluster || v.bundled[0] || v.blocks.gpu.present();
+        u32 version = extended ? 5 : v.arm ? 4 : 2;
         field(version);
-        if (v.arm ? (version != 3 && version != 4) : (version != 1 && version != 2))
+        if (extended ? version!=5 : v.arm ? (version != 3 && version != 4) : (version != 1 && version != 2))
             throw Error("休眠版本不兼容");
+        if (extended) {
+            expect(bool(v.cluster));
+            expect(bool(v.bundled[0]));
+            expect(v.blocks.gpu.present());
+            for(const auto& disk:v.bundled)
+                expect(disk ? disk->size() : 0ULL);
+        }
         requireState(identity.size() == 32);
         for (u8 b : identity)
             expect(b);
@@ -276,6 +365,10 @@ class Checkpoint {
         requireState(v.inhibit >= 0 && v.inhibit <= 2);
         if (v.longCpu)
             longMode(*v.longCpu);
+        if (v.cluster)
+            clusterState(*v.cluster);
+        if (v.blocks.gpu.present())
+            graphics(v.blocks.gpu,v.ram.size());
         devices(v);
         if (version >= 2)
             inputState(v.blocks.tablet);
@@ -306,8 +399,7 @@ class Checkpoint {
             v.resetTranslations();
             v.idleTicks = 0;
             if (v.display.active() && v.display.written) {
-                v.display.first = 0;
-                v.display.end = v.display.w * v.display.h * 4;
+                v.display.damage(0,0,v.display.w,v.display.h);
             }
         } else {
             file.sync();

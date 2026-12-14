@@ -1,4 +1,7 @@
 #include "vm.h"
+#ifdef LAYER_WHP
+#include "whp.h"
+#endif
 #include <chrono>
 #include <cstdio>
 #include <iostream>
@@ -35,19 +38,42 @@ int main(int argc, char** argv) {
                          "[--initrd FILE] [--delta FILE] [--blank FILE] [--disk] [--upon TEXT] [--expect "
                          "TEXT] [--display WIDTHxHEIGHT] [--bits 32|64] [--arch x86|x86_64|arm64] "
                          "[--list] [--entry ID] [--root N] [--maintenance] "
-                         "[--sample INTERVAL] [--capture FILE.ppm]\n";
+                         "[--cores 1..8] [--jit|--interpret] [--gpu|--gpu3d] [--sample INTERVAL] [--capture FILE.ppm] "
+#ifdef LAYER_WHP
+                         "[--whp SECONDS] "
+#endif
+                         "\n";
             return 2;
         }
         u64 limit = 50000000, trace = UINT64_MAX, sample = 0;
-        unsigned mb = 128, width = 0, height = 0, arch = Boot::Auto;
+        unsigned mb = 128, width = 0, height = 0, arch = Boot::Auto, cores = 1;
         std::string cmd, changes, blank, initrd, expect, stream, entry, screenshot;
         int root = -1;
-        bool list = false, maintenance = false;
+        bool list = false, maintenance = false,gpu=false,gpu3d=false,jit=true;
+#ifdef LAYER_WHP
+        unsigned seconds=0;
+        bool instructionOptions=false;
+#endif
         std::vector<std::string> upon, keys;
         size_t sent = 0;
         bool fromHard = false, custom = false;
         for (int i = 2; i < argc; i++) {
             std::string opt = argv[i];
+#ifdef LAYER_WHP
+            if(opt=="--whp"){
+                if(++i>=argc)throw Error("--whp expects a duration in seconds");
+                std::string raw=argv[i];
+                if(raw.empty() || raw.size()>5 || raw.find_first_not_of("0123456789")!=std::string::npos ||
+                   (seconds=unsigned(std::stoul(raw)))<1 || seconds>86400)
+                    throw Error("WHP duration must be 1..86400 seconds");
+                continue;
+            }
+            instructionOptions|=opt=="--steps" || opt=="--trace" || opt=="--sample" ||
+                                opt=="--jit" || opt=="--interpret";
+#endif
+            if(opt=="--gpu"){gpu=true;continue;}
+            if(opt=="--gpu3d"){gpu=gpu3d=true;continue;}
+            if(opt=="--jit" || opt=="--interpret"){jit=opt=="--jit";continue;}
             if (opt == "--list") {
                 list = true;
                 continue;
@@ -72,6 +98,11 @@ int main(int argc, char** argv) {
                     value.find_first_not_of("0123456789") != std::string::npos)
                     throw Error("Invalid partition number");
                 root = std::stoi(value);
+            } else if (opt == "--cores") {
+                std::string value(argv[i]);
+                if (value.size()!=1 || value[0]<'1' || value[0]>'0'+int(maxCores))
+                    throw Error("Expected --cores 1..8");
+                cores = unsigned(value[0] - '0');
             } else if (opt == "--ram") {
                 auto amount = std::stoull(argv[i]);
                 if (amount > Memory::maxMiB)
@@ -135,6 +166,10 @@ int main(int argc, char** argv) {
             throw Error("Pair each --upon with a --keys argument");
         if (!screenshot.empty() && (!width || list))
             throw Error("--capture requires --display and a booted machine");
+#ifdef LAYER_WHP
+        if(seconds && (instructionOptions || cores!=1 || list || fromHard || (width&&!gpu)))
+            throw Error("--whp requires one x86-64 core, no instruction options, and --gpu for a screen");
+#endif
         Image image(argv[1]);
         auto menu = scan(image);
         if (list) {
@@ -169,16 +204,42 @@ int main(int argc, char** argv) {
         Machine vm(mb);
         if (width)
             vm.display.configure(width, height);
+        vm.setCores(cores);
+        if(gpu && (!width || b.kind!=Boot::Kernel || b.arm64 || fromHard))
+            throw Error("--gpu requires x86 Linux with --display");
+        vm.virtioGpu=gpu;
+        vm.graphics3D=gpu3d;
+#ifdef LAYER_WHP
+        std::unique_ptr<WinCpu> hardware;
+        if(seconds){
+            if(!b.longKernel || b.arm64)throw Error("--whp requires an x86-64 Linux entry");
+            jit=false;
+            if(cmd.find("tsc_early_khz=")==std::string::npos)cmd=WinCpu::timerArgument()+cmd;
+        }
+#endif
+        vm.translateBlocks=jit;
         vm.boot(image, disk, b, writable.get(), fromHard, cmd, rd.get());
+#ifdef LAYER_WHP
+        if(seconds)hardware=std::make_unique<WinCpu>(vm);
+#endif
         if (!keys.empty() && upon.empty())
             vm.type(keys.front());
         auto t = std::chrono::steady_clock::now();
         u64 last = 0, next = sample;
         while (!vm.stopped && !vm.waiting && vm.steps < limit) {
-            vm.setDebug(vm.steps >= trace);
-            u64 stop = vm.steps < trace ? std::min(trace, limit) : limit;
-            vm.run(unsigned(std::min<u64>(250000, stop - vm.steps)));
+#ifdef LAYER_WHP
+            if(hardware){
+                if(std::chrono::steady_clock::now()-t>=std::chrono::seconds(seconds))break;
+                hardware->run(std::chrono::milliseconds(4));
+            }else
+#endif
+            {
+                vm.setDebug(vm.steps >= trace);
+                u64 stop = vm.steps < trace ? std::min(trace, limit) : limit;
+                vm.run(unsigned(std::min<u64>(250000, stop - vm.steps)));
+            }
             if (sample && vm.steps >= next) {
+                if(gpu)std::cerr<<"virtio-gpu requests="<<vm.gpu().requests()<<" updates="<<vm.gpu().frameCount()<<" errors="<<vm.gpu().errors()<<"\n";
                 std::cerr << "sample " << vm.steps << " ticks=" << vm.ticks << " " << vm.status() << "\n";
                 next += sample;
             }
@@ -207,6 +268,16 @@ int main(int argc, char** argv) {
         }
         if (!screenshot.empty())
             capture(vm.display, screenshot);
+        if (jit && b.longKernel) {
+            const auto stats=vm.translationStats();
+            std::cerr<<"jit instructions="<<stats.instructions<<" blocks="<<stats.compiled
+                     <<" partial="<<stats.misses<<" unavailable="<<stats.unavailable<<"\n";
+        }
+        if(gpu)std::cerr<<"virtio-gpu requests="<<vm.gpu().requests()<<" updates="<<vm.gpu().frameCount()<<" errors="<<vm.gpu().errors()<<"\n";
+        if(auto* r=vm.gpu().renderer()){
+            auto s=r->stats();
+            std::cerr<<"Layer 3D "<<r->device()<<" batches="<<s.batches<<" draws="<<s.draws<<" vertices="<<s.vertices<<" errors="<<s.errors<<" "<<r->message()<<"\n";
+        }
         if (!vm.linuxBoot)
             std::cout << "\n" << vm.screen();
         bool matched = sent == upon.size() && !expect.empty() && stream.find(expect) != std::string::npos;
@@ -215,11 +286,21 @@ int main(int argc, char** argv) {
                       : vm.waiting        ? "INPUT"
                       : vm.stopped        ? "STOP"
                       : vm.halted         ? "HALT"
-                                          : "LIMIT")
-                  << " steps=" << vm.steps << " time="
+                                          : "LIMIT");
+#ifdef LAYER_WHP
+        if(hardware)
+            std::cerr<<" WHP exits="<<hardware->exits()<<" irq="<<hardware->interrupts()
+                     <<" rip=0x"<<std::hex<<hardware->position()<<std::dec;
+        else
+#endif
+            std::cerr<<" steps="<<vm.steps;
+        std::cerr << " time="
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count() << "s "
-                  << vm.error << "\n"
-                  << vm.status() << "\n";
+                  << vm.error << "\n";
+#ifdef LAYER_WHP
+        if(!hardware)
+#endif
+            std::cerr<<vm.status()<<"\n";
         return vm.error.empty() && sent == upon.size() && (expect.empty() || matched) ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

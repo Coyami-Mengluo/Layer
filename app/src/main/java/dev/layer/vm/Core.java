@@ -9,7 +9,7 @@ final class Core {
     static native void checkPrefix(String file) throws IOException;
     static native String inspect(String file) throws IOException;
     static native long open(String dir, int ram, boolean bootDisk, boolean externalInitrd, String command,
-            int width, int height, boolean screenFirst, int target, String entry) throws IOException;
+            int width, int height, boolean screenFirst, int target, String entry, int cores, int gpu,boolean translate) throws IOException;
     static native void close(long handle);
     static native void sync(long handle) throws IOException;
     static native void save(long handle, String path, byte[] identity, byte[] console, long allowance)
@@ -22,6 +22,14 @@ final class Core {
     static native void contact(long handle, int event) throws IOException;
     static native byte[] frame(long handle);
     static native int video(long handle, int[] pixels, boolean refresh);
+    static native long stage(long handle,java.nio.ByteBuffer pixels,boolean refresh);
+    static native boolean window(long handle,android.view.Surface surface) throws IOException;
+    static native int publish(long handle,java.nio.ByteBuffer pointer,boolean refresh) throws IOException;
+    static native long readbacks(long handle);
+    static native int online(long handle);
+    static native long translated(long handle);
+    static native long draws(long handle);
+    static native long graphicsErrors(long handle);
     static native long count(long handle);
 
     private Core() {}

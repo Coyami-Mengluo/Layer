@@ -1,0 +1,151 @@
+#include "vm.h"
+
+namespace layer {
+namespace {
+// The backing allocation is page aligned. During a concurrent slice all
+// overlapping RAM accesses, including instruction fetch and page-table walks,
+// use the same aligned 64-bit atomic objects. Single-core execution and
+// devices outside a slice retain their ordinary byte-addressable view.
+const u64* alignedWord(const u8* p) {
+    return reinterpret_cast<const u64*>(reinterpret_cast<uintptr_t>(p)&~uintptr_t(7));
+}
+
+inline void relax(unsigned& n) {
+    if (++n>80) {
+        std::this_thread::yield();
+        n=0;
+    } else {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+}
+} // namespace
+
+void LongCpu::sharedWrite(u8* p,int n,u64 v) {
+    auto* word=const_cast<u64*>(alignedWord(p));
+    unsigned offset=unsigned(reinterpret_cast<uintptr_t>(p)&7);
+    if (!offset && n==8) {
+        __atomic_store_n(word,v,__ATOMIC_RELEASE);
+        return;
+    }
+    for(;;) {
+        int take=std::min(n,8-int(offset));
+        u64 change=mask(take)<<(offset*8);
+        u64 bits=(v<<(offset*8))&change;
+        u64 old=__atomic_load_n(word,__ATOMIC_RELAXED);
+        while(!__atomic_compare_exchange_n(word,&old,(old&~change)|bits,true,
+                    __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
+        n-=take;
+        if(!n) break;
+        ++word;offset=0;v>>=take*8;
+    }
+}
+
+// Bits 0..7 mark running CPUs. Each request removes its own bit and adds
+// busRequest, so concurrent requesters cannot wait for one another's bit.
+// Once all running CPUs are parked, only the holder of bit 8 may touch the
+// bus. LOCK, memory XCHG, DMA, MMIO and port accesses use the same protocol.
+void LongCpu::reserve() {
+    const u32 bit=1u<<core;
+    gate->fetch_add(busRequest-bit);
+    unsigned n=0;
+    for(;;) {
+        u32 value=gate->load();
+        if(!(value&(busRequest-1)) && gate->compare_exchange_weak(value,value+busOwner))break;
+        relax(n);
+    }
+    reserved=true;
+}
+
+void LongCpu::release() {
+    reserved=false;
+    gate->fetch_sub(busRequest+busOwner-(1u<<core));
+}
+
+void LongCpu::checkpoint() {
+    const u32 bit=1u<<core;
+    gate->fetch_sub(bit);
+    unsigned n=0;
+    for(;;) {
+        u32 value=gate->load();
+        if(value<busRequest && gate->compare_exchange_weak(value,value+bit))return;
+        relax(n);
+    }
+}
+
+void CpuCluster::work(unsigned id,unsigned instructions) noexcept {
+    LongCpu& c=*cores[id];
+    c.gate=&gate;
+    try {
+        c.slice(instructions);
+    } catch (...) {
+        lanes[id].error=std::current_exception();
+    }
+    if (c.reserved)c.release();
+    c.gate=nullptr;
+    gate.fetch_sub(1u<<id);
+}
+
+void CpuCluster::worker(unsigned id) {
+    auto& command=lanes[id].order;
+    for(;;){
+        unsigned n=command.load(std::memory_order_acquire);
+        if(!n) {
+            command.wait(0,std::memory_order_acquire);
+            continue;
+        }
+        if(n==~0u)return;
+        work(id,n);
+        command.store(0,std::memory_order_release);
+        command.notify_one();
+    }
+}
+
+CpuCluster::~CpuCluster() {
+    for(auto& l:lanes) {
+        if(l.thread.joinable()){
+            l.order.store(~0u,std::memory_order_release);
+            l.order.notify_one();
+            l.thread.join();
+        }
+    }
+}
+
+void CpuCluster::dispatch(const std::array<unsigned,maxCores>& active, unsigned n,unsigned instructions) {
+    if(!n)return;
+    if(n==1) {
+        cores[active[0]]->slice(instructions);
+        return;
+    }
+    // Do all potentially throwing thread creation before publishing work.
+    u32 bits=0;
+    for(unsigned i=0;i<n;++i){
+        const unsigned id=active[i];
+        bits|=1u<<id;
+        if(i && !lanes[id].thread.joinable())
+            lanes[id].thread=std::thread(&CpuCluster::worker,this,id);
+    }
+    gate.store(bits);
+    for(unsigned i=1;i<n;++i){
+        auto& order=lanes[active[i]].order;
+        order.store(instructions,std::memory_order_release);
+        order.notify_one();
+    }
+    work(active[0],instructions);
+    for(unsigned i=1;i<n;++i){
+        auto& order=lanes[active[i]].order;
+        unsigned pending=order.load(std::memory_order_acquire);
+        while(pending){
+            order.wait(pending,std::memory_order_acquire);
+            pending=order.load(std::memory_order_acquire);
+        }
+    }
+    for(unsigned i=0;i<n;++i){
+        auto& error=lanes[active[i]].error;
+        if(error)std::rethrow_exception(error);
+    }
+}
+} // namespace layer

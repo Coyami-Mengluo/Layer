@@ -1,4 +1,5 @@
 #include "vm.h"
+#include <bit>
 #include <cmath>
 
 namespace layer {
@@ -250,6 +251,108 @@ void LongCpu::vector(u8 op, Pref& p) {
         tags = 255;
         fsw &= ~0x3800;
     }
+}
+
+void LongCpu::vex(u8 escape,Pref& p){
+    if (!wideVectors() || p.rex || p.rep || p.opsize || compat32) throw Fault{6};
+    const bool brief=escape==0xc5;
+    const u8 lead=byte(),ctrl=brief?lead:byte();
+    const int map=brief?1:lead&31, pp=ctrl&3;
+    const int src=(u8(~ctrl)>>3)&15;
+    const bool wide=ctrl&4;
+    p.rex=((u8(~lead)>>5)&(brief?4:7))|(!brief && (ctrl&128)?8:0);
+    const int n=p.size();
+    rex=true;
+    u8 op=byte();
+    if(map==2 && op==0xf2 && !pp && !wide) { // ANDN
+        u8 m=byte();
+        auto value=~reg(src,n)&read(decode(m,p),n);
+        putreg(p.reg(m),n,value);
+        flags&=~mathFlags;
+        flag(ZF,!value);
+        flag(SF,(value>>(n*8-1))&1);
+        return;
+    }
+    if(map==3 && op==0xf0 && pp==3 && !wide && !src){ // RORX
+        u8 m=byte();
+        auto value=read(decode(m,p,1),n);
+        int shift=byte();
+        putreg(p.reg(m),n,n==8?std::rotr(value,shift):std::rotr(u32(value),shift));
+        return;
+    }
+    if(!(cr4&(1u<<18)) || (xcr0&6)!=6 || (cr0&4))throw Fault{6};
+    if(cr0&8)throw Fault{7};
+    if(map==1 && op==0x77 && !pp && !src){
+        for(auto& v:ymmHigh)v={};
+        if(wide)for(auto& v:xmm)v={};
+        return;
+    }
+    const bool shift=map==1 && op>=0x71 && op<=0x73;
+    const bool immediate=map==3 || shift || (map==1 && op==0x70);
+    u8 m=byte();
+    int dst=p.reg(m);
+    Arg o=decode(m,p,immediate);
+    const u8 imm=immediate?byte():0;
+    auto high=[&](){return o.k>=0?ymmHigh[o.k]:vread({-1,o.addr+16});};
+    auto put=[&](Xmm lo,Xmm hi,bool both){
+        if(o.k>=0){
+            xmm[o.k]=lo;
+            ymmHigh[o.k]=both?hi:Xmm{};
+        } else {
+            if((o.addr&4095)>4096u-(both?32u:16u))translate(o.addr+(both?31:15),true);
+            vwrite(o,lo);
+            if(both)vwrite({-1,o.addr+16},hi);
+        }
+    };
+    if(map==1 && !src && (((op==0x6f || op==0x7f) && (pp==1 || pp==2)) ||
+        ((op==0x10 || op==0x11 || op==0x28 || op==0x29) && pp<=1))){
+        if(o.k<0 && ((op==0x6f || op==0x7f)?pp==1:op>=0x28) && (o.addr&(wide?31:15)))
+            throw Fault{13,0};
+        if(op==0x7f || op==0x11 || op==0x29)put(xmm[dst],ymmHigh[dst],wide);
+        else {
+            auto lo=vread(o);
+            auto hi=wide?high():Xmm{};
+            xmm[dst]=lo;ymmHigh[dst]=hi;
+        }
+        return;
+    }
+    if(map==3 && pp==1 && wide && (op==0x38 || op==0x18)){
+        auto lane=vread(o);
+        xmm[dst]=imm&1?xmm[src]:lane;
+        ymmHigh[dst]=imm&1?lane:ymmHigh[src];
+        return;
+    }
+    if(map==3 && pp==1 && wide && (op==0x39 || op==0x19) && !src){
+        put(imm&1?ymmHigh[dst]:xmm[dst],{},false);
+        return;
+    }
+    if(map==1 && pp==1 && !wide && !src && (op==0x6e || op==0x7e)){
+        if(op==0x6e){
+            Xmm word{};
+            word.put<u64>(0,read(o,n));xmm[dst]=word;ymmHigh[dst]={};
+        }else write(o,n,xmm[dst].get<u64>());
+        return;
+    }
+    // Reuse the legacy lane operations without aliasing the architectural
+    // destination. A page fault on the second lane must restart both.
+    bool packed=pp==1 && ((map==2 && op==0) || (map==3 && op==0x0f));
+    bool binary=map==1 && ((pp==1 && ((op>=0x60 && op<=0x6d) ||
+        (op>=0x70 && op<=0x76) || op==0xd4 || op==0xdb || op==0xdf ||
+        op==0xeb || op==0xef || (op>=0xf8 && op<=0xfe))) ||
+        (pp<=1 && op>=0x54 && op<=0x57));
+    if(!packed && !binary)throw Fault{6};
+    auto lane=[&](Xmm a,Xmm b){
+        Xmm pair[]={a,b};
+        SseOperation s{bus,this,pair,1,0,0,n,false,false,pp==1,false,flags,mxcsr};
+        if(packed)s.packed(map==2?0x38:0x3a,op,imm);
+        else s.execute(op,m,imm);
+        return pair[shift?1:0];
+    };
+    if(shift)dst=src;
+    Xmm lo=lane(xmm[src],vread(o));
+    Xmm hi=wide?lane(ymmHigh[src],high()):Xmm{};
+    xmm[dst]=lo;
+    ymmHigh[dst]=hi;
 }
 
 void SseOperation::immediateOp(u8 op, u8 imm) {

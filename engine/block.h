@@ -1,10 +1,11 @@
 #pragma once
 #include "media.h"
+#include "gpu.h"
 #include "virt_input.h"
 #include <span>
 
 namespace layer {
-// Two block devices. The x86 PCI and ARM MMIO transports share the same
+// Two normal drives or a six-volume x86 bundle. PCI and ARM MMIO share the
 // bounded request decoder. No guest descriptor contains a host address.
 class BlockBus {
     friend class Checkpoint;
@@ -13,6 +14,7 @@ class BlockBus {
 
     struct Device {
         Disk* disk = nullptr;
+        const char* serial = nullptr;
         u16 command = 1;
         u32 bar = 0, features = 0, pfn = 0;
         u16 queue = 0, last = 0, used = 0;
@@ -28,13 +30,15 @@ class BlockBus {
         u32 request(u8* table, u16 index, std::span<u8> ram, u64 origin, unsigned limit);
     };
 
-    Device devices[2]{};
+    Device devices[6]{};
     u32 address = 0;
     Device* selected();
 
   public:
     VirtInput tablet;
+    VirtGpu gpu;
     void attach(Disk* source, Disk* target, bool writableSource = false);
+    void attach(const std::array<std::unique_ptr<Disk>,6>& volumes);
     bool input(u16 port, int width, u32& data);
     bool output(u16 port, int width, u32 data, int& irq, std::span<u8> ram);
 };

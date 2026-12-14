@@ -97,6 +97,9 @@ class Image {
 // Imported media always use read-only Image plus optional copy-on-write.
 // Only a new app-owned blank file can use the sparse raw path.
 class Disk {
+    Disk* parent = nullptr;
+    u64 origin = 0, length = 0;
+    bool writeWindow = false;
     Image* base = nullptr;
     File* raw = nullptr;
     std::unique_ptr<File> delta;
@@ -105,6 +108,7 @@ class Disk {
 
   public:
     explicit Disk(Image& img, const std::string& changes = "");
+    Disk(Disk& container,u64 offset,u64 bytes,bool writable);
 
     struct PrivateBlank {
         File& file;
@@ -112,9 +116,9 @@ class Disk {
 
     explicit Disk(PrivateBlank blank);
 
-    bool writable() const { return raw || bool(delta); }
+    bool writable() const { return parent ? writeWindow : raw || bool(delta); }
 
-    u64 size() const { return raw ? raw->size : base->size(); }
+    u64 size() const { return parent ? length : raw ? raw->size : base->size(); }
 
     void read(u64 at, void* dst, size_t n);
     void write(u64 at, const void* src, size_t n);
@@ -152,6 +156,8 @@ struct Boot {
     bool arm64 = false, compressedArm = false;
     int rootPartition = -1;
     bool separateBoot = false, casper = false, ubuntuDesktop = false;
+    bool openHarmony = false;
+    std::array<Region,6> volumes{};
     // IDs are generated locally. An incoming selection only indexes the
     // candidates discovered on this medium, never a path or byte offset.
     std::string id, title;
@@ -184,6 +190,7 @@ struct BootMenu {
 };
 
 BootMenu scan(Image& img);
+bool openHarmonyTar(Image& img,Boot& boot);
 Boot inspect(Image& img, unsigned target = Boot::Auto, const std::string& id = {});
 // Reports only positive identifications. A short prefix never establishes
 // that a complete image is bootable.

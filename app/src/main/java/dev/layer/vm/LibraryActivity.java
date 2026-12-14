@@ -129,6 +129,25 @@ public final class LibraryActivity extends Ui {
     private void launch(Guest vm) {
         if (app.busy)
             return;
+        if (vm.gpuMode()==2 && !app.supports3d()) {
+            toast("3D 需要 OpenGL ES 3.0，请改用 VirtIO 2D");
+            return;
+        }
+        // Keep an exact CPU count alongside the policy. A suspended VM must
+        // always resume with the same APIC IDs, even on a different cpuset.
+        if (vm.autoCores && vm.canTranslate() && !vm.sleeping()) {
+            int previous=vm.cores;
+            vm.cores=app.cpuPlan().recommend(vm.current,vm.ram);
+            if (vm.cores!=previous) {
+                try {
+                    vm.save();
+                } catch (IOException e) {
+                    vm.cores=previous;
+                    toast(LayerApp.message(e));
+                    return;
+                }
+            }
+        }
         remember(vm);
         startActivity(new Intent(this, ConsoleActivity.class).putExtra("guest", vm.id));
     }
@@ -514,7 +533,7 @@ public final class LibraryActivity extends Ui {
                         + "暂不支持 Windows 和手机固件。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.7.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.8.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);
@@ -531,7 +550,7 @@ public final class LibraryActivity extends Ui {
                 -> f.isFile() && !f.getName().startsWith(".")
                         && f.getName()
                                 .toLowerCase(Locale.ROOT)
-                                .matches("(.+\\.(img|iso|qcow2?|raw|ima|flp|bin|vhd|disk|zip|tgz|gz)|image|"
+                                .matches("(.+\\.(img|iso|qcow2?|raw|ima|flp|bin|vhd|disk|zip|tar|tgz|gz)|image|"
                                          + "bzimage|vmlinuz.*)"));
         if (entries == null || entries.length == 0) {
             add(inner, body("将镜像放入以下目录，再点刷新。"), MATCH, WRAP);
@@ -688,10 +707,83 @@ public final class LibraryActivity extends Ui {
         }), MATCH, 48);
     }
 
+    private final class CoreSelector {
+        final CpuPlan plan=app.cpuPlan();
+        final BootEditor editor;
+        final EditText memory;
+        final TextView info=label("",12,450,MIST), value=center("",16,600,PAPER);
+        final TextView minus=center("−",22,500,PAPER),plus=center("+",21,500,PAPER);
+        final TextView auto=center("自动",14,600,MIST);
+        boolean automatic;
+        int count;
+
+        CoreSelector(BootEditor editor, EditText memory, Guest vm) {
+            this.editor=editor;
+            this.memory=memory;
+            count=vm.cores;
+            automatic=vm.autoCores;
+            LinearLayout box=editor.cpuOptions;
+            gap(box,12);
+            LinearLayout row=row();
+            add(box,row,MATCH,54);
+            LinearLayout summary=col();
+            stretch(row,summary,0,WRAP);
+            add(summary,label("处理器",16,600,PAPER),MATCH,WRAP);
+            gap(summary,3);
+            add(summary,info,MATCH,WRAP);
+            add(row,auto,52,44);
+            gap(row,6);
+            LinearLayout step=row();
+            step.setBackground(fill(0x58050919,14));
+            add(row,step,136,44);
+            add(step,minus,44,MATCH);
+            stretch(step,value,0,MATCH);
+            add(step,plus,44,MATCH);
+            click(minus,"减少核心",()->change(-1));
+            click(plus,"增加核心",()->change(1));
+            click(auto,"自动分配核心",()->{
+                automatic=!automatic;
+                refresh();
+            });
+            editor.updateCores=this::refresh;
+            memory.addTextChangedListener(new android.text.TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int a,int b,int c){}
+                public void onTextChanged(CharSequence s,int a,int b,int c){}
+                public void afterTextChanged(android.text.Editable e){refresh();}
+            });
+            refresh();
+        }
+
+        void change(int delta) {
+            if (!CpuPlan.valid(count+delta))return;
+            automatic=false;
+            count+=delta;
+            refresh();
+        }
+
+        void refresh() {
+            int ram=0;
+            try {ram=Integer.parseInt(memory.getText().toString());}
+            catch (NumberFormatException ignored) {}
+            if(automatic)count=plan.recommend(editor.draft.item,ram);
+            auto.setSelected(automatic);
+            auto.setTextColor(automatic?INK:MIST);
+            auto.setBackground(fill(automatic?0xffc9e4ff:0x20d2e7ff,14));
+            info.setText(count>plan.available?"超出可用核心":"可用 "+plan.available+" 核");
+            value.setText(count+" 核");
+            minus.setEnabled(count>1);
+            plus.setEnabled(count<CpuPlan.MAX);
+            minus.setAlpha(minus.isEnabled()?1f:.35f);
+            plus.setAlpha(plus.isEnabled()?1f:.35f);
+        }
+    }
+
     private final class BootEditor {
         final BootOptions.Draft draft;
         final LinearLayout panel = col(), choices = col(), custom = col();
         final LinearLayout diskOptions = col(), linuxOptions = col();
+        final LinearLayout cpuOptions=col(),gpuOptions=col();
+        Runnable updateCores;
         final EditText params;
         boolean fromDisk;
 
@@ -802,7 +894,10 @@ public final class LibraryActivity extends Ui {
             panel.removeAllViews();
             choices.removeAllViews();
             BootOptions.Item item = draft.item;
-            diskOptions.setVisibility(item.kind != Guest.HARD ? View.VISIBLE : View.GONE);
+            diskOptions.setVisibility(item.kind != Guest.HARD && !item.harmony() ? View.VISIBLE : View.GONE);
+            cpuOptions.setVisibility(!fromDisk && item.multiCore()?View.VISIBLE:View.GONE);
+            if (updateCores!=null)updateCores.run();
+            gpuOptions.setVisibility(!fromDisk && item.virtioGpu() && !item.harmony()?View.VISIBLE:View.GONE);
             linuxOptions.setVisibility(!fromDisk && item.linux() ? View.VISIBLE : View.GONE);
             if (fromDisk) {
                 gap(panel, 10);
@@ -846,10 +941,12 @@ public final class LibraryActivity extends Ui {
             if (!item.linux())
                 return;
             caption(panel,
-                    item.desktop()           ? "Ubuntu Desktop · 实验"
+                    item.harmony()? "OpenHarmony · 实验"
+                    : item.desktop()           ? "Ubuntu Desktop · 实验"
                             : item.android() ? "Android-x86 启动参数"
                                              : "内核参数");
-            String[] modes = item.android() ? new String[] {"调试终端", "实验启动", "自定义"}
+            String[] modes = item.harmony()?new String[]{"正常启动","启动日志","自定义"}
+                    :item.android() ? new String[] {"调试终端", "实验启动", "自定义"}
                     : item.live()
                     ? new String[] {"试用系统", "快速终端", "自定义"}
                     : new String[] {"正常启动", item.maintenance() ? "维护终端" : "快速终端", "自定义"};
@@ -911,7 +1008,7 @@ public final class LibraryActivity extends Ui {
             add(inner, labMode, MATCH, WRAP);
         }
         int[] presets = g.lab()                                      ? new int[] {64, 128, 256, 512}
-                : g.current != null&& g.current.desktop()            ? new int[] {1536, 2048, 2560, 3072}
+                : g.current != null&& (g.current.desktop()||g.harmony()) ? new int[] {1536, 2048, 2560, 3072}
                 : g.current != null&& g.current.type.equals("split") ? new int[] {512, 768, 1024, 2048}
                 : (g.debianInstaller || g.androidX86)                ? new int[] {768, 1024, 1536, 2048}
                 : linuxAvailable && (g.architectures & (Guest.ARM64 | Guest.AMD64)) != 0
@@ -938,6 +1035,17 @@ public final class LibraryActivity extends Ui {
                     });
         }
         final boolean[] fullscreen = {g.fullScreen}, external = {g.externalInitrd};
+        final CoreSelector cores;
+        final boolean[] gl={g.gl};
+        final boolean can3d=app.supports3d();
+        final int[] virtualGpu={g.gpu3d && can3d?2:g.virtioGpu?1:0};
+        final boolean[] translate={g.translate};
+        if(linuxAvailable){
+            add(inner,editor.cpuOptions,MATCH,WRAP);
+            cores=new CoreSelector(editor,memory,g);
+            caption(editor.cpuOptions,"执行方式");
+            options(editor.cpuOptions,new String[]{"动态翻译","解释执行"},translate[0]?0:1,i->translate[0]=i==0);
+        } else cores=null;
         EditText disk;
         if (editor != null && (g.canTarget() || linuxAvailable) && !g.installedDisk()) {
             add(inner, editor.diskOptions, MATCH, WRAP);
@@ -967,7 +1075,7 @@ public final class LibraryActivity extends Ui {
                     advanced.requestRectangleOnScreen(r);
                 });
         });
-        EditText speed = number(advanced, "CPU 限速", "单核，0 为不限速", g.maxMips, "MIPS", null);
+        EditText speed = number(advanced, "CPU 限速", "总计，0 为不限速", g.maxMips, "MIPS", null);
         final int[] scale = {g.idleScale};
         caption(advanced, "启动显示");
         options(advanced, new String[] {"标准", "全屏"}, fullscreen[0] ? 1 : 0,
@@ -995,12 +1103,25 @@ public final class LibraryActivity extends Ui {
                 output[0] = i;
                 resolution.setVisibility(i == Guest.SERIAL ? View.GONE : View.VISIBLE);
             });
+            add(resolution,editor.gpuOptions,MATCH,WRAP);
+            caption(editor.gpuOptions,"虚拟显卡");
+            TextView warning=body(can3d?"仅支持部分 3D 指令，暂不支持休眠":"3D 需要 OpenGL ES 3.0");
+            warning.setVisibility(!can3d||virtualGpu[0]==2?View.VISIBLE:View.GONE);
+            String[] modes=can3d ? new String[]{"标准","VirtIO 2D","3D 实验"}:new String[]{"标准","VirtIO 2D"};
+            options(editor.gpuOptions,modes,virtualGpu[0],i->{
+                virtualGpu[0]=i;
+                warning.setVisibility(!can3d||i==2?View.VISIBLE:View.GONE);
+            });
+            add(editor.gpuOptions,warning,MATCH,WRAP);
+            caption(resolution,g.harmony()?"画面显示  ·  VirtIO 2D":"画面显示");
+            options(resolution,new String[]{"OpenGL ES","兼容"},gl[0]?0:1,i->gl[0]=i==0);
             displayWidth = number(resolution, "屏幕宽度", "320–1920", g.screenWidth, "px", null);
             displayHeight = number(resolution, "屏幕高度", "200–1920", g.screenHeight, "px", null);
             gap(resolution, 8);
             LinearLayout sizes = row();
             add(resolution, sizes, MATCH, 37);
-            int[][] presetsPx = g.androidX86 ? new int[][] {{640, 480}, {800, 600}, {1024, 768}}
+            int[][] presetsPx = g.harmony()? new int[][]{{540,960},{720,1280},{1280,720}}
+                    : g.androidX86 ? new int[][] {{640, 480}, {800, 600}, {1024, 768}}
                                              : new int[][] {{800, 600}, {1024, 768}, {1280, 720}};
             for (int[] size : presetsPx) {
                 if (sizes.getChildCount() > 0)
@@ -1034,7 +1155,7 @@ public final class LibraryActivity extends Ui {
                 boolean settings = linux && !editor.fromDisk;
                 int minimum = (g.lab() ? lab64[0] : linux) ? 64 : 4;
                 int mb = valueOf(memory, "内存", minimum, Guest.MAX_MEMORY);
-                int size = disk != null && editor.draft.item.kind != Guest.HARD
+                int size = disk != null && editor.draft.item.kind != Guest.HARD && !editor.draft.item.harmony()
                         ? valueOf(disk, "硬盘", 0, Guest.MAX_DISK)
                         : g.blank;
                 int mips = valueOf(speed, "CPU 限速", 0, Guest.MAX_MIPS);
@@ -1049,6 +1170,10 @@ public final class LibraryActivity extends Ui {
                 String original = g.name, previousParams = g.params;
                 int oldOutput = g.output, oldW = g.screenWidth, oldH = g.screenHeight;
                 int oldColumns = g.columns;
+                int oldCores=g.cores;
+                boolean oldAuto=g.autoCores;
+                boolean oldGl=g.gl,oldGpu=g.virtioGpu,old3d=g.gpu3d;
+                boolean oldTranslation=g.translate;
                 int oldRam = g.ram, oldSize = g.blank, oldSpeed = g.maxMips;
                 int oldScale = g.idleScale, oldBits = g.bits;
                 boolean oldBoot = g.fromDisk, oldFull = g.fullScreen, oldExternal = g.externalInitrd;
@@ -1071,6 +1196,14 @@ public final class LibraryActivity extends Ui {
                 g.idleScale = scale[0];
                 g.output = output[0];
                 g.columns = columns[0];
+                if (cores!=null) {
+                    g.cores=cores.count;
+                    g.autoCores=cores.automatic;
+                }
+                g.translate=translate[0];
+                g.gl=gl[0];
+                g.virtioGpu=virtualGpu[0]!=0||g.harmony();
+                g.gpu3d=virtualGpu[0]==2&&!g.harmony();
                 g.screenWidth = newW;
                 g.screenHeight = newH;
                 g.fullScreen = fullscreen[0];
@@ -1097,6 +1230,12 @@ public final class LibraryActivity extends Ui {
                     g.idleScale = oldScale;
                     g.output = oldOutput;
                     g.columns = oldColumns;
+                    g.cores=oldCores;
+                    g.autoCores=oldAuto;
+                    g.translate=oldTranslation;
+                    g.gl=oldGl;
+                    g.virtioGpu=oldGpu;
+                    g.gpu3d=old3d;
                     g.screenWidth = oldW;
                     g.screenHeight = oldH;
                     g.fullScreen = oldFull;
@@ -1111,7 +1250,7 @@ public final class LibraryActivity extends Ui {
                 return false;
             }
         };
-        if (linuxAvailable && !fresh) {
+        if (linuxAvailable && !fresh && !g.harmony()) {
             gap(linuxPanel, 10);
             String action = g.hasInitrd() ? "保存并更换 initrd…" : "保存并添加 initrd…";
             add(linuxPanel, button(null, action, false, () -> {

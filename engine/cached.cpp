@@ -2,9 +2,9 @@
 
 namespace layer {
 // Called with at least 15 available bytes on one translated page. This
-// bounded parser reads at most one mandatory prefix, one REX, one opcode
-// pair, ModR/M, SIB, one displacement and one immediate. Only cache lengths
-// up to 8 bytes. The general interpreter handles other encodings.
+// bounded parser reads at most one segment, one mandatory prefix, one REX,
+// one opcode pair, ModR/M, SIB, one displacement and one immediate. The
+// optional second tag word covers long TLS references and MOVABS.
 void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
     *this = Cached{};
     bytes = raw;
@@ -16,6 +16,10 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
         kind = Nop;
         length = 4;
         return;
+    }
+    if(!compat && (op==0x64 || op==0x65 || op==0x3e)){
+        if(op!=0x3e)segment=op;
+        op=*p++;
     }
     u8 mandatory = 0;
     if (op == 0x66 || op == 0xf2 || op == 0xf3) {
@@ -61,11 +65,16 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
         kind = Return;
     } else if (op == 0x90 && !k) {
         kind = Nop;
-    } else if ((op & 0xf0) == 0xb0 && (!(op & 8) || pref.size() == 4)) {
+    } else if ((op & 0xf0) == 0xb0) {
         a = k;
-        width = (op & 8) ? 4 : 1;
+        width = (op & 8) ? pref.size() : 1;
         value = (op & 8) ? dword() : *p++;
+        if(width==8){disp=dword();big=8;}
         kind = Literal;
+    } else if (op==0x0f && !mandatory && (*p & 0xf8)==0xc8){
+        kind=ByteSwap;
+        a=(*p++ & 7) | pref.B();
+        width=pref.size();
     } else if (op == 0x0f && (*p & 0xf0) == 0x80) {
         fn = *p++ & 15;
         value = dword();
@@ -98,7 +107,11 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
             if (mod == 2)
                 disp = dword();
         }
-        if (op == 0xff && (fn == 2 || fn == 4)) {
+        if ((op==0xff || op==0xfe) && fn<2 && !mandatory){
+            kind=mod==3?IncDec:IncMem;
+            a=b;
+            fn=fn?5:0;
+        }else if (op == 0xff && (fn == 2 || fn == 4)) {
             kind = Indirect;
             big = mod == 3;
         } else if (op == 0x0f && (mandatory == 0x66 || mandatory == 0xf3) &&
@@ -141,6 +154,12 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
             fn = (ext & 8) | (mod == 3);
         } else if (op == 0x0f && ext == 0x1f) {
             kind = Nop;
+        } else if (op == 0x0f && (ext & 0xf0) == 0x90) {
+            kind = SetIf;
+            width=1;
+            fn=ext&15;
+            big=mod==3;
+            a=b;
         } else if (op == 0x0f && (ext & 0xf0) == 0x40) {
             kind = MoveIf;
             fn = ext & 15;
@@ -164,6 +183,10 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
             value = op == 0x81 ? dword() : i8(*p++);
         } else if (op == 0x84 || op == 0x85) {
             kind = mod == 3 ? Test : TestMem;
+        } else if ((op==0xf6 || op==0xf7) && mod==3 && (fn==2 || fn==3)){
+            kind=fn==2?Invert:Negate;
+            a=b;
+            fn=5;
         } else if ((op == 0xf6 || op == 0xf7) && fn == 0) {
             kind = mod == 3 ? TestBits : TestBitsMem;
             a = b;
@@ -179,8 +202,8 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32) {
         }
     }
     length = u8(p - ptr);
-    if (length > 8)
-        kind = Slow;
+    if(length>12)kind=Slow;
+    else if(length>8)suffix=le32(ptr+8);
 }
 
 } // namespace layer

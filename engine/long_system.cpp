@@ -19,8 +19,7 @@ void LongCpu::extended(Pref& p) {
     if (op >= 0x40 && op <= 0x4f) {
         u8 m = byte();
         u64 val = read(decode(m, p), n);
-        if (test(op))
-            putreg(p.reg(m), n, val);
+        putreg(p.reg(m),n,test(op)?val:reg(p.reg(m),n));
         return;
     }
     if (op >= 0xc8 && op <= 0xcf) {
@@ -49,12 +48,26 @@ void LongCpu::extended(Pref& p) {
         }
         case 0x01: {
             u8 m = byte();
+            if (m==0xd0 || m==0xd1) {
+                if (!wideVectors() || !(cr4&(1u<<18))) throw Fault{6};
+                if (u32(q[CX])) throw Fault{13,0};
+                if(m==0xd0){
+                    q[AX]=xcr0;
+                    q[DX]=0;
+                } else {
+                    u64 value=(q[DX]<<32)|u32(q[AX]);
+                    if((cs&3) || !(value&1) || (value&~7ULL) || (value&6)==4)
+                        throw Fault{13,0};
+                    xcr0=value;
+                }
+                break;
+            }
             if (m == 0xf8) {
                 std::swap(gs, kgs);
                 break;
             }
             if (m == 0xf9) {
-                u64 t = bus.ticks * 16 + tscBias;
+                u64 t = clock() * 16 + tscBias;
                 q[AX] = u32(t);
                 q[DX] = u32(t >> 32);
                 q[CX] = u32(tscAux);
@@ -185,7 +198,7 @@ void LongCpu::extended(Pref& p) {
             msr(op == 0x30);
             break;
         case 0x31: {
-            u64 t = bus.ticks * 16 + tscBias;
+            u64 t = clock() * 16 + tscBias;
             q[AX] = u32(t);
             q[DX] = u32(t >> 32);
             break;
@@ -285,6 +298,8 @@ void LongCpu::extended(Pref& p) {
                 mxcsr = read(o, 4);
             else if (f == 3)
                 write(o, 4, mxcsr);
+            else if (f==4 || f==5)
+                xstate(o.addr, f==5);
             else if (f == 7)
                 // CLFLUSH checks the addressed page. This single CPU has
                 // coherent guest memory and no separate data-cache copy.

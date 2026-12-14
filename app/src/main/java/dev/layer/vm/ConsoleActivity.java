@@ -11,6 +11,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private Guest guest;
     private ConsoleView display;
+    private GpuScreen gpu;
+    private volatile int online=1;
+    private volatile long translated;
+    private volatile long draws,graphicsErrors,readbacks;
     private final ArrayBlockingQueue<Integer> input = new ArrayBlockingQueue<>(1024);
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Pacer.Meter meter = new Pacer.Meter();
@@ -50,6 +54,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         canvas.setBackgroundColor(0xff03060d);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         display = new ConsoleView(this, this, guest.lab64);
+        if(guest.gl && guest.hasDisplay())
+            gpu=new GpuScreen(this,guest.screenWidth,guest.screenHeight,guest.gpuMode()==2);
         serialInput = guest.direct();
         restoring = guest.sleeping();
         screenRequested = guest.hasDisplay()
@@ -66,6 +72,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     @Override
     protected void onResume() {
         super.onResume();
+        if(gpu!=null)gpu.onResume();
         foreground = true;
     }
 
@@ -74,6 +81,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         if (display != null)
             display.cancelContact();
         foreground = false;
+        if(gpu!=null)gpu.onPause();
         super.onPause();
     }
 
@@ -102,6 +110,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         layoutPanel();
         if (display.getParent() != null)
             ((ViewGroup) display.getParent()).removeView(display);
+        if(gpu!=null && gpu.getParent()!=null)
+            ((ViewGroup)gpu.getParent()).removeView(gpu);
         content.removeAllViews();
         LinearLayout main = col();
         content.addView(main, at(MATCH, MATCH, Gravity.CENTER));
@@ -123,6 +133,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         }
         FrameLayout screen = new FrameLayout(this);
         stretch(main, screen, MATCH, 0);
+        if(gpu!=null)screen.addView(gpu,at(MATCH,MATCH,Gravity.CENTER));
         screen.addView(display, at(MATCH, MATCH, Gravity.CENTER));
         if (!ready && !ended) {
             loading = box(LinearLayout.VERTICAL, Gravity.CENTER);
@@ -295,16 +306,29 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         add(header, circle("close", "返回", this::closePanel), 40, 40);
         gap(inner, 4);
         add(inner,
-                label(guest.arch() + "   ·   " + guest.ram + " MiB"
+                label(guest.arch() + (guest.runningCores()>1?"   ·   "+online+"/"+guest.runningCores()+" 核":"") + "   ·   " + guest.ram + " MiB"
                                 + (guest.maxMips > 0 ? "   ·   ≤ " + guest.maxMips + " MIPS" : ""),
                         13, 500, MIST),
                 MATCH, WRAP);
+        if(guest.hasDisplay()){
+            gap(inner,5);
+            String draw=gpu!=null && gpu.available()?(gpu.device()==null?"OpenGL ES 初始化中":"OpenGL ES"):"兼容显示";
+            String card=guest.gpuMode()==2?"VirtIO 3D":guest.useVirtioGpu()?"VirtIO 2D":"帧缓冲";
+            if(gpu!=null && gpu.direct())draw="GPU 直连   ·   "+gpu.fps()+" 帧/秒";
+            add(inner,label(card+"   ·   "+draw,13,500,MIST),MATCH,WRAP);
+            if(guest.gpuMode()==2 && ready) {
+                gap(inner,5);
+                String faults=graphicsErrors>0?"   ·   "+graphicsErrors+" 次请求失败":"";
+                add(inner,label("绘制 "+draws+"   ·   回读 "+readbacks+faults,13,500,MIST),MATCH,WRAP);
+            }
+        }
         if (ready && meter.mips() >= 0) {
             long t = meter.seconds();
             gap(inner, 5);
             String duration =
                     String.format(java.util.Locale.ROOT, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
-            add(inner, label("本次运行 " + duration + "   ·   " + meter.mips() + " MIPS", 13, 500, MIST),
+            String backend=!guest.canTranslate()?"":!guest.translate || translated<0?"   ·   解释执行":translated>0?"   ·   动态翻译":"";
+            add(inner, label("本次运行 " + duration + "   ·   " + meter.mips() + " MIPS"+backend, 13, 500, MIST),
                     MATCH, WRAP);
         }
         gap(inner, 20);
@@ -322,7 +346,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 closePanel();
             }), MATCH, 48);
         }
-        if (ready) {
+        if (ready && guest.gpuMode()!=2) {
             gap(inner, 9);
             add(inner, button(null, "休眠并退出", false, this::hibernate), MATCH, 48);
         }
@@ -426,8 +450,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             }
             handle = Core.open(guest.bootFolder().getPath(), guest.ram, guest.fromDisk,
                     !guest.fromDisk && guest.externalInitrd, args, w, h, guest.output == Guest.SCREEN,
-                    guest.target(), guest.entry);
-            int[] video = w > 0 ? new int[w * h] : null;
+                    guest.target(), guest.entry,guest.runningCores(),guest.gpuMode(),guest.canTranslate() && guest.translate);
+            int[] video = null;
+            boolean lastGl=false;
             boolean seenScreen = false;
             serialInput = Core.display(handle) == 1;
             Pacer pacer = new Pacer(guest.maxMips);
@@ -473,10 +498,18 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
                 int result = Core.run(handle, batch, guest.idleScale);
                 int source = Core.display(handle);
-                boolean showVideo = source == 1 && video != null && screenRequested;
+                boolean showVideo = source == 1 && w>0 && screenRequested;
                 long now = SystemClock.uptimeMillis();
-                if (meter.due(now))
+                if (meter.due(now)){
                     meter.sample(now, Core.count(handle));
+                    online=Core.online(handle);
+                    translated=Core.translated(handle);
+                    if(guest.gpuMode()==2) {
+                        draws=Core.draws(handle);
+                        readbacks=Core.readbacks(handle);
+                        graphicsErrors=Core.graphicsErrors(handle);
+                    }
+                }
                 if (!posted.get() && (now >= next || result >= 2)) {
                     next = now + (source == 2 || showVideo ? 16 : 32);
                     byte[] data = Core.frame(handle);
@@ -488,21 +521,32 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     }
                     // Keep the terminal alive even while showing graphics. A kernel
                     // without an LFB driver still has its original serial console.
-                    int rows = showVideo ? Core.video(handle, video, seenScreen && lastMode != 3) : 0;
+                    boolean refresh=seenScreen && lastMode!=3;
+                    boolean gl=showVideo && gpu!=null && gpu.available();
+                    int changed=gl?gpu.stage(handle,refresh,result>=2):0;
+                    if(showVideo && (!gl || changed<0)){
+                        gl=false;
+                        if(video==null)video=new int[w*h];
+                        changed=Core.video(handle,video,refresh||lastGl);
+                    }
+                    final int rows=changed;
+                    final int[] bitmap=video;
+                    final GpuScreen surface=gl?gpu:null;
                     if (rows != 0)
                         seenScreen = true;
                     int mode = showVideo && seenScreen ? 3 : source;
                     int pointerMode = mode == 3 ? Core.pointer(handle) : Touch.NONE;
-                    if (mode == 3 ? rows != 0 || lastPointer != pointerMode
+                    if (mode == 3 ? (rows != 0 && (!gl || lastMode!=3 || lastGl!=gl)) || lastPointer != pointerMode
                                   : data != null || (mode == 1 && (lastMode == 3 || lastMode == -2))) {
                         lastMode = mode;
+                        lastGl=gl;
                         lastPointer = pointerMode;
                         byte[] frame = mode == 1 ? serial.copy() : data;
                         posted.set(true);
                         ui.post(() -> {
                             if (!quit) {
                                 if (mode == 3 && rows != 0)
-                                    display.video(video, w, h, rows);
+                                    display.video(bitmap, w, h, rows, surface);
                                 else if (mode != 3)
                                     display.render(mode, frame);
                                 if (screenShown != (mode == 3) || pointerMode != pointer) {

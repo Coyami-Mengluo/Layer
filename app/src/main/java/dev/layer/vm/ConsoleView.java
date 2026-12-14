@@ -20,6 +20,7 @@ final class ConsoleView extends View {
     private final Paint bg = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Bitmap raster = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888);
     private Bitmap screen;
+    private GpuScreen gpu;
     private final int[] pixels = new int[64000], table = new int[256];
     private final char[] line = new char[80];
     private final boolean compactLab;
@@ -246,16 +247,26 @@ final class ConsoleView extends View {
     private void changeMode(int to) {
         if (mode != to) {
             mode = to;
+            if(to!=3 && gpu!=null){
+                gpu=null;
+                setBackgroundColor(0xff03060d);
+            }
             zoom = 1;
             dx = dy = 0;
         }
     }
 
-    void video(int[] data, int w, int h, int rows) {
-        if (screen == null)
-            screen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        int top = rows >>> 16;
-        screen.setPixels(data, top * w, w, 0, top, w, (rows & 65535) - top);
+    void video(int[] data, int w, int h, int rows,GpuScreen surface) {
+        if(gpu!=surface){
+            gpu=surface;
+            setBackgroundColor(gpu==null?0xff03060d:Color.TRANSPARENT);
+        }
+        if(gpu==null){
+            if (screen == null)
+                screen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            int top = rows >>> 16;
+            screen.setPixels(data, top * w, w, 0, top, w, (rows & 65535) - top);
+        }
         changeMode(3);
         invalidate();
     }
@@ -298,8 +309,8 @@ final class ConsoleView extends View {
                 }
             }
         }
-        float w = graphics ? picture.getWidth() : visibleColumns * 14;
-        float h = graphics ? picture.getHeight() : rows * 28;
+        float w = gpu!=null?gpu.width:graphics ? picture.getWidth() : visibleColumns * 14;
+        float h = gpu!=null?gpu.height:graphics ? picture.getHeight() : rows * 28;
         float s = zoom * Math.min(getWidth() / w, getHeight() / h);
         if (compactLab && mode == 1)
             s *= .92f;
@@ -312,7 +323,9 @@ final class ConsoleView extends View {
         touch.bounds(left, top, s * w, s * h);
         c.translate(left, top);
         c.scale(s, s);
-        if (graphics) {
+        if (gpu!=null) {
+            gpu.viewport(left,top,s*w,s*h,getWidth(),getHeight());
+        } else if (graphics) {
             targetBox.set(0, 0, w, h);
             c.drawBitmap(picture, null, targetBox, bg);
         } else {

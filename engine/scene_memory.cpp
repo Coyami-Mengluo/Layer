@@ -1,0 +1,258 @@
+#include "pipeline.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace layer::gfx {
+namespace {
+constexpr Id texture2d=0x0de1,framebuffer=0x8d40,rgba=0x1908,rgba8=0x8058,byte=0x1401;
+bool blueFirst(u32 f){return f==1 || f==2;}
+bool opaque(u32 f){return f==2 || f==134;}
+void swizzle(u8* to,const u8* from,size_t count,u32 f){
+    if(f==67){std::memcpy(to,from,count*4);return;}
+    for(size_t x=0;x<count;++x,from+=4,to+=4){
+        to[0]=from[blueFirst(f)?2:0];
+        to[1]=from[1];
+        to[2]=from[blueFirst(f)?0:2];
+        to[3]=opaque(f)?255:from[3];
+    }
+}
+size_t rowStride(const Upload& r,size_t width){
+    size_t stride=r.stride?r.stride:width;
+    ensure(stride>=width,"short transfer stride");
+    return stride;
+}
+} // namespace
+
+bool ImageData::color()const{return target && (format==1 || format==2 || format==67 || format==134);}
+bool ImageData::depth()const{return target && (format==16 || format==19 || format==21);}
+bool ImageData::valid(const Upload& r)const{
+    if(r.level>=levels.size() || r.z || r.depth!=1 || !r.width || !r.height)return false;
+    auto& l=levels[r.level];
+    return r.x<l.w && r.y<l.h && r.width<=l.w-r.x && r.height<=l.h-r.y;
+}
+
+Pipeline::Pipeline(){
+#ifndef __ANDROID__
+    trace=std::getenv("LAYER_GL_TRACE")!=nullptr;
+#endif
+    gl.GenFramebuffers(1,&frame);
+    gl.GenFramebuffers(1,&readFrame);
+    gl.GenBuffers(1,&stream);
+    check("initialization");
+}
+Pipeline::~Pipeline(){
+    reset();
+    gl.DeleteFramebuffers(1,&frame);
+    gl.DeleteFramebuffers(1,&readFrame);
+    gl.DeleteBuffers(1,&stream);
+}
+
+void Pipeline::reset(){
+    for(auto& [_,ctx]:contexts)
+        for(auto& s:ctx.sessions)discard(s.second);
+    contexts.clear();
+    for(auto& [_,resource]:images)
+        if(resource.texture)gl.DeleteTextures(1,&resource.texture);
+    images.clear();
+    allocated=0;
+    sessions=objectCount=shaderCount=programCount=0;
+}
+
+void Pipeline::check(View step){
+    auto code=gl.GetError();
+    if(code)throw Error(std::string(step)+" GL "+std::to_string(code));
+}
+ImageData& Pipeline::find(u32 id){
+    auto i=images.find(id);
+    ensure(i!=images.end(),"unknown resource");
+    return i->second;
+}
+ImageData& Pipeline::access(const Context& ctx,u32 id){
+    if(!ctx.resources.contains(id))throw Error("unattached resource "+std::to_string(id));
+    return find(id);
+}
+void Pipeline::create(const u8* p){
+    const u32 id=le32(p),w=le32(p+16),h=le32(p+20),last=le32(p+32);
+    ImageData r;
+    r.target=le32(p+4);
+    r.format=le32(p+8);
+    r.flags=le32(p+40);
+    if(trace)std::fprintf(stderr,"Layer create %u target=%u format=%u bind=%x %ux%u depth=%u layers=%u levels=%u flags=%x\n",
+        id,r.target,r.format,le32(p+12),w,h,le32(p+24),le32(p+28),last,r.flags);
+    ensure(id && !images.contains(id) && images.size()<2048,"3D resource limit");
+    ensure(w && h && last<=12 && le32(p+24)==1 && le32(p+28)==1 && le32(p+36)<=1 &&
+        r.flags<=1,"unsupported 3D dimensions");
+    if(!r.target){
+        ensure(h==1 && w<=(64u<<20) && !last,"buffer dimensions");
+        r.bpp=1;
+    }else{
+        auto limit=std::min<u32>(4096,gl.sizeLimit);
+        ensure((r.target==2 || r.target==5 || (r.target==1 && h==1)) && w<=limit && h<=limit &&
+               (1u<<last)<=std::max(w,h),"unsupported texture");
+        if(r.color() || r.depth())r.bpp=r.format==16?2:4;
+        else if(r.format==64 || r.format==65)r.bpp=r.format-63;
+        else throw Error("unsupported 3D format "+std::to_string(r.format));
+    }
+    size_t bytes=0;
+    for(unsigned i=0;i<=last;++i){
+        const u32 a=std::max(1u,w>>i),b=std::max(1u,h>>i);
+        r.levels.push_back({a,b,bytes});
+        bytes+=size_t(a)*b*r.bpp;
+    }
+    ensure(bytes<=capacity-allocated,"3D memory limit");
+    r.pixels.resize(bytes);
+    r.changed=true;
+    images.emplace(id,std::move(r));
+    allocated+=bytes;
+}
+void Pipeline::release(u32 id){
+    auto entry=images.find(id);
+    if(entry==images.end())return;
+    if(entry->second.texture)gl.DeleteTextures(1,&entry->second.texture);
+    allocated-=entry->second.pixels.size();
+    images.erase(entry);
+    for(auto& [_,ctx]:contexts)ctx.resources.erase(id);
+}
+
+void Pipeline::context(u32 id,bool create){
+    ensure(id!=0,"null context");
+    if(create){
+        ensure(contexts.size()<64 && sessions<128 && !contexts.contains(id),"invalid context");
+        contexts[id].sessions.try_emplace(0);
+        ++sessions;
+    }else{
+        auto entry=contexts.find(id);
+        ensure(entry!=contexts.end(),"unknown context");
+        for(auto& s:entry->second.sessions)discard(s.second);
+        sessions-=unsigned(entry->second.sessions.size());
+        contexts.erase(entry);
+    }
+}
+void Pipeline::reference(u32 id,u32 resource,bool add){
+    auto entry=contexts.find(id);
+    ensure(entry!=contexts.end() && images.contains(resource),"unknown context or resource");
+    if(add)entry->second.resources.insert(resource);
+    else entry->second.resources.erase(resource);
+}
+
+void Pipeline::transfer(u32 id,const Upload& r,std::span<const Segment> pages,
+                         std::span<u8> ram,bool toHost){
+    auto& image=find(id);
+    ensure(image.valid(r) && !image.depth(),"transfer bounds");
+    auto& level=image.levels[r.level];
+    const size_t bytes=size_t(r.width)*image.bpp;
+    const size_t stride=rowStride(r,image.target?image.rowBytes(r.level):bytes);
+    u64 extent=0;
+    for(auto [address,size]:pages){
+        ensure(size && address<=ram.size() && size<=ram.size()-address,"DMA bounds");
+        extent+=size;
+    }
+    ensure(r.offset<=extent && u64(stride)*(r.height-1)+bytes<=extent-r.offset,"transfer extent");
+    if(image.rendered)download(image);
+    u64 start=0;
+    size_t index=0;
+    for(u32 y=0;y<r.height;++y){
+        u64 first=r.offset+stride*y;
+        u8* row=image.pixels.data()+level.offset+(y+r.y)*image.rowBytes(r.level)+r.x*image.bpp;
+        size_t done=0;
+        while(done<bytes){
+            while(index<pages.size() && first>=start+pages[index].length)
+                start+=pages[index++].length;
+            ensure(index<pages.size(),"DMA extent");
+            auto part=pages[index];
+            auto offset=first-start;
+            size_t n=std::min<size_t>(bytes-done,part.length-offset);
+            auto* m=ram.data()+part.address+offset;
+            if(toHost)std::memcpy(row+done,m,n);
+            else std::memcpy(m,row+done,n);
+            done+=n;
+            first+=n;
+        }
+    }
+    if(toHost)image.changed=true;
+}
+
+void Pipeline::inlineWrite(ImageData& image,const Upload& r,std::span<const u8> source){
+    ensure(image.valid(r) && !image.depth(),"inline upload bounds");
+    size_t bytes=size_t(r.width)*image.bpp,stride=rowStride(r,bytes);
+    ensure(stride*(r.height-1)+bytes<=source.size(),"short inline data");
+    if(image.rendered){
+        account(image.pixels.size());
+        download(image);
+    }
+    account(bytes*r.height);
+    auto start=image.levels[r.level].offset+r.y*image.rowBytes(r.level)+r.x*image.bpp;
+    for(u32 row=0;row<r.height;++row)
+        std::memcpy(image.pixels.data()+start+row*image.rowBytes(r.level),source.data()+row*stride,bytes);
+    image.changed=true;
+}
+
+void Pipeline::texture(ImageData& image){
+    ensure(image.target!=0,"expected texture");
+    if(!image.texture)gl.GenTextures(1,&image.texture);
+    gl.BindTexture(texture2d,image.texture);
+    if(!image.changed)return;
+    gl.TexParameteri(texture2d,0x2800,0x2600);
+    gl.TexParameteri(texture2d,0x2801,0x2600);
+    gl.TexParameteri(texture2d,0x2802,0x812f);
+    gl.TexParameteri(texture2d,0x2803,0x812f);
+    gl.TexParameteri(texture2d,0x813d,int(image.levels.size()-1));
+    gl.PixelStorei(0x0cf5,1);
+    for(unsigned i=0;i<image.levels.size();++i){
+        auto [w,h,offset]=image.levels[i];
+        auto* data=image.pixels.data()+offset;
+        if(image.depth()){
+            // Keep the GLES attachment packed. Never expose uninitialised
+            // driver memory to the VM, even before the first clear.
+            scratch.assign(size_t(w)*h*4,0);
+            gl.TexImage2D(texture2d,i,0x88f0,w,h,0,0x84f9,0x84fa,scratch.data());
+        }else if(image.bpp<4){
+            gl.TexImage2D(texture2d,i,image.bpp==1?0x8229:0x822b,w,h,0,
+                image.bpp==1?0x1903:0x8227,byte,data);
+        }else{
+            if(image.format!=67){
+                scratch.resize(size_t(w)*h*4);
+                swizzle(scratch.data(),data,w*h,image.format);
+                data=scratch.data();
+            }
+            gl.TexImage2D(texture2d,i,rgba8,w,h,0,rgba,byte,data);
+        }
+    }
+    check("texture storage");
+    image.changed=false;
+}
+void Pipeline::download(ImageData& image){
+    if(!image.rendered)return;
+    ensure(image.color() && image.texture,"unreadable attachment");
+    gl.BindFramebuffer(framebuffer,readFrame);
+    for(unsigned i=0;i<image.levels.size();++i){
+        if(!(image.rendered&(1u<<i)))continue;
+        auto [w,h,offset]=image.levels[i];
+        gl.FramebufferTexture2D(framebuffer,0x8ce0,texture2d,image.texture,int(i));
+        ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"read framebuffer");
+        scratch.resize(size_t(w)*h*4);
+        gl.ReadPixels(0,0,w,h,rgba,byte,scratch.data());
+        check("read pixels");
+        swizzle(image.pixels.data()+offset,scratch.data(),w*h,image.format);
+        image.rendered&=~(1u<<i);
+        ++stats.readbacks;
+    }
+}
+
+void Pipeline::scan(u32 id,Bytes& output,u32 x,u32 y,u32 w,u32 h){
+    auto& image=find(id);
+    ensure(image.color() && image.valid({x,y,0,w,h,1,0,0,0,0}),"unsupported scanout");
+    auto pitch=image.rowBytes(0);
+    ensure(output.size()==pitch*image.levels[0].h,"scanout size");
+    if(image.rendered)download(image);
+    for(unsigned j=0;j<h;++j){
+        size_t at=(y+j)*pitch+x*4;
+        auto* dst=output.data()+at;
+        auto* src=image.pixels.data()+at;
+        if(blueFirst(image.format))std::memcpy(dst,src,4*w);
+        else swizzle(dst,src,w,image.format==134?2:1);
+    }
+}
+} // namespace layer::gfx

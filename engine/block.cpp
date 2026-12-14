@@ -35,11 +35,29 @@ void BlockBus::attach(Disk* source, Disk* target, bool writableSource) {
     }
 }
 
+void BlockBus::attach(const std::array<std::unique_ptr<Disk>,6>& volumes) {
+    constexpr const char* names[]={"updater","system","vendor","sys_prod","chip_prod","userdata"};
+    constexpr u8 lines[]={11,10,5,6,7,15};
+    address=0;
+    for(unsigned i=0;i<volumes.size();++i) {
+        Device& dev=devices[i];
+        dev=Device{};
+        dev.disk=volumes[i].get();
+        dev.ro=!dev.disk->writable();
+        dev.serial=names[i];
+        dev.bar=(0xc000+i*IoBytes)|1;
+        dev.irq=lines[i];
+    }
+}
+
 BlockBus::Device* BlockBus::selected() {
     if ((address & 0x80ff0700) != 0x80000000)
         return nullptr;
     u32 slot = (address >> 11) & 31;
-    if (slot < 1 || slot > 2 || !devices[slot - 1].disk)
+    // PCI slot 3 has always belonged to the touch controller.
+    if (slot==3) return nullptr;
+    if (slot>3)--slot;
+    if (slot < 1 || slot > 6 || !devices[slot - 1].disk)
         return nullptr;
     return devices + slot - 1;
 }
@@ -93,6 +111,8 @@ bool BlockBus::input(u16 port, int n, u32& data) {
             v = reg == 0 ? 0x12378086 : reg == 8 ? 0x06000000 : reg == 4 ? 6 : 0;
         } else if ((address & 0x80ffff00) == 0x80001800 && tablet.available())
             v = tablet.pciRead(reg);
+        else if ((address & 0x80ffff00) == 0x80004000 && gpu.present())
+            v = gpu.pciRead(reg);
         else if (auto* dev = selected())
             v = dev->config(reg);
         data = (v >> ((port & 3) * 8)) & mask(n);
@@ -117,6 +137,8 @@ bool BlockBus::output(u16 port, int n, u32 data, int& irq, std::span<u8> ram) {
         int shift = (port & 3) * 8;
         if ((address & 0x80ffff00) == 0x80001800 && tablet.available())
             tablet.pciWrite(address & 0xfc, mask(n) << shift, data << shift);
+        else if ((address & 0x80ffff00) == 0x80004000 && gpu.present())
+            gpu.pciWrite(address & 0xfc,mask(n)<<shift,data<<shift);
         else if (auto* d = selected())
             d->configure(address & 0xfc, mask(n) << shift, data << shift);
         return true;
@@ -306,7 +328,10 @@ u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram, u64 origi
         if (total < 20)
             return finish(1);
         char id[20] = "Layer Data";
-        if (ro)
+        if (serial) {
+            std::memset(id,0,sizeof id);
+            std::memcpy(id,serial,std::min(sizeof id,std::strlen(serial)));
+        } else if (ro)
             std::memcpy(id, "Layer Boot", 10);
         u32 offset = 0;
         for (unsigned i = 1; i < count - 1 && offset < 20; i++) {

@@ -1,6 +1,8 @@
 package dev.layer.vm;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.io.*;
 import java.util.Random;
 
 public final class ConsoleTest {
@@ -52,6 +54,18 @@ public final class ConsoleTest {
         require(draft.item == first && draft.root == -1 && draft.id().isEmpty(), "restore automatic");
         BootOptions live = new BootOptions("roots\niso-10-20|4|2|ubuntu-desktop|-1|1|/casper/vmlinuz");
         BootOptions.Item desktop = live.selected("", -1);
+        CpuPlan large=new CpuPlan(8,8192,false);
+        require(large.recommend(desktop,2048)==4 && large.recommend(desktop,512)==2 &&
+                large.recommend(desktop,128)==1,"automatic CPU guest RAM");
+        require(new CpuPlan(6,6144,false).recommend(desktop,2048)==3 &&
+                new CpuPlan(8,4096,false).recommend(desktop,2048)==2 &&
+                new CpuPlan(8,2500,false).recommend(desktop,2048)==1 &&
+                new CpuPlan(8,8192,true).recommend(desktop,2048)==1 &&
+                new CpuPlan(2,8192,false).recommend(desktop,2048)==1,
+                "host CPU and memory limits");
+        require(large.recommend(first,2048)==1 && large.recommend(null,2048)==1 &&
+                !CpuPlan.valid(0) && CpuPlan.valid(3) && CpuPlan.valid(8) && !CpuPlan.valid(9),
+                "CPU topology and architecture bounds");
         require(desktop.desktop() && desktop.live()
                         && desktop.parameters(-1, false).equals(BootOptions.CASPER)
                         && desktop.parameters(-1, true).equals(BootOptions.SHELL),
@@ -92,6 +106,32 @@ public final class ConsoleTest {
         System.out.println("Boot selection, root and argument tests passed");
     }
 
+    private static void harmony(Path tmp) throws IOException {
+        BootOptions list=new BootOptions("roots\nohos-x64|4|2|openharmony|-1|1|OpenHarmony /images/bzImage");
+        BootOptions.Item item=list.selected("",-1);
+        require(item.harmony() && item.multiCore() && item.virtioGpu() &&
+                item.parameters(-1,false).isEmpty() && item.parameters(-1,true).equals("loglevel=7"),
+                "OpenHarmony route");
+        require(OpenHarmonyMedia.compressed("phone.TAR.GZ") && !OpenHarmonyMedia.compressed("ramdisk.gz"),
+                "TAR recognition");
+        byte[] compressed=Files.readAllBytes(tmp.resolve("oh.tar.gz"));
+        try(InputStream in=OpenHarmonyMedia.open(new ByteArrayInputStream(compressed))){
+            require(java.util.Arrays.equals(in.readAllBytes(),Files.readAllBytes(tmp.resolve("oh.tar"))),
+                    "complete TAR including first block");
+        }
+        compressed[compressed.length-8]^=1;
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        try(java.util.zip.GZIPOutputStream out=new java.util.zip.GZIPOutputStream(bytes)){
+            out.write(new byte[1024]);
+        }
+        for(byte[] bad:new byte[][]{compressed,new byte[32],bytes.toByteArray()}){
+            try(InputStream in=OpenHarmonyMedia.open(new ByteArrayInputStream(bad))){
+                in.readAllBytes();
+                throw new AssertionError("accepted broken or unrelated gzip");
+            }catch(IOException expected){}
+        }
+    }
+
     private static void mediaCheck() throws java.io.IOException {
         var data = java.nio.file.Files.createTempFile("layer-iso-test", ".bin");
         String abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -113,6 +153,7 @@ public final class ConsoleTest {
     public static void main(String[] args) throws java.io.IOException {
         mediaCheck();
         bootOptions();
+        harmony(Path.of(args[0]));
         String line = "boot=casper live-media=/dev/vda noprompt";
         require(PasteText.parameters("bad", 0, 3, line).equals(line), "replace selected parameters");
         require(PasteText.parameters("abc", 2, 1, "x\r\ny").equals("ax yc"), "paste reversed selection");

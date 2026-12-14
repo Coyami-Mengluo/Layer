@@ -528,6 +528,8 @@ void Machine::bios(u8 num) {
 }
 
 void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Image* ext) {
+    if (requestedCores > 1 && (!b.longKernel || b.arm64))
+        throw Error("多核需要 x86-64 Linux 启动项");
     if (b.arm64) {
         if (ram.size() < 64 * 1024 * 1024)
             throw Error("ARM64 Linux 至少需要 64 MiB 内存");
@@ -549,6 +551,7 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     // Common boot_params for the 32-bit and 64-bit direct Linux entry points.
     linuxBoot = true;
     blocks.tablet.attach(display.active());
+    if(virtioGpu)blocks.gpu.attach(display,graphics3D);
     if (ram.size() < 64 * 1024 * 1024)
         throw Error("Linux 至少需要 64 MiB 内存");
     constexpr u32 zero = 0x90000, command = 0x20000, tables = 0x500, load = 0x100000;
@@ -585,7 +588,7 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     z[14] = 25;
     z[15] = 0x22;
     put16(z + 16, 16);
-    if (display.active()) {
+    if (display.active() && !virtioGpu) {
         // Linux boot protocol screen_info: 32-bit VESA linear framebuffer.
         z[0x0f] = 0x23;
         put16(z + 0x12, display.width());
@@ -611,9 +614,13 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     put32(z + 0x21c, u32(initSize));
     put32(z + 0x228, command);
     std::string cmd =
-            "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr noapic nolapic acpi=off "
-            "pci=conf1 nosmp clocksource=tsc tsc=reliable no_timer_check random.trust_cpu=off ";
-    if (display.active()) {
+            "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr noapic ";
+    if (requestedCores == 1)
+        cmd += "nolapic acpi=off pci=conf1 nosmp ";
+    else
+        cmd += "acpi=off pci=conf1 ";
+    cmd += "clocksource=tsc tsc=reliable no_timer_check random.trust_cpu=off ";
+    if (display.active() && !b.openHarmony) {
         const char* output = b.alpine ? "console=tty1 " : "console=tty0 ";
         cmd = screenFirst ? cmd + output : output + cmd;
     }
@@ -645,9 +652,11 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
         // A separate /boot requires udev to enumerate the virtio disk
         // before the mount timeout. Keep the previous Android rate.
         longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero,
-                                            b.androidX86                   ? 63u
+                                            b.androidX86 || b.openHarmony ? 63u
                                             : (b.separateBoot || b.casper) ? LongCpu::liveTickMask
                                                                            : 0u);
+    if (requestedCores > 1)
+        cluster = std::make_unique<CpuCluster>(*this, requestedCores);
     master.mask = slave.mask = 0xff;
 }
 
@@ -686,6 +695,21 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
         }
     }
     if (!fromHard && b.kind == Boot::Kernel) {
+        if (b.openHarmony) {
+            if (!disk.writable())
+                throw Error("OpenHarmony 需要独立的差分盘，请指定 --delta");
+            if (destination || externalInitrd)
+                throw Error("OpenHarmony 已包含系统盘和初始内存盘");
+            for(unsigned i=0;i<bundled.size();++i){
+                const auto& r=b.volumes[i];
+                bundled[i]=std::make_unique<Disk>(disk,r.start,r.bytes,i>=3);
+            }
+            blocks.attach(bundled);
+            auto base=b.defaultArgs(true);
+            if(!cmdline.empty() && cmdline!=base)base+=" "+cmdline;
+            bootLinux(disk,b,base,nullptr);
+            return;
+        }
         blocks.attach((b.format == "bzImage" || b.format == "Image") ? nullptr : &disk, destination,
                       b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
@@ -699,6 +723,8 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
             bootLinux(disk, b, cmdline, externalInitrd);
         return;
     }
+    if (requestedCores > 1)
+        throw Error("BIOS 启动目前限单核");
     u32 addr = fromHard ? 0x7c00 : b.segment * 16;
     if (fromHard) {
         hard->read(0, &ram[addr], 512);

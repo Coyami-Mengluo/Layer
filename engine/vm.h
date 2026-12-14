@@ -6,6 +6,7 @@
 #include "media.h"
 #include "memory.h"
 #include "pointer.h"
+#include "smp.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -87,8 +88,12 @@ class Machine {
     friend class Arm64;
     friend class Checkpoint;
     friend class LongCpu;
+    friend class CpuCluster;
+    friend class WinCpu;
     friend struct SseOperation;
     std::unique_ptr<LongCpu> longCpu;
+    std::unique_ptr<CpuCluster> cluster;
+    unsigned requestedCores = 1;
     std::unique_ptr<Arm64> arm;
     Memory storage;
 
@@ -100,6 +105,11 @@ class Machine {
     const std::span<u8> ram;
     Display display;
     bool screenFirst = false;
+    bool virtioGpu=false,graphics3D=false;
+    bool translateBlocks=false;
+    TranslationStats translationStats() const;
+    VirtGpu& gpu() {return blocks.gpu;}
+    const VirtGpu& gpu() const {return blocks.gpu;}
     Pointer pointer;
     u64 steps = 0, ticks = 0;
     // The phone can yield an idle vCPU without slowing host-side regression runs.
@@ -120,6 +130,12 @@ class Machine {
     bool cursorShown = true;
     std::array<u32, 256> palette{};
     explicit Machine(unsigned mib = 64);
+    void setCores(unsigned n) {
+        if (!n || n>maxCores || linuxBoot || arm)
+            throw Error("虚拟核心范围为 1–8");
+        requestedCores = n;
+    }
+    unsigned online() const { return cluster ? cluster->online() : 1; }
     void boot(Image& image, Disk& disk, const Boot& b, Disk* destination = nullptr, bool fromHard = false,
               const std::string& cmdline = "", Image* externalInitrd = nullptr);
     void run(unsigned budget);
@@ -183,6 +199,7 @@ class Machine {
     Pic master, slave;
     Ata ata;
     BlockBus blocks;
+    std::array<std::unique_ptr<Disk>,6> bundled;
     Disk* floppy = nullptr;
     Disk* hard = nullptr;
     Disk* optical = nullptr;

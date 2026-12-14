@@ -1,37 +1,66 @@
 #pragma once
 #include "media.h"
+#include "native.h"
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 
 namespace layer {
 class Machine;
+class CpuCluster;
 using i128 = __int128;
 using u128 = unsigned __int128;
 
-struct Xmm {
-    std::array<u8, 16> b{};
-
-    template <class T> T get(int i = 0) const {
-        T v;
-        std::memcpy(&v, b.data() + i * sizeof(T), sizeof(T));
-        return v;
-    }
-
-    template <class T> void put(int i, T value) {
-        std::memcpy(b.data() + i * sizeof(T), &value, sizeof(T));
-    }
-};
-
-class LongCpu {
+class LongCpu : private Registers {
+    friend class Translator;
+    friend class BlockCache;
     friend class Checkpoint;
+    friend class CpuCluster;
+    friend class Machine;
     friend struct DecodeTest;
+    friend struct TranslationTest;
     friend struct SseOperation;
     Machine& bus;
+    CpuCluster* group = nullptr;
+    unsigned core = 0;
+    bool asleep = false;
+    u64 currentTick = 0, retired = 0;
+    unsigned completed = 0;
+    int delivery = -1;
+    LongCpu(Machine& bus, unsigned id, CpuCluster* group, u32 mask);
+    u64 clock() const;
+    void slice(unsigned budget);
+    void fault(int number, int code, u64 savedFlags, u64 savedSp);
+    void fail(const std::string& reason);
+    std::atomic<u32>* gate = nullptr;
+    bool reserved = false;
+    void reserve();
+    void release();
+    void checkpoint();
+    void serialize() { if (gate && !reserved) reserve(); }
+    // Keep the fetch of the first eight instruction bytes in the hot loop.
+    // A split fetch only reads the second word if needed, never past RAM.
+    static u64 sharedRead(const u8* p,int n){
+        uintptr_t a=reinterpret_cast<uintptr_t>(p);
+        auto* word=reinterpret_cast<const u64*>(a & ~uintptr_t(7));
+        unsigned shift=unsigned(a&7)*8;
+        u64 value=__atomic_load_n(word,__ATOMIC_ACQUIRE)>>shift;
+        if(shift+8*n>64)
+            value|=__atomic_load_n(word+1,__ATOMIC_ACQUIRE)<<(64-shift);
+        return value&mask(n);
+    }
+    static void sharedWrite(u8* p, int n, u64 value);
     u32 userTickMask;
     u32 tickMask = 0;
-    u64 q[16]{}, ip = 0, flags = 2, start = 0;
-    u64 fs = 0, gs = 0, kgs = 0, gdtr = 0, idtr = 0, tss = 0, ldt = 0;
+    std::unique_ptr<BlockCache> blocks;
+    bool entering=true,unavailable=false;
+    std::array<FastPage,fastPages*2> fast{};
+    unsigned stamp=2;
+    void enableTranslation();
+    unsigned accelerate(unsigned budget);
+    u8* ramPage(u64 addr,bool writing);
+    u64 kgs = 0, gdtr = 0, idtr = 0, tss = 0, ldt = 0;
     u16 cs = 16, ss = 24, ds = 24, es = 24, fsSel = 0, gsSel = 0, tr = 0, ldtr = 0, gdtrLimit = 31,
         idtrLimit = 0;
     u64 cr0 = 0x80000011, cr2 = 0, cr3 = 0x1000, cr4 = 32, dr[8]{};
@@ -42,7 +71,9 @@ class LongCpu {
     std::array<double, 8> fp{};
     u8 tags = 0;
     u32 mxcsr = 0x1f80;
-    Xmm xmm[16]{};
+    Xmm ymmHigh[16]{};
+    u64 xcr0=1;
+    bool wideVectors() const;
     Xmm mm[8]{};
     bool mmActive = false;
     int inhibit = 0;
@@ -108,14 +139,13 @@ class LongCpu {
     u32 translate(u64 addr, bool write, bool sys = false, bool exec = false);
     u64 mem(u64 address, int bytes, bool sys = false, bool exec = false);
     void store(u64 address, int bytes, u64 value, bool sys = false);
-    u64 loadPhysical(u32 addr, int n) const;
+    u64 loadPhysical(u32 addr, int n);
     void storePhysical(u32 addr, int n, u64 v);
 
     // Remember a translated code page rather than decoded instructions.
     // Guest writes stay visible and an execute fault on either side of a
     // page boundary leaves IP unchanged.
     u64 codeTag = ~0ULL;
-    const u8* code = nullptr;
     u64 fetchSlow(int n, u64 tag);
 
     u64 fetch(int n) {
@@ -124,7 +154,7 @@ class LongCpu {
         if (tag != codeTag || offset + n > 4096)
             return fetchSlow(n, tag);
         auto p = code + offset;
-        u64 v = n == 1 ? *p : n == 2 ? le16(p) : n == 4 ? le32(p) : le64(p);
+        u64 v = gate ? sharedRead(p,n) : n == 1 ? *p : n == 2 ? le16(p) : n == 4 ? le32(p) : le64(p);
         ip += n;
         return v;
     }
@@ -200,7 +230,9 @@ class LongCpu {
             TestBitsMem,
             StoreLiteral,
             MoveIf,
+            SetIf,
             IncDec,
+            IncMem,
             Immediate,
             Shift,
             Test,
@@ -214,6 +246,9 @@ class LongCpu {
             Literal,
             BitScan,
             Indirect,
+            ByteSwap,
+            Invert,
+            Negate,
             XmmLoad,
             XmmStore,
             XmmXor,
@@ -228,6 +263,12 @@ class LongCpu {
         Kind kind = Slow;
         u8 length = 0, width = 0, big = 0, a = 0, b = 0, fn = 0, index = 16, scale = 0;
         bool prefix = false, compat = false;
+        u8 segment=0;
+        u32 suffix=0;
+        u64 constant() const {
+            if(kind==Literal && big==8)return (u64(u32(disp))<<32)|u32(value);
+            return u64(i64(value))&mask(width);
+        }
         void parse(const u8* p, u64 raw, bool compat32);
     };
 
@@ -238,7 +279,9 @@ class LongCpu {
     void vector(u8 op, Pref& p);
     Xmm vread(Arg a, int n = 16);
     void vwrite(Arg a, const Xmm& v, int n = 16);
-    void fx(u64 addr, bool restore);
+    void fx(u64 addr, bool restore, unsigned mask=3);
+    void xstate(u64 addr, bool restore);
+    void vex(u8 escape, Pref& p);
     void floating(u8 code, Pref& p);
 
   public:
@@ -246,5 +289,9 @@ class LongCpu {
     LongCpu(Machine& b, u64 entry, u64 params, u32 userTickMask = 0);
     void run(unsigned budget);
     std::string status() const;
+    TranslationStats translationStats() const {
+        if(blocks)return blocks->stats;
+        TranslationStats s;s.unavailable=unavailable;return s;
+    }
 };
 } // namespace layer

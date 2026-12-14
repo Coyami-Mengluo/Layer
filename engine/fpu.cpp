@@ -422,23 +422,59 @@ void LongCpu::floating(u8 code, Pref& p) {
             [&](int cc) { return test(cc); }, [&](u16 v) { putreg(AX, 2, v); });
 }
 
-void LongCpu::fx(u64 a, bool restore) {
-    if (restore) {
+void LongCpu::xstate(u64 a, bool restore) {
+    if(!wideVectors() || !(cr4&(1u<<18)))throw Fault{6};
+    if(cr0&8)throw Fault{7};
+    if(a&63)throw Fault{13,0};
+    unsigned requested = unsigned(q[AX]&xcr0);
+    u64 bits=mem(a+512,8);
+    if(restore && ((bits&~xcr0) || mem(a+520,8)))throw Fault{13,0};
+    unsigned present=restore?requested&unsigned(bits):requested;
+    // Validate all pages before changing the running thread's register file.
+    // Keep the software-owned bytes of Linux signal frames (464..511) intact.
+    if(present&1){translate(a,!restore);translate(a+159,!restore);}
+    if(present&2){translate(a+24,!restore);translate(a+415,!restore);}
+    if(present&4){translate(a+576,!restore);translate(a+831,!restore);}
+    if(!restore)translate(a+512,true);
+    if(restore && (requested&~present&1)) {
+        fcw=0x37f;fsw=tags=0;mmActive=false;fp.fill(0);
+        for(auto& v:mm)v={};
+    }
+    if(restore && (requested&~present&2)){
+        mxcsr=0x1f80;
+        for(auto& v:xmm)v={};
+    }
+    fx(a,restore,present);
+    if(requested&4){
+        for(int i=0;i<16;i++){
+            Arg slot{-1,a+576+i*16};
+            if(restore)ymmHigh[i]=(present&4)?vread(slot):Xmm{};
+            else vwrite(slot,ymmHigh[i]);
+        }
+    }
+    if(!restore)store(a+512,8,bits|requested);
+}
+
+void LongCpu::fx(u64 a, bool restore, unsigned mask) {
+    if ((mask&1) && restore) {
         fcw = mem(a, 2);
         fsw = mem(a + 2, 2);
         tags = mem(a + 4, 1);
-        mxcsr = mem(a + 24, 4);
         mmActive = false;
-    } else {
-        for (int i = 0; i < 512; i += 8)
+    } else if(mask&1) {
+        for (int i = 0; i < 24; i += 8)
             store(a + i, 8, 0);
         store(a, 2, fcw);
         store(a + 2, 2, fsw);
         store(a + 4, 1, tags);
+    }
+    if((mask&2) && restore)
+        mxcsr=mem(a+24,4);
+    else if((mask&6) && !restore){
         store(a + 24, 4, mxcsr);
         store(a + 28, 4, 0xffff);
     }
-    for (int i = 0; i < 8; i++) {
+    if(mask&1)for (int i = 0; i < 8; i++) {
         int idx = ((fsw >> 11) + i) & 7;
         u64 at = a + 32 + 16 * i;
         if (restore) {
@@ -458,7 +494,7 @@ void LongCpu::fx(u64 a, bool restore) {
             store(at + 8, 2, se);
         }
     }
-    for (int i = 0; i < 16; i++) {
+    if(mask&2)for (int i = 0; i < 16; i++) {
         Arg o{-1, a + 160 + 16 * i};
         if (restore)
             xmm[i] = vread(o);

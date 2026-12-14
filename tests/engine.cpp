@@ -1,5 +1,6 @@
 #include "partition.h"
 #include "vm.h"
+#include "translation.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +17,8 @@ struct DecodeTest {
     static void strings() {
         auto left = std::make_unique<Machine>(4), right = std::make_unique<Machine>(4);
         Machine &normal = *left, &bulk = *right;
-        LongCpu a(normal, 0, 0), b(bulk, 0, 0);
+        auto cpu1=std::make_unique<LongCpu>(normal,0,0),cpu2=std::make_unique<LongCpu>(bulk,0,0);
+        LongCpu &a=*cpu1,&b=*cpu2;
         a.cr0 = b.cr0 = 0x11;
         constexpr u32 base = 0x20000, length = 0x4000;
         unsigned cases = 0;
@@ -52,8 +54,10 @@ struct DecodeTest {
     }
 
     static void compare() {
-        Machine main(4), fast(4);
-        LongCpu ref(main, 0, 0), trial(fast, 0, 0);
+        auto left=std::make_unique<Machine>(4),right=std::make_unique<Machine>(4);
+        Machine &main=*left,&fast=*right;
+        auto cpu1=std::make_unique<LongCpu>(main,0,0),cpu2=std::make_unique<LongCpu>(fast,0,0);
+        LongCpu &ref=*cpu1,&trial=*cpu2;
         // Identity physical addressing keeps random memory operands local
         // to this synthetic machine and allows testing arbitrary displacements.
         ref.cr0 = trial.cr0 = 0x11;
@@ -640,6 +644,237 @@ void checkCheckpoint() {
     require(restart.halted && restart.serial == "LAYER32 OK", "32-bit continuation");
 }
 
+void checkGpu() {
+    Image image("direct64.bin");
+    Disk disk(image);
+    Boot b=inspect(image);
+    auto boot=[&] {
+        auto host=std::make_unique<Machine>(64);
+        host->display.configure(320,200);
+        host->virtioGpu=true;
+        host->boot(image,disk,b);
+        return host;
+    };
+    auto vm=boot();
+    constexpr u32 bar=0xd2000000,desc=0x200000,avail=0x201000,used=0x202000;
+    constexpr u32 input=0x203000,result=0x204000,a=0x205000,bp=0x210000;
+    auto write=[&](u32 off,int bytes,u32 value){vm->linearWrite(bar+off,bytes,value);};
+    auto get=[&](u32 off,int bytes){return vm->linearRead(bar+off,bytes);};
+    require(vm->gpu().pciRead(0)==0x10501af4 && get(0x308,4)==1,"VirtIO GPU PCI and head count");
+    write(20,1,3);
+    require((get(4,4)&2)!=0,"GPU reports EDID");
+    write(12,4,2);
+    write(0,4,1);
+    require(get(4,4)==1,"modern only");
+    write(8,4,1);write(12,4,1);write(20,1,11);
+    write(22,2,0);write(24,2,8);
+    write(32,4,desc);write(40,4,avail);write(48,4,used);write(28,2,1);write(20,1,15);
+    u16 sequence=0;
+    auto submit=[&](u32 op,std::initializer_list<u32> payload,u32 code=0x1100){
+        u8* m=vm->ram.data();
+        put64(m+desc,input);put32(m+desc+8,24+4*payload.size());put16(m+desc+12,1);put16(m+desc+14,1);
+        put64(m+desc+16,result);put32(m+desc+24,1056);put16(m+desc+28,2);
+        put32(m+input,op);put32(m+input+4,1);put64(m+input+8,0x123400000000ULL+sequence);
+        unsigned i=0;
+        for(u32 value:payload)put32(m+input+24+4*i++,value);
+        put16(m+avail+2,++sequence);
+        write(0x100,2,0);
+        require(get(0x200,1)==1 && get(0x200,1)==0 && le16(m+used+2)==sequence &&
+                le32(m+result)==code && le64(m+result+8)==le64(m+input+8),"GPU queue + fence "+std::to_string(op));
+    };
+    submit(0x100,{},0x1101);
+    require(le32(vm->ram.data()+result+32)==320 && le32(vm->ram.data()+result+36)==200,"GPU mode");
+    submit(0x10a,{1,0},0x1202);
+    submit(0x10a,{0,0},0x1104);
+    auto edid=vm->ram.data()+result+32;
+    u8 check=0;
+    for(unsigned i=0;i<128;++i)check+=edid[i];
+    require(!check && le32(edid-8)==128 && (edid[56]|(edid[58]>>4)<<8)==320 &&
+           (edid[59]|(edid[61]>>4)<<8)==200,"GPU EDID preferred mode");
+    submit(0x101,{5,2,320,200});
+    submit(0x101,{5,2,320,200},0x1203);
+    submit(0x106,{5,1,~0u,~0u,16,0},0x1205);
+    submit(0x106,{5,2,a,0,4096,0,bp,0,256000-4096,0});
+    put32(vm->ram.data()+a+4092,0x112233);
+    put32(vm->ram.data()+bp,0x445566);
+    submit(0x105,{0,0,320,200,0,0,5,0});
+    submit(0x103,{0,0,320,200,0,5});
+    require(le32(vm->display.bytes()+4092)==0x112233 && le32(vm->display.bytes()+4096)==0x445566,
+            "GPU scatter pages");
+    submit(0x105,{~0u,0,2,1,0,0,5,0},0x1205);
+    vm->saveState("gpu.lyr",Bytes(32,7),{});
+    vm=boot();vm->loadState("gpu.lyr",Bytes(32,7));
+    vm->display.clean();
+    put32(vm->ram.data()+bp,0xabcdef);
+    submit(0x105,{64,3,1,1,4096,0,5,0});
+    require(!vm->display.dirty(),"private transfer before flush");
+    submit(0x104,{64,3,1,1,5,0});
+    require(vm->display.top()==3 && vm->display.bottom()==4 && le32(vm->display.bytes()+4096)==0xabcdef
+        && le32(vm->display.bytes()+4092)==0x112233,"GPU partial damage after restore");
+    Bytes mirror(320*200*4,0x77);
+    auto stage=[&](bool full=false){return vm->display.stage(mirror.data(),mirror.size(),full);};
+    require(vm->display.left()==64 && vm->display.right()==65 &&
+            vm->display.stage(mirror.data(),mirror.size()-1,false)==UINT64_MAX &&
+            stage()==(64ULL<<48 | 65ULL<<32 | 3ULL<<16 | 4) && !stage() &&
+            le32(mirror.data()+4096)==0xabcdef && le32(mirror.data()+4092)==0x77777777 &&
+            le32(mirror.data()+4100)==0x77777777,"single-pixel upload, stride and bounds");
+    require(stage(true)==(320ULL<<32|200) &&
+            !std::memcmp(mirror.data(),vm->display.bytes(),mirror.size()),"restore GL context");
+    submit(0x103,{32,2,160,100,0,5});
+    require(stage()==(320ULL<<32|200),"scaled scanout");
+    submit(0x104,{64,3,1,1,5,0});
+    require(stage()==(64ULL<<48|66ULL<<32|2ULL<<16|4) &&
+            le32(mirror.data()+4*(65+3*320))==0xabcdef,"scaled dirty rectangle");
+    submit(0x103,{0,0,320,200,0,5});
+    stage();
+    constexpr u32 arrow=0x270000;
+    put32(vm->ram.data()+arrow,0xffbcab9a);
+    submit(0x101,{7,1,64,64});
+    submit(0x106,{7,1,arrow,0,64*64*4,0});
+    submit(0x105,{0,0,64,64,0,0,7,0});
+    write(22,2,1);write(24,2,8);
+    write(32,4,desc+0x800);write(40,4,avail+0x800);write(48,4,used+0x800);write(28,2,1);
+    auto point=[&](u16 seq,u32 x,u32 y){
+        auto* m=vm->ram.data();
+        auto* q=m+desc+0x800;
+        put64(q,input+0x800);put32(q+8,56);
+        auto* command=m+input+0x800;
+        put32(command,seq==1?0x300:0x301);
+        put32(command+28,x);put32(command+32,y);put32(command+40,7);
+        put16(m+avail+0x802,seq);
+        write(0x102,2,1);
+        require(get(0x200,1)==1 && le16(m+used+0x802)==seq,"cursor queue");
+    };
+    point(1,64,3);
+    require(stage()==(64ULL<<48 |128ULL<<32|3ULL<<16|67) &&
+            (le32(mirror.data()+4096)&0xffffff)==0xbcab9a,"cursor upload");
+    point(2,65,4);
+    require(stage()==(64ULL<<48|129ULL<<32|3ULL<<16|68) && le32(mirror.data()+4096)==0xabcdef &&
+            (le32(mirror.data()+4*(65+4*320))&0xffffff)==0xbcab9a,"cursor erase and move");
+    point(3,UINT32_MAX,UINT32_MAX);
+    require(stage()==(65ULL<<48|129ULL<<32|4ULL<<16|68) &&
+            !le32(mirror.data()+4*(65+4*320)),"offscreen cursor");
+    put16(vm->ram.data()+desc+14,0);
+    put16(vm->ram.data()+avail+2,++sequence);
+    write(0x100,2,0);
+    require((get(20,1)&64) && get(0x200,1)==2,"GPU cycle rejected");
+    write(20,1,0);
+    require(!vm->gpu().scanning() && !get(20,1),"GPU reset");
+    std::cout<<"VirtIO GPU EDID, queues, fences, cursor, staging and checkpoint OK\n";
+
+    Image screen("directScreen.bin");
+    Disk framebuffer(screen);
+    auto output=std::make_unique<Machine>(64);
+    output->display.configure(321,201);
+    output->translateBlocks=true;
+    output->boot(screen,framebuffer,inspect(screen));
+    output->run(4500000);
+    auto pixel=[&](unsigned x,unsigned y){return le32(output->display.bytes()+4*(y*321+x));};
+    require(output->serial=="V" && pixel(0,16)==0xde5949 && pixel(320,16)==0x41ac79 &&
+            pixel(0,200)==0x416ed8 && pixel(320,200)==0xf6b948,"VESA scanout orientation and channels");
+}
+
+void checkHarmony(){
+    Image image("oh.tar");
+    auto boot=inspect(image);
+    require(boot.openHarmony && boot.longKernel && boot.volumes[5].bytes==4096 &&
+            boot.defaultArgs(true).find("ohos")!=std::string::npos,"OpenHarmony boot route");
+    Disk readonly(image);
+    bad([&]{Machine vm(64);vm.boot(image,readonly,boot);},"bundle without overlay");
+    Disk disk(image,"oh.delta");
+    auto mount=[&](unsigned i){auto r=boot.volumes[i];return Disk(disk,r.start,r.bytes,i>=3);};
+    auto system=mount(1),data=mount(5);
+    u8 sector[512]{42};
+    bad([&]{system.write(0,sector,512);},"system read-only");
+    bad([&]{data.write(4095,sector,2);},"volume boundary");
+    data.write(0,sector,512);
+    u8 value=0;
+    data.read(0,&value,1);
+    require(value==42 && !image.read(boot.volumes[5].start,1)[0],"isolated userdata");
+    auto make=[&](){
+        auto vm=std::make_unique<Machine>(64);
+        vm->display.configure(640,480);
+        vm->virtioGpu=true;
+        vm->boot(image,disk,boot);
+        return vm;
+    };
+    auto one=make();
+    one->run(400);
+    auto* first=one->ram.data()+0x40000;
+    require(le32(first)==1 && !one->halted,"AVX guest: "+one->error+one->status());
+    require(le32(first+0x1000+464)==0x13579bdf && le64(first+0x1000+512)==7,"XSAVE reserved area");
+    require(le32(first+0x240)==0x01020304 && le32(first+0x250)==0x05060708,"PSHUFB lanes");
+    require(le32(first+0x200)==85 && le32(first+0x204)==1 &&
+        le32(first+0x210)==221 && le32(first+0x214)==5,"PALIGNR lanes");
+    Bytes identity(32,17);
+    one->saveState("oh.lyr",identity,{});
+    auto two=make();
+    two->loadState("oh.lyr",identity);
+    for(auto* vm:{one.get(),two.get()}){
+        auto* result=vm->ram.data()+0x40000;
+        result[4]=1;
+        vm->run(300);
+        require(vm->halted && le32(result)==2 && le64(result+8)==0xef89abcd,"ANDN and RORX");
+        for(int i=0;i<8;i++){
+            require(le32(result+0x103+4*i)==(i<4?85u:unsigned(i-3)),"VEX lane math");
+            unsigned lo=i<4?unsigned(i+1):0;
+            require(le32(result+0x280+4*i)==lo && le32(result+0x2c0+4*i)==lo,"YMM zero upper");
+        }
+        require(!std::memcmp(result+0x103,result+0x143,32),"YMM restore and resume");
+    }
+    std::cout<<"OpenHarmony TAR, volume isolation, VEX lanes and XSAVE restore OK\n";
+}
+
+void checkSmp() {
+    LocalApic ap;
+    ap.write(0xf0,0x1ff,0);
+    ap.post(0x41);
+    ap.post(0x43);
+    require(ap.take(true)==0x43 && ap.take(true)<0,"local APIC class priority");
+    ap.write(0xb0,0,0);
+    require(ap.take(true)==0x41,"local APIC EOI");
+    ap.write(0xb0,0,0);
+    ap.write(0x3e0,3,0);
+    ap.write(0x320,0x200f1,0);
+    ap.write(0x380,45,10);
+    ap.poll(54);
+    require(ap.read(0,0x390,54)==1 && ap.take(false)<0,"local APIC countdown");
+    ap.poll(55);
+    require(ap.take(true)==0xf1 && ap.deadline==100,"local APIC periodic deadline");
+    Image image("directSmp.bin");
+    Disk disk(image);
+    auto profile=inspect(image);
+    auto make=[&](unsigned cpus){
+        auto vm=std::make_unique<Machine>(64);
+        vm->setCores(cpus);
+        vm->boot(image,disk,profile);
+        return vm;
+    };
+    bad([&]{make(0);},"empty topology");
+    bad([&]{make(9);},"unsupported topology");
+    Bytes identity(32,9);
+    for(unsigned cpus:{2u,3u,4u,5u,6u,7u,8u}){
+        auto computer=make(cpus);
+        computer->run(65000);
+        require(computer->online()==cpus && !computer->stopped && !computer->halted,
+                "INIT/SIPI startup: "+computer->error+computer->status());
+        computer->saveState("mp.lyr",identity,{});
+        auto next=make(cpus);
+        next->loadState("mp.lyr",identity);
+        require(next->online()==cpus && computer->steps==next->steps,"mp checkpoint");
+        bad([&]{make(cpus==2?4:2)->loadState("mp.lyr",identity);},"core mismatch");
+        for(auto* vm:{computer.get(),next.get()}){
+            vm->run(1500000);
+            auto* result=vm->ram.data()+0x40000;
+            require(vm->halted && vm->error.empty() && le32(result)==2048*cpus && le32(result+4)==cpus,
+                "parallel LOCK counters: "+vm->error+vm->status());
+            for(unsigned i=0;i<cpus;++i)
+                require(le64(result+8+8*i)==2048,"unique CPU IDs");
+        }
+    }
+    std::cout<<"xAPIC, 2..8-core startup, LOCK and SMP restore OK\n";
+}
+
 void checkLab64() {
     Image demo("lab64.img");
     Boot b = inspect(demo);
@@ -1160,6 +1395,7 @@ int main(int argc, char** argv) {
         checkMath();
         DecodeTest::strings();
         DecodeTest::compare();
+        TranslationTest::run();
         checkPointer();
         std::cout << "Integer flags OK\n";
         for (auto file :
@@ -1172,6 +1408,9 @@ int main(int argc, char** argv) {
         std::cout << "Copy-on-write and virtio-blk OK\n";
         checkLong();
         checkLab64();
+        checkSmp();
+        checkHarmony();
+        checkGpu();
         checkCheckpoint();
         checkIdleSpeed();
         checkTablet();

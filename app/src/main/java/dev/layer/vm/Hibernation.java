@@ -26,6 +26,12 @@ final class Hibernation {
         out.writeInt(g.ram);
         out.writeInt(g.screenWidth);
         out.writeInt(g.screenHeight);
+        // Preserve the exact identity of earlier 1-vCPU, linear-framebuffer states.
+        if(g.runningCores()!=1 || g.useVirtioGpu()){
+            out.writeUTF("vCPU/GPU");
+            out.writeInt(g.runningCores());
+            out.writeBoolean(g.useVirtioGpu());
+        }
         File folder = g.bootFolder();
         for (String name : new String[] {"base", "system.delta", "target", "target.delta", "initrd"}) {
             File f = name.equals("target") ? g.targetFile() : new File(folder, name);

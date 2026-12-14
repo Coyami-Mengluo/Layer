@@ -1,6 +1,7 @@
 package dev.layer.vm;
 
 import android.app.Application;
+import android.app.ActivityManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
@@ -27,6 +28,19 @@ public final class LayerApp extends Application {
     String problem, notice;
     private File root, inbox;
     Runnable listener;
+
+    CpuPlan cpuPlan() {
+        ActivityManager manager = getSystemService(ActivityManager.class);
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        manager.getMemoryInfo(info);
+        return new CpuPlan(Runtime.getRuntime().availableProcessors(), info.totalMem >> 20,
+                manager.isLowRamDevice());
+    }
+
+    boolean supports3d() {
+        return getSystemService(ActivityManager.class).getDeviceConfigurationInfo().reqGlEsVersion
+                >= 0x30000;
+    }
 
     @Override
     public void onCreate() {
@@ -256,8 +270,7 @@ public final class LayerApp extends Application {
                         && label.toLowerCase(Locale.ROOT)
                                 .matches(".*\\.(ipsw|apk|rar|7z|xz|ova|vmdk|vhdx|vdi)$"))
                     throw new IOException("请选择完整的 IMG、ISO 或 QCOW2 镜像");
-                if (initrdFor == null && label.toLowerCase(Locale.ROOT).matches(".*\\.(tgz|tar\\.gz)$"))
-                    throw new IOException("压缩归档或线刷包无法直接启动");
+                boolean archive=initrdFor==null && OpenHarmonyMedia.compressed(label);
                 ensure(folder);
                 long space = Math.min(
                         folder.getUsableSpace() - (128L << 20), initrdFor == null ? 1L << 38 : 256L << 20);
@@ -270,8 +283,13 @@ public final class LayerApp extends Application {
                         throw new IOException("无法打开镜像");
                     if (total == 0 && afd != null)
                         total = Math.max(0, afd.getLength());
-                    try (InputStream in =
+                    if(archive){
+                        total=0;
+                        space=Math.min(space,OpenHarmonyMedia.LIMIT);
+                    }
+                    try (InputStream source =
                                     local != null ? new FileInputStream(local) : afd.createInputStream();
+                            InputStream in=archive?OpenHarmonyMedia.open(source):source;
                             FileOutputStream out = new FileOutputStream(dest)) {
                         byte[] buf = new byte[512 * 1024];
                         int n;
@@ -284,6 +302,8 @@ public final class LayerApp extends Application {
                                 throw new CancellationException();
                             if (n == 0)
                                 throw new IOException("镜像读取中断");
+                            if(archive && n>OpenHarmonyMedia.LIMIT-done)
+                                throw new IOException("OpenHarmony 包解压后超过 16 GiB");
                             if (n > space - done)
                                 throw new IOException("可用空间不足");
                             out.write(buf, 0, n);

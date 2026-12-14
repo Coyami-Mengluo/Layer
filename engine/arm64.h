@@ -9,6 +9,7 @@ class Machine;
 
 class Arm64 {
     friend class Checkpoint;
+    friend struct TranslationTest;
 
   public:
     static constexpr u64 base = 0x40000000;

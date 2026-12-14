@@ -3,6 +3,12 @@
 namespace layer {
 // CPU identity deliberately omits long mode, APIC, AVX, NX and hardware virtualization.
 void Machine::cpuid() {
+    if (cluster) {
+        auto& cpu = *cluster->cores[cluster->selected];
+        cpu.q[AX]=r[AX];cpu.q[CX]=r[CX];cpu.cpuid();
+        for(int i=0;i<4;++i)r[i]=u32(cpu.q[i]);
+        return;
+    }
     u32 leaf = r[AX];
     r[AX] = r[BX] = r[CX] = r[DX] = 0;
     switch (leaf) {

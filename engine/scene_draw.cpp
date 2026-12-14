@@ -1,0 +1,321 @@
+#include "pipeline.h"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+
+namespace layer::gfx {
+namespace {
+constexpr Id tex2d=0x0de1,framebuffer=0x8d40,color0=0x8ce0,depthStencil=0x821a;
+constexpr Id rgba=0x4000,depthBit=0x100,stencilBit=0x400;
+constexpr Id nearest=0x2600,linear=0x2601,arrayBuffer=0x8892;
+constexpr Id depthTest=0xb71,stencilTest=0xb90,scissorTest=0xc11,blendTest=0xbe2;
+Id equation(unsigned i){
+    constexpr Id modes[]={0x8006,0x800a,0x800b,0x8007,0x8008};
+    ensure(i<5,"blend equation");
+    return modes[i];
+}
+Id factor(unsigned i){
+    switch(i){
+        case 1:return 1;
+        case 2:return 0x300;
+        case 3:return 0x302;
+        case 4:return 0x304;
+        case 5:return 0x306;
+        case 6:return 0x308;
+        case 7:return 0x8001;
+        case 8:return 0x8003;
+        case 0:case 17:return 0;
+        case 18:return 0x301;
+        case 19:return 0x303;
+        case 20:return 0x305;
+        case 21:return 0x307;
+        case 23:return 0x8002;
+        case 24:return 0x8004;
+        default:throw Error("blend factor");
+    }
+}
+void clip(Gl& gl,Batch& b){
+    if(b.clipped && b.state[2] && (b.lookup(2,b.state[2]).words[1]&(1<<14))){
+        auto& c=b.clip;
+        gl.Enable(scissorTest);
+        gl.Scissor(c[0],c[1],std::max(0,int(c[2])-int(c[0])),std::max(0,int(c[3])-int(c[1])));
+    }else gl.Disable(scissorTest);
+}
+void blend(Gl& gl,Batch& b){
+    u32 settings=b.state[1]?b.lookup(1,b.state[1]).words[3]:(15u<<27);
+    auto mask=settings>>27;
+    gl.ColorMask(mask&1,(mask>>1)&1,(mask>>2)&1,(mask>>3)&1);
+    if(settings&1){
+        gl.Enable(blendTest);
+        gl.BlendColor(b.blend[0],b.blend[1],b.blend[2],b.blend[3]);
+        gl.BlendEquationSeparate(equation((settings>>1)&7),equation((settings>>14)&7));
+        gl.BlendFuncSeparate(factor((settings>>4)&31),factor((settings>>9)&31),
+                             factor((settings>>17)&31),factor((settings>>22)&31));
+    }else gl.Disable(blendTest);
+}
+void depth(Gl& gl,Batch& b){
+    gl.Disable(depthTest);
+    gl.Disable(stencilTest);
+    if(!b.depth || !b.state[3])return;
+    auto& p=b.lookup(3,b.state[3]).words;
+    ensure(!(p[1]&256),"alpha test");
+    if(p[1]&1){
+        gl.Enable(depthTest);
+        gl.DepthMask((p[1]>>1)&1);
+        gl.DepthFunc(0x200+((p[1]>>2)&7));
+    }
+    if(p[2]&1){
+        gl.Enable(stencilTest);
+        constexpr Id fn[]={0x1e00,0,0x1e01,0x1e02,0x1e03,0x150a,0x8507,0x8508};
+        for(unsigned i=0;i<2;++i){
+            unsigned side=i?0x405:0x404;
+            u32 s=i && (p[3]&1)?p[3]:p[2];
+            gl.StencilFuncSeparate(side,0x200+((s>>1)&7),u8(b.stencil>>(8*i)),(s>>13)&255);
+            gl.StencilMaskSeparate(side,(s>>21)&255);
+            gl.StencilOpSeparate(side,fn[(s>>4)&7],fn[(s>>10)&7],fn[(s>>7)&7]);
+        }
+    }
+}
+void setProgram(Gl& gl,Id program,const Stage& stage,Shader& info,const char* uniform){
+    if(!info.constants)return;
+    int slot=gl.GetUniformLocation(program,uniform);
+    if(slot<0)return;
+    std::array<float,192*4> values{};
+    std::copy_n(stage.uniforms.begin(),std::min(stage.uniforms.size(),values.size()),values.begin());
+    gl.Uniform4fv(slot,info.constants,values.data());
+}
+} // namespace
+
+void Pipeline::target(Context& ctx,Batch& b){
+    auto& color=access(ctx,b.lookup(8,b.color).words[1]);
+    ensure(color.color(),"color attachment");
+    gl.ActiveTexture(0x84cf);
+    texture(color);
+    gl.BindFramebuffer(framebuffer,frame);
+    gl.FramebufferTexture2D(framebuffer,color0,tex2d,color.texture,0);
+    Id depthTexture=0;
+    if(b.depth){
+        auto& z=access(ctx,b.lookup(8,b.depth).words[1]);
+        ensure(z.depth() && z.levels[0].w==color.levels[0].w && z.levels[0].h==color.levels[0].h,
+               "depth attachment");
+        texture(z);
+        depthTexture=z.texture;
+    }
+    gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,depthTexture,0);
+    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"draw framebuffer");
+    clip(gl,b);
+    color.rendered|=1;
+}
+
+void Pipeline::clear(Context& ctx,Batch& b,Words p){
+    auto& dst=access(ctx,b.lookup(8,b.color).words[1]);
+    account(dst.rowBytes(0)*dst.levels[0].h);
+    target(ctx,b);
+    gl.ColorMask(1,1,1,1);
+    gl.DepthMask(1);
+    gl.StencilMaskSeparate(0x408,255);
+    gl.ClearColor(std::bit_cast<float>(p[1]),std::bit_cast<float>(p[2]),
+        std::bit_cast<float>(p[3]),std::bit_cast<float>(p[4]));
+    gl.ClearDepthf(float(std::bit_cast<double>(u64(p[5])|(u64(p[6])<<32))));
+    gl.ClearStencil(p[7]&255);
+    gl.Clear(((p[0]&1)?depthBit:0)|((p[0]&2)?stencilBit:0)|((p[0]&4)?rgba:0));
+    check("clear");
+}
+
+Id Pipeline::link(Batch& b){
+    u32 vertex=b.stages[0].program,fragment=b.stages[1].program;
+    u64 key=(u64(vertex)<<32)|fragment;
+    auto found=b.programs.find(key);
+    if(found!=b.programs.end())return found->second;
+    ensure(programCount<128,"program limit");
+    auto compile=[&](u32 handle,bool frag){
+        auto& o=b.lookup(4,handle);
+        if(o.native)return o.native;
+        ensure(o.source.size()==o.words[2],"incomplete shader");
+        o.shader=translateShader(o.source,frag);
+        auto* source=o.shader.glsl.c_str();
+        Id shader=gl.CreateShader(frag?0x8b30:0x8b31);
+        ensure(shader!=0,"GL shader limit");
+        gl.ShaderSource(shader,1,&source,nullptr);
+        gl.CompileShader(shader);
+        int ok=0;
+        gl.GetShaderiv(shader,0x8b81,&ok);
+        if(!ok){
+            char log[360]{};
+            gl.GetShaderInfoLog(shader,sizeof(log)-1,nullptr,log);
+            gl.DeleteShader(shader);
+            throw Error(std::string("shader compile: ")+log);
+        }
+        o.native=shader;
+        return shader;
+    };
+    Id vs=compile(vertex,false),fs=compile(fragment,true);
+    Id program=gl.CreateProgram();
+    ensure(program!=0,"GL program limit");
+    gl.AttachShader(program,vs);gl.AttachShader(program,fs);
+    gl.LinkProgram(program);
+    int ok=0;
+    gl.GetProgramiv(program,0x8b82,&ok);
+    if(!ok){
+        char log[360]{};
+        gl.GetProgramInfoLog(program,sizeof(log)-1,nullptr,log);
+        gl.DeleteProgram(program);
+        throw Error(std::string("shader link: ")+log);
+    }
+    b.programs.emplace(key,program);
+    ++programCount;
+    return program;
+}
+
+void Pipeline::bindTexture(Context& ctx,Batch& b,unsigned unit){
+    auto& stage=b.stages[1];
+    auto& view=b.lookup(6,stage.views[unit]).words;
+    auto& image=access(ctx,view[1]);
+    ensure(!image.depth() && view[1]!=b.lookup(8,b.color).words[1],"invalid feedback");
+    gl.ActiveTexture(0x84c0+unit);
+    texture(image);
+    u32 mode=stage.samplers[unit]?b.lookup(7,stage.samplers[unit]).words[1]:0;
+    auto wrap=[](unsigned n){return n==0?0x2901:n==4?0x8370:0x812f;};
+    gl.TexParameteri(tex2d,0x2802,wrap(mode&7));
+    gl.TexParameteri(tex2d,0x2803,wrap((mode>>3)&7));
+    gl.TexParameteri(tex2d,0x2800,(mode&(1<<13))?linear:nearest);
+    gl.TexParameteri(tex2d,0x2801,(mode&(1<<9))?linear:nearest);
+    constexpr Id channels[]={0x1903,0x1904,0x1905,0x1906,0,1};
+    for(unsigned i=0;i<4;++i){
+        auto swizzle=(view[5]>>(3*i))&7;
+        ensure(swizzle<6,"texture swizzle");
+        gl.TexParameteri(tex2d,0x8e42+i,channels[swizzle]);
+    }
+}
+
+void Pipeline::draw(Context& ctx,Batch& b,Words p){
+    const u32 count=p[1],mode=p[2];
+    if(!count || !p[4])return;
+    ensure(count<=65536 && mode<=6 && p[4]==1 && !p[6] && !p[7] && !p[11],"unsupported draw");
+    auto& layout=b.lookup(5,b.state[5]).words;
+    u32 attr=u32(layout.size()-1)/4;
+    ensure(attr && count<=budget/attr,"draw budget");
+    budget-=count*attr;
+    u32 indexStride=b.indices.stride;
+    const u8* index=nullptr;
+    if(p[3]){
+        auto& indices=access(ctx,b.indices.id);
+        // VirGL v1 sends the first index in DRAW_VBO units and mirrors it
+        // in bytes in SET_INDEX_BUFFER. Adding both skips alternate quads.
+        const u64 first=p[0]?u64(p[0])*indexStride:b.indices.position;
+        ensure(!indices.target && indexStride && first+u64(count)*indexStride<=indices.pixels.size(),"index range");
+        index=indices.pixels.data()+first;
+    }
+    // Expand the validated indices into a bounded, packed stream. Guest
+    // offsets never reach a GL pointer argument or index buffer on the host.
+    vertices.resize(size_t(count)*attr*4);
+    for(unsigned a=0;a<attr;++a){
+        auto format=layout[4+4*a];
+        bool fp=format>=28 && format<=31;
+        bool shorts=format>=60 && format<=63;
+        ensure(fp || shorts || (format>=64 && format<=67),"vertex format");
+        auto components=format-(fp?27:shorts?59:63);
+        unsigned element=components*(fp?4:shorts?2:1);
+        auto v=b.vertices[layout[3+4*a]];
+        auto& buf=access(ctx,v.id);
+        ensure(!buf.target,"vertex buffer");
+        u64 start=u64(v.position)+layout[1+4*a];
+        ensure(start+element<=buf.pixels.size(),"vertex offset");
+        const u64 available=buf.pixels.size()-start-element;
+        for(u32 i=0;i<count;++i){
+            i64 vertex=i64(p[0])+i;
+            if(index){
+                auto* q=index+i*indexStride;
+                vertex=i64(indexStride==1?*q:indexStride==2?le16(q):le32(q))+i32(p[5]);
+            }
+            ensure(vertex>=0 && vertex<=UINT32_MAX && u64(vertex)*v.stride<=available,"vertex range");
+            const auto* src=buf.pixels.data()+start+u64(vertex)*v.stride;
+            auto* dst=vertices.data()+4*(i*attr+a);
+            for(unsigned k=0;k<4;++k)
+                dst[k]=k>=components?float(k==3):fp?std::bit_cast<float>(le32(src+k*4)):
+                     shorts?float(int16_t(le16(src+k*2))):float(src[k])/255.f;
+        }
+    }
+    auto program=link(b);
+    auto& vs=b.lookup(4,b.stages[0].program).shader;
+    auto& fs=b.lookup(4,b.stages[1].program).shader;
+    ensure((vs.attributes>>attr)==0,"unbound vertex input");
+    target(ctx,b);
+    gl.UseProgram(program);
+    u32 rs=b.state[2]?b.lookup(2,b.state[2]).words[1]:0;
+    if(rs&8)return;
+    auto cull=(rs>>8)&3;
+    if(cull){
+        gl.Enable(0xb44);
+        gl.CullFace(cull==1?0x404:cull==2?0x405:0x408);
+        gl.FrontFace((rs&0x8000)?0x901:0x900);
+    }else gl.Disable(0xb44);
+    depth(gl,b);blend(gl,b);
+    auto& v=b.viewport;
+    auto dx=std::abs(v[0]),dy=std::abs(v[1]);
+    ensure(dx<=8192 && dy<=8192,"viewport size");
+    gl.Viewport(int(std::round(v[3]-dx)),int(std::round(v[4]-dy)),int(std::round(dx*2)),int(std::round(dy*2)));
+    bool halfZ=rs&4;
+    gl.DepthRangef(halfZ?v[5]:v[5]-v[2],v[5]+v[2]);
+    float view[]={v[0]<0?-1.f:1.f,v[1]<0?-1.f:1.f,halfZ?2.f:1.f,halfZ?-1.f:0.f};
+    gl.Uniform4fv(gl.GetUniformLocation(program,"layerView"),1,view);
+    setProgram(gl,program,b.stages[0],vs,"vc[0]");
+    setProgram(gl,program,b.stages[1],fs,"fc[0]");
+    for(unsigned k=0;k<16;++k)if(fs.samplers&(1u<<k)){
+        bindTexture(ctx,b,k);
+        gl.Uniform1i(gl.GetUniformLocation(program,("s"+std::to_string(k)).c_str()),k);
+    }
+    gl.BindBuffer(arrayBuffer,stream);
+    gl.BufferData(arrayBuffer,ptrdiff_t(vertices.size()*4),vertices.data(),0x88e0);
+    for(unsigned i=0;i<16;++i){
+        if(i>=attr){gl.DisableVertexAttribArray(i);continue;}
+        gl.EnableVertexAttribArray(i);
+        gl.VertexAttribPointer(i,4,0x1406,0,int(attr*16),reinterpret_cast<const void*>(uintptr_t(i*16)));
+    }
+    check("draw state");
+    gl.DrawArrays(mode,0,count);
+    check("draw");
+    ++stats.draws;stats.vertices+=count;
+}
+
+void Pipeline::blit(Context& ctx,Words p,bool copy){
+    auto& dst=access(ctx,p[copy?0:3]);
+    auto& src=access(ctx,p[copy?5:12]);
+    if(copy && !src.target && !dst.target){
+        ensure(p[2]<=dst.pixels.size() && p[7]<=src.pixels.size() &&
+               p[10]<=dst.pixels.size()-p[2] && p[10]<=src.pixels.size()-p[7],"buffer copy bounds");
+        account(p[10]);
+        std::memmove(dst.pixels.data()+p[2],src.pixels.data()+p[7],p[10]);
+        return;
+    }
+    u32 to=p[copy?1:4],from=p[copy?6:13];
+    ensure((&dst!=&src || to!=from) && src.color() && dst.color() &&
+           to<dst.levels.size() && from<src.levels.size(),"incompatible copy");
+    if(copy)ensure(!p[4] && !p[9] && p[12]==1,"image layers");
+    else ensure(!p[8] && p[11]==1 && !p[17] && p[20]==1 &&
+                !(p[0]&0x1c00) && (p[0]&255)==15,"blit mode");
+    auto box=[&](const Level& level,unsigned at,unsigned size){
+        i64 x=i32(p[at]),y=i32(p[at+1]),r=x+i32(p[size]),b=y+i32(p[size+1]);
+        ensure(x>=0 && y>=0 && r>=0 && b>=0 && x<=level.w && r<=level.w &&
+            y<=level.h && b<=level.h,"blit bounds");
+        return std::array<int,4>{int(x),int(y),int(r),int(b)};
+    };
+    auto a=box(src.levels[from],copy?7:15,copy?10:18);
+    auto b=box(dst.levels[to],copy?2:6,copy?10:9);
+    account(4u*std::abs(b[2]-b[0])*std::abs(b[3]-b[1]));
+    gl.ActiveTexture(0x84cf);
+    texture(src);texture(dst);
+    gl.Disable(scissorTest);
+    gl.BindFramebuffer(framebuffer,frame);
+    gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,0,0);
+    gl.FramebufferTexture2D(framebuffer,color0,tex2d,dst.texture,int(to));
+    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"blit target");
+    gl.BindFramebuffer(0x8ca8,readFrame);
+    gl.FramebufferTexture2D(0x8ca8,color0,tex2d,src.texture,int(from));
+    ensure(gl.CheckFramebufferStatus(0x8ca8)==0x8cd5,"blit source");
+    gl.BlitFramebuffer(a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],rgba,!copy && (p[0]&256)?linear:nearest);
+    check("blit");
+    dst.rendered|=1u<<to;
+}
+} // namespace layer::gfx

@@ -3,15 +3,22 @@
 
 namespace layer {
 u64 Machine::ioRead(u32 addr, int n) const {
+    if (blocks.gpu.mapped(addr))
+        return blocks.gpu.load(addr,n);
     if (blocks.tablet.mapped(addr))
         return blocks.tablet.load(addr, n);
     return display.read(addr, n);
 }
 
 void Machine::ioWrite(u32 addr, int n, u64 value) {
+    if (blocks.gpu.mapped(addr)) {
+        blocks.gpu.store(addr,n,value,ram);
+        if (blocks.gpu.irq()>=0) irq(blocks.gpu.irq());
+        return;
+    }
     auto& tablet = blocks.tablet;
     if (!tablet.mapped(addr)) {
-        display.write(addr, n, value);
+        if (!blocks.gpu.scanning()) display.write(addr, n, value);
         return;
     }
     tablet.store(addr, n, value, ram);

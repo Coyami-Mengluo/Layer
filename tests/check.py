@@ -4,12 +4,15 @@ import argparse
 import binascii
 import gzip
 import hashlib
+import io
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -36,9 +39,18 @@ def compiler():
     return path
 
 
-def build(main, output, sanitize=False):
+def build(main, output, sanitize=False, whp=False):
     sources = sorted((ROOT / "engine").glob("*.cpp"))
     flags = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"]
+    libraries=[]
+    if whp:
+        sources.append(ROOT / "tools/whp.cpp")
+        flags.append("-DLAYER_WHP")
+        libraries.append("-lwinhvplatform")
+    if sys.platform.startswith("linux"):
+        libraries.append("-ldl")
+    if os.name != "nt":
+        flags += ["-pthread"]
     if sanitize:
         flags += [
             "-fsanitize=address,undefined",
@@ -47,15 +59,16 @@ def build(main, output, sanitize=False):
         ]
     elif os.name == "nt":
         flags += ["-static"]
-    run(compiler(), *flags, "-I", ROOT / "engine", *sources, ROOT / main, "-o", output)
+    run(compiler(), *flags, "-I", ROOT / "engine", *sources, ROOT / main, *libraries, "-o", output)
 
 
-def direct_kernel(temp, tool, bits):
+def direct_kernel(temp, tool, bits, fixture=None):
     obj = temp / "guest.o"
     payload = temp / "payload"
     arch = "x86_64" if bits == 64 else "i386"
     addr = "0x100200" if bits == 64 else "0x100000"
-    src = ROOT / "tests" / f"guest{bits}.S"
+    label = fixture or bits
+    src = ROOT / "tests" / f"guest{label}.S"
     run(tool / ("clang" + EXE), f"--target={arch}-none-elf", "-c", src, "-o", obj)
     run(
         tool / ("ld.lld" + EXE),
@@ -78,8 +91,12 @@ def direct_kernel(temp, tool, bits):
     data[0x236] = int(bits == 64)
     begin = 1024 + (512 if bits == 64 else 0)
     binary = payload.read_bytes()
+    if fixture == "3D":
+        from tiles import scene
+
+        binary += scene()
     data[begin : begin + len(binary)] = binary
-    (temp / f"direct{bits}.bin").write_bytes(data)
+    (temp / f"direct{label}.bin").write_bytes(data)
 
 
 def boot_fixtures(tmp, cd, kernel):
@@ -140,6 +157,38 @@ def boot_fixtures(tmp, cd, kernel):
     (tmp / "partition.img").write_bytes(b"ANDROID!" + bytes(504))
     (tmp / "ota.img").write_bytes(b"CrAU" + struct.pack(">Q", 2) + bytes(500))
 
+
+def harmony_fixture(tmp):
+    prefix="openharmony-qemu-x86_64-x86_64_virt-phone"
+    def bundle(extra=False):
+        data=io.BytesIO()
+        with tarfile.open(fileobj=data,mode="w",format=tarfile.USTAR_FORMAT) as archive:
+            def put(name,payload):
+                header=tarfile.TarInfo(prefix+"/images/"+name)
+                header.size=len(payload)
+                archive.addfile(header,io.BytesIO(payload))
+            for name in ("updater","system","vendor","sys_prod","chip_prod","userdata"):
+                part=bytearray(4096)
+                if name=="userdata":
+                    struct.pack_into("<I",part,1024,0xf2f52010)
+                else:
+                    struct.pack_into("<H",part,1080,0xef53)
+                put(name+".img",part)
+            put("bzImage",(tmp/"directWide.bin").read_bytes())
+            put("ramdisk.img",gzip.compress(bytes(range(256))*4,compresslevel=0,mtime=0))
+            if extra:
+                put("system.img",bytes(4096))
+        return data.getvalue()
+    good=bundle()
+    (tmp/"oh.tar").write_bytes(good)
+    (tmp/"oh.tar.gz").write_bytes(gzip.compress(good,mtime=0))
+    damaged=bytearray(good)
+    damaged[512+4096+104]^=1
+    wrong=bytearray(good)
+    wrong[512+4096+512+1080]^=1
+    alias=good.replace(b"/images/system.img",b"/images/../bad.img")
+    return {"oh-truncated":good[:8192],"oh-checksum":damaged,"oh-fs":wrong,
+            "oh-duplicate":bundle(True),"oh-wrong-member":alias}
 
 def fixtures(tmp):
     ndk = Path(os.environ["ANDROID_NDK"]).resolve()
@@ -211,6 +260,10 @@ def fixtures(tmp):
         (tmp / name).write_bytes(data)
     for bits in (32, 64):
         direct_kernel(tmp, tool, bits)
+    direct_kernel(tmp,tool,64,"Smp")
+    direct_kernel(tmp,tool,64,"Wide")
+    direct_kernel(tmp,tool,64,"Screen")
+    direct_kernel(tmp,tool,64,"3D")
     kernel = (tmp / "direct64.bin").read_bytes()
     boot_fixtures(tmp, cd, kernel)
     small = (tmp / "direct32.bin").read_bytes()
@@ -256,6 +309,7 @@ def fixtures(tmp):
     (tmp / "mbr.img").write_bytes(linux_disk(kernel, "mbr", False))
     (tmp / "ext.img").write_bytes(linux_disk(kernel, None))
     invalid = {
+        **harmony_fixture(tmp),
         "empty": b"",
         "short": lab[:511],
         "misaligned": lab[:513],
@@ -317,11 +371,14 @@ def java_test(tmp):
         JAVA / "Touch.java",
         JAVA / "Pacer.java",
         JAVA / "BootOptions.java",
+        JAVA / "CpuPlan.java",
+        JAVA / "OpenHarmonyMedia.java",
         JAVA / "VerifiedMedia.java",
         JAVA / "PasteText.java",
+        ROOT / "tests/HarmonyImport.java",
         ROOT / "tests/ConsoleTest.java",
     )
-    run(java / ("java" + EXE), "-cp", tmp, "dev.layer.vm.ConsoleTest")
+    run(java / ("java" + EXE), "-cp", tmp, "dev.layer.vm.ConsoleTest",tmp)
 
 
 def digest(path):
@@ -366,7 +423,70 @@ def capture_test(runner, tmp):
     print("RGB capture and file protection OK")
 
 
-def desktop_session(runner, path, tmp):
+def graphics_test(runner,tmp,whp):
+    """Verify the full guest PCI path, not just a host-side GL draw."""
+    frames=[]
+    image=tmp / "direct3D.bin"
+    for index,steps in enumerate((250000, 194000000)):
+        target=tmp / f"tiles{index}.ppm"
+        cmd=[runner,image,"--ram",64,"--gpu3d","--display","640x480","--capture",target]
+        probe=run(*cmd,"--steps",steps,capture_output=True,timeout=120)
+        metrics=probe.stderr.decode(errors="replace")
+        draws=re.search(r"draws=(\d+)",metrics)
+        if (b"3D" not in probe.stdout or b"!" in probe.stdout or not draws or
+            int(draws[1])<1+index*30 or metrics.count("errors=0")!=2):
+            raise RuntimeError(f"3D queue failed: {metrics}")
+        data=target.read_bytes()
+        header=b"P6\n640 480\n255\n"
+        pixels=data[len(header):]
+        if not data.startswith(header) or len(pixels)!=640*480*3:
+            raise RuntimeError("Unexpected 3D framebuffer")
+        blue=teal=pale=0
+        for p in range(0,len(pixels),39):
+            r,g,b=pixels[p:p+3]
+            if b>130 and b>g*1.4:blue+=1
+            if g>85 and g>2*r and b<g*1.3:teal+=1
+            if r>100 and b>200 and b>r:pale+=1
+        if min(blue,teal,pale)<150:
+            raise RuntimeError(f"Missing geometry {blue}, {teal}, {pale}")
+        frames.append(pixels)
+        print(next(line for line in metrics.splitlines() if line.startswith("Layer 3D ")))
+    if sum(a!=b for a,b in zip(*frames))<35000:
+        raise RuntimeError("3D uniform update did not move the scene")
+    if whp:
+        run(runner,image,"--ram",64,"--gpu3d","--display","640x480",
+            "--whp",4,"--expect","3D",timeout=30)
+    print("3D guest, texture, indices, movement and scanout OK")
+
+
+def harmony_session(runner,path,tmp):
+    """Exercise the real uncompressed x86-64 phone archive in a disposable overlay."""
+    if path.name.lower().endswith((".tar.gz",".tgz")):
+        tar=tmp/"OpenHarmony.tar"
+        java=Path(os.environ["JAVA_HOME"])/"bin"/("java"+EXE)
+        run(java,"-Xmx96m","-cp",tmp,"dev.layer.vm.HarmonyImport",path,tar,timeout=900)
+        path=tar
+    base=digest(path)
+    dest=tmp/"harmony.ppm"
+    delta=tmp/"harmony.delta"
+    print("Starting OpenHarmony phone",flush=True)
+    result=run(runner,path,"--ram",2048,"--cores",2,"--display","720x1280",
+               "--gpu","--delta",delta,"--steps",280000000000,"--capture",dest,
+               stdout=subprocess.PIPE,timeout=18000)
+    log=result.stdout
+    raw=dest.read_bytes()
+    header=b"P6\n720 1280\n255\n"
+    frame=raw[len(header):]
+    palette={frame[i:i+3] for i in range(0,len(frame),213)}
+    if not (b"bootevent.launcher.ready" in log and b"boot complete now" in log
+            and raw.startswith(header) and len(frame)==720*1280*3 and len(palette)>300):
+        raise RuntimeError("OpenHarmony desktop was not confirmed")
+    if base!=digest(path):
+        raise RuntimeError("OpenHarmony archive changed")
+    print(f"OpenHarmony boot and 720x1280 display OK. SHA-256 {base}")
+
+
+def desktop_session(runner, path, tmp, whp=False, graphics=False):
     """Check the Live user's GNOME session and the rendered framebuffer."""
     expected = "bfd1cee02bc4f35db939e69b934ba49a39a378797ce9aee20f6e3e3e728fefbf"
     if digest(path) != expected:
@@ -390,6 +510,9 @@ def desktop_session(runner, path, tmp):
         "printf 'LAYER_%s_OK\\n' GNOME\r"
     )
     dest = tmp / "gnome.ppm"
+    cpu_args=["--whp",180] if whp else ["--sample",10000000000,"--steps",320000000000,"--cores",2]
+    if graphics:
+        command=command.replace("printf 'LAYER_", "grep -q virtio_gpu_dri.so /proc/$(pgrep -x gnome-shell|head -1)/maps && printf 'LAYER_")
     print("Starting GNOME on the original Ubuntu Desktop Live ISO", flush=True)
     result = run(
         runner,
@@ -410,15 +533,19 @@ def desktop_session(runner, path, tmp):
         command,
         "--expect",
         "LAYER_GNOME_OK",
-        "--sample",
-        10000000000,
-        "--steps",
-        320000000000,
+        *cpu_args,
+        "--gpu3d" if graphics else "--gpu",
         "--capture",
         dest,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         timeout=14400,
     )
+    diagnostics=result.stderr.decode(errors="replace")
+    print(diagnostics[-1100:])
+    if graphics and (not re.search(r"draws=[1-9]\d+",diagnostics)
+                     or re.search(r"errors=[1-9]",diagnostics)):
+        raise RuntimeError("GNOME 3D commands failed")
     frame = dest.read_bytes()
     header = b"P6\n1024 768\n255\n"
     if not frame.startswith(header) or len(frame) != len(header) + 1024 * 768 * 3:
@@ -646,6 +773,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--runner-only", action="store_true")
+    parser.add_argument("--whp",action="store_true",help="Build optional Windows x64 hardware runner")
+    parser.add_argument("--gpu3d",action="store_true",help="Test the optional EGL and OpenGL ES 3 path")
+    parser.add_argument("--openharmony",type=Path,help="Boot the OpenHarmony x86-64 phone tar or tar.gz")
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine64", type=Path)
     parser.add_argument("--alpine-arm64", type=Path)
@@ -691,6 +821,8 @@ def main():
         help="Also start the Ubuntu Desktop Live session and verify graphics",
     )
     args = parser.parse_args()
+    if args.whp and (os.name!="nt" or platform.machine().lower() not in ("amd64","x86_64")):
+        parser.error("--whp requires Windows x64")
     if args.gnome and (not args.ubuntu_desktop or args.runner_only):
         parser.error("--gnome requires --ubuntu-desktop and a boot test")
     BUILD.mkdir(exist_ok=True)
@@ -698,6 +830,9 @@ def main():
     have_runner = any(
         (
             args.runner_only,
+            args.gpu3d,
+            args.openharmony,
+            args.whp,
             args.alpine32,
             args.alpine64,
             args.alpine_arm64,
@@ -713,7 +848,7 @@ def main():
         )
     )
     if have_runner:
-        build("tools/runner.cpp", runner, args.sanitize)
+        build("tools/runner.cpp", runner, args.sanitize,args.whp)
         if args.runner_only:
             print(runner)
             return
@@ -726,6 +861,8 @@ def main():
         java_test(tmp)
         if have_runner:
             capture_test(runner, tmp)
+        if args.gpu3d:
+            graphics_test(runner,tmp,args.whp)
         for path, arch in (
             (args.freedos, "dos"),
             (args.android9, "android9"),
@@ -743,7 +880,9 @@ def main():
             if path:
                 guest_test(runner, path.resolve(), arch, args.full, tmp)
         if args.gnome:
-            desktop_session(runner, args.ubuntu_desktop.resolve(), tmp)
+            desktop_session(runner, args.ubuntu_desktop.resolve(), tmp,args.whp,args.gpu3d)
+        if args.openharmony:
+            harmony_session(runner,args.openharmony.resolve(),tmp)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #include "vm.h"
+#include <android/native_window_jni.h>
 #include <climits>
 #include <jni.h>
 #include <memory>
@@ -31,13 +32,15 @@ struct Session {
     std::unique_ptr<Image> blank, rd;
     std::unique_ptr<File> raw;
     std::unique_ptr<Disk> destination;
+    // The EGL surface in vm is destroyed before this native reference.
+    std::unique_ptr<ANativeWindow,decltype(&ANativeWindow_release)> window{nullptr,ANativeWindow_release};
     Machine vm;
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
                      const std::string& cmd, int width, int height, bool screenFirst, int target,
-                     const std::string& entry)
+                     const std::string& entry, int cores, int gpu, bool translate)
         : base(dir + "/base"), config(inspect(base, target, entry)),
-          disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux())
+          disk(base, (config.kind == Boot::Hard || config.kind == Boot::Floppy || config.diskLinux() || config.openHarmony)
                              ? dir + "/system.delta"
                              : ""),
           vm(memory) {
@@ -62,6 +65,11 @@ struct Session {
             vm.display.configure(width, height);
             vm.screenFirst = screenFirst;
         }
+        vm.setCores(cores);
+        if(gpu<0 || gpu>2)throw Error("虚拟显卡配置无效");
+        vm.virtioGpu=gpu!=0;
+        vm.graphics3D=gpu==2;
+        vm.translateBlocks=translate;
         vm.cooperative = true;
         vm.boot(base, disk, config, destination.get(), fromHard, cmd, rd.get());
     }
@@ -116,10 +124,10 @@ JNIEXPORT jstring JNICALL Java_dev_layer_vm_Core_inspect(JNIEnv* e, jclass, jstr
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_open(JNIEnv* e, jclass, jstring dir, jint memory,
                                                     jboolean hard, jboolean externalInitrd, jstring cmd,
                                                     jint width, jint height, jboolean screenFirst,
-                                                    jint target, jstring entry) {
+                                                    jint target, jstring entry, jint cores, jint gpu,jboolean translate) {
     try {
         return reinterpret_cast<jlong>(new Session(utf(e, dir), memory, hard, externalInitrd, utf(e, cmd),
-                                                   width, height, screenFirst, target, utf(e, entry)));
+                                                   width, height, screenFirst, target, utf(e, entry),cores,gpu,translate));
     } catch (const std::bad_alloc&) {
         fail(e, "内存不足，请选择较小的虚拟内存");
     } catch (const std::exception& x) {
@@ -248,8 +256,36 @@ JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_frame(JNIEnv* e, jclass, jlo
 // The worker owns the reusable Java array until a draw is queued. Only
 // copy changed scanlines. The high half of the return value is the first
 // line, and the low half is the exclusive end.
+JNIEXPORT jboolean JNICALL Java_dev_layer_vm_Core_window(JNIEnv* e,jclass,jlong key,jobject surface){
+    try{
+        auto& s=handle(key);
+        decltype(s.window) next(surface ? ANativeWindow_fromSurface(e,surface):nullptr,ANativeWindow_release);
+        bool active=s.vm.gpu().window(next.get());
+        s.window=std::move(next);
+        return active && s.window!=nullptr;
+    }catch(const std::exception& x){fail(e,x.what());return false;}
+}
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_publish(JNIEnv* e,jclass,jlong key,jobject pointer,
+                                                     jboolean refresh){
+    try{
+        auto* p=pointer?static_cast<u8*>(e->GetDirectBufferAddress(pointer)):nullptr;
+        auto n=p?e->GetDirectBufferCapacity(pointer):-1;
+        if(n<0)throw Error("无效的共享显示缓冲区");
+        return handle(key).vm.gpu().publish(refresh,{p,size_t(n)});
+    }catch(const std::exception& x){fail(e,x.what());return -1;}
+}
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_readbacks(JNIEnv*,jclass,jlong key){
+    auto* driver=handle(key).vm.gpu().renderer();
+    return driver?jlong(driver->stats().readbacks):0;
+}
 JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_video(JNIEnv* e, jclass, jlong key, jintArray pixels,
                                                     jboolean refresh) {
+    auto& session=handle(key);
+    if(session.window){
+        Java_dev_layer_vm_Core_window(e,nullptr,key,nullptr);
+        if(e->ExceptionCheck())return 0;
+        refresh=true;
+    }
     auto& d = handle(key).vm.display;
     if (!d.active() || !pixels || (!refresh && !d.dirty()))
         return 0;
@@ -265,6 +301,32 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_video(JNIEnv* e, jclass, jlong key
     e->ReleasePrimitiveArrayCritical(pixels, out, 0);
     d.clean();
     return jint((top << 16) | end);
+}
+
+// A direct buffer decouples Surface recreation and GL uploads from the guest.
+// Keep BGRX intact. The presentation shader performs the channel swizzle.
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_stage(JNIEnv* e, jclass, jlong key, jobject pixels,
+                                                    jboolean refresh) {
+    auto& d=handle(key).vm.display;
+    if(!d.active() || (!refresh && !d.dirty()))return 0;
+    if(!pixels)return -1;
+    auto* out=static_cast<u8*>(e->GetDirectBufferAddress(pixels));
+    return jlong(d.stage(out,size_t(e->GetDirectBufferCapacity(pixels)),refresh));
+}
+
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_online(JNIEnv*, jclass, jlong key){
+    return jint(handle(key).vm.online());
+}
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_draws(JNIEnv*,jclass,jlong key){
+    auto* driver=handle(key).vm.gpu().renderer();
+    return driver?jlong(driver->stats().draws):0;
+}
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_graphicsErrors(JNIEnv*,jclass,jlong key){
+    return jlong(handle(key).vm.gpu().errors());
+}
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_translated(JNIEnv*,jclass,jlong key){
+    const auto stats=handle(key).vm.translationStats();
+    return stats.unavailable?-1:jlong(stats.instructions);
 }
 
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_count(JNIEnv*, jclass, jlong key) {

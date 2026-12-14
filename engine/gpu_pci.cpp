@@ -1,0 +1,186 @@
+#include "gpu.h"
+#include "display.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+
+namespace layer {
+namespace {
+constexpr unsigned doorbell=0x100,irqRegister=0x200,config=0x300;
+constexpr u8 ready=4,featuresOk=8,needsReset=64,failed=128;
+bool inside(std::span<const u8> ram,u64 at,u64 n){
+    return at<=ram.size() && n<=ram.size()-at;
+}
+void capability(u8* c,u8 next,u8 type,u32 at,u32 size){
+    c[0]=9;c[1]=next;c[2]=type==2?20:16;c[3]=type;
+    put32(c+8,at);put32(c+12,size);
+}
+} // namespace
+
+void VirtGpu::attach(Display& display,bool accelerated) {
+    if(!display.active()) throw Error("虚拟显卡需要启用屏幕");
+    if(accelerated)scene=std::make_unique<gfx::Scene>();
+    output=&display;
+}
+
+u32 VirtGpu::pciRead(u8 reg) const {
+    if(!output || reg>252)return ~0u;
+    u8 cfg[256]{};
+    put32(cfg,0x10501af4);
+    put16(cfg+4,command);
+    put16(cfg+6,0x10|(isr?8:0));
+    put32(cfg+8,0x03800001);
+    put32(cfg+16,bar);
+    put32(cfg+0x2c,0x00101af4);
+    cfg[0x34]=0x40;cfg[0x3c]=line;cfg[0x3d]=1;
+    capability(cfg+0x40,0x50,1,0,56);
+    capability(cfg+0x50,0x64,2,doorbell,4);
+    put32(cfg+0x60,2);
+    capability(cfg+0x64,0x74,3,irqRegister,1);
+    capability(cfg+0x74,0,4,config,16);
+    return le32(cfg+reg);
+}
+
+void VirtGpu::pciWrite(u8 reg,u32 mask,u32 value) {
+    auto merge=[&](u32 old) {return (old&~mask)|(value&mask);};
+    if(reg==4)command=u16(merge(command)&0x406);
+    if(reg==0x10)bar=merge(bar)&~4095u;
+    if(reg==0x3c){
+        u8 pin=u8(merge(line));
+        if(pin==14 || (pin>=9 && pin<=11))line=pin;
+    }
+}
+
+u64 VirtGpu::load(u32 address,int width) const {
+    if(!mapped(address)||width<1||width>8)return ~0ULL;
+    unsigned off=address-bar;
+    if(off==irqRegister){u8 v=isr;isr=0;return v;}
+    u8 data[64]{};
+    if(off>=config && off<config+16){
+        off-=config;
+        put32(data+8,1); // single scanout
+        put32(data+12,scene?1:0);
+    } else if(off<56){
+        put32(data,deviceBank);put32(data+4,deviceBank==0?features():deviceBank==1?1u:0u);
+        put32(data+8,driverBank);
+        if(driverBank<2)put32(data+12,accepted[driverBank]);
+        put16(data+16,0xffff);put16(data+18,2);
+        data[20]=status;
+        put16(data+22,select);
+        if(select<2){
+            const auto& q=rings[select];
+            put16(data+24,q.size);put16(data+26,0xffff);
+            put16(data+28,q.enabled);put16(data+30,select);
+            put64(data+32,q.desc);put64(data+40,q.available);put64(data+48,q.used);
+        }
+    } else return 0;
+    u64 result=0;
+    std::memcpy(&result,data+off,width);
+    return result;
+}
+
+void VirtGpu::reset(){
+    if(scene)scene->reset();
+    rings[0]=rings[1]=Ring{};
+    select=status=isr=0;
+    deviceBank=driverBank=accepted[0]=accepted[1]=0;
+    objects.clear();allocated=selected=cursor=0;
+    cursorX=cursorY=hotX=hotY=0;
+    region={};
+}
+
+void VirtGpu::store(u32 address,int width,u64 v,std::span<u8> ram) {
+    if(!mapped(address)||width<1||width>8)return;
+    unsigned off=address-bar;
+    if(off==doorbell || off==doorbell+2) {
+        if((command&4) && (status&(ready|featuresOk|needsReset|failed))==(ready|featuresOk)
+            && u16(v)<2)notify(u16(v),ram);
+        return;
+    }
+    if(off==0 && width==4)deviceBank=u32(v);
+    else if(off==8 && width==4)driverBank=u32(v);
+    else if(off==12 && width==4 && driverBank<2 && !(status&featuresOk))
+        accepted[driverBank]=u32(v);
+    else if(off==20 && width==1){
+        if(!u8(v)){reset();return;}
+        status=u8(v)|(status&needsReset);
+        if((status&featuresOk) && ((accepted[0]&~features()) || accepted[1]!=1))status&=~featuresOk;
+    }else if(off==22 && width==2)select=u16(v);
+    else if(select<2){
+        auto& q=rings[select];
+        if(q.enabled)return;
+        if(off==24 && width==2 && v && v<=slots && !(v&(v-1)))q.size=u16(v);
+        if(off==28 && width==2 && v==1)q.enabled=true;
+        if(off>=32 && off<56){
+            auto& dest=off<40?q.desc:off<48?q.available:q.used;
+            if(width==8 && !(off&7))dest=v;
+            else if(width==4 && !(off&3)){
+                unsigned shift=(off&4)*8;
+                dest=(dest&~(0xffffffffULL<<shift))|(u64(u32(v))<<shift);
+            }
+        }
+    }
+}
+
+void VirtGpu::notify(unsigned which,std::span<u8> ram){
+    auto& q=rings[which];
+    auto invalid=[&]{status|=needsReset;isr|=2;++rejected;};
+    if(!q.enabled)return;
+    if(!q.size || q.size>slots || (q.size&(q.size-1)) || (q.desc&15) || (q.available&1) ||
+       (q.used&3) || !inside(ram,q.desc,16*q.size) || !inside(ram,q.available,4+2*q.size) ||
+       !inside(ram,q.used,4+8*q.size))return invalid();
+    auto* available=ram.data()+q.available;
+    auto* used=ram.data()+q.used;
+    unsigned count=u16(le16(available+2)-q.read);
+    if(count>q.size)return invalid();
+    while(count--){
+        u16 head=le16(available+4+(q.read%q.size)*2);
+        u32 bytes=0;
+        if(!submit(which==1,q,head,ram,bytes))return invalid();
+        auto* dest=used+4+(q.written%q.size)*8;
+        put32(dest,head); put32(dest+4,bytes);
+        ++q.read;++q.written;
+        put16(used+2,q.written);
+        if(!(le16(available)&1))isr|=1;
+    }
+}
+
+// Snapshot the complete descriptor chain and input packet before responding.
+// Rings are untrusted. Re-read neither descriptor lengths nor destinations
+// after writing a response, even if the guest aliases ring memory.
+bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes){
+    std::array<Segment,slots> dest;
+    std::array<bool,slots> seen{};
+    unsigned buffers=0;
+    u64 room=0;
+    Bytes packet;
+    for(;;){
+        if(head>=q.size || seen[head])return false;
+        seen[head]=true;
+        auto* d=ram.data()+q.desc+16*head;
+        u64 addr=le64(d);
+        u32 n=le32(d+8);
+        u16 flags=le16(d+12);
+        if((flags&~3u) || !inside(ram,addr,n))return false;
+        if(flags&2){
+            dest[buffers++]={addr,n};
+            room+=n;
+        }else{
+            if(buffers || n>packetLimit-packet.size())return false;
+            packet.insert(packet.end(),ram.data()+addr,ram.data()+addr+n);
+        }
+        if(!(flags&1))break;
+        head=le16(d+14);
+    }
+    if(packet.size()<24 || (!pointer && room<24))return false;
+    Bytes answer=execute(packet,pointer,ram);
+    if(answer.size()>room)return false;
+    bytes=0;
+    for(unsigned i=0;i<buffers && bytes<answer.size();++i){
+        auto n=std::min<size_t>(dest[i].length,answer.size()-bytes);
+        std::memcpy(ram.data()+dest[i].address,answer.data()+bytes,n);
+        bytes+=u32(n);
+    }
+    return true;
+}
+} // namespace layer

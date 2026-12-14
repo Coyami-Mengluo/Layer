@@ -219,8 +219,16 @@ Disk::Disk(Image& img, const std::string& path) : base(&img) {
     }
 }
 
+Disk::Disk(Disk& container,u64 offset,u64 bytes,bool writable)
+    : parent(&container),origin(offset),length(bytes),writeWindow(writable) {
+    if (container.parent || offset%512 || bytes<512 || offset>container.size()
+        || bytes>container.size()-offset || (writable && !container.writable()))
+        throw Error("镜像分区范围或写入模式无效");
+}
+
 void Disk::read(u64 at, void* dst, size_t n) {
     checkRange(size(), at, n);
+    if (parent) return parent->read(origin+at,dst,n);
     if (raw) {
         raw->read(at, dst, n);
         return;
@@ -246,6 +254,10 @@ void Disk::read(u64 at, void* dst, size_t n) {
 
 void Disk::write(u64 at, const void* src, size_t n) {
     checkRange(size(), at, n);
+    if (parent) {
+        if (!writeWindow) throw Error("此分区为只读");
+        return parent->write(origin+at,src,n);
+    }
     if (raw) {
         raw->write(at, src, n);
         raw->flush();
@@ -280,6 +292,7 @@ void Disk::write(u64 at, const void* src, size_t n) {
 }
 
 void Disk::flush() {
+    if (parent) return parent->flush();
     if (raw)
         raw->flush();
     if (delta)
@@ -287,6 +300,7 @@ void Disk::flush() {
 }
 
 void Disk::sync() {
+    if (parent) return parent->sync();
     if (raw)
         raw->sync();
     if (delta)
@@ -728,6 +742,15 @@ Boot detect(Image& img, BootMenu& menu) {
         return b;
     }
     auto h = img.read(0, 512);
+    if (!img.qcow() && same(h.data()+257,"ustar") && openHarmonyTar(img,b)) {
+        if (!kernelImage(img,b.linuxImage,b) || b.kind!=Boot::Kernel || !b.longKernel || b.arm64)
+            throw Error("OpenHarmony 缺少 x86-64 Linux 内核");
+        b.format="TAR";
+        b.id="ohos-x64";
+        b.title="OpenHarmony /images/bzImage";
+        b.detail="OpenHarmony · x86-64";
+        return b;
+    }
     if (img.size() <= 128 * 1024 * 1024 && kernelImage(img, {0, u32(img.size())}, b)) {
         b.format = b.arm64 ? "Image" : "bzImage";
         b.id = "kernel";
@@ -856,6 +879,7 @@ std::string BootMenu::description() const {
             if (ch < 32 || ch > 126 || ch == '|')
                 ch = '_';
         std::string type = e.androidX86                         ? "android"
+                           : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
                            : e.ubuntuDesktop                    ? "ubuntu-desktop"
                            : e.casper                           ? "casper"
@@ -870,6 +894,14 @@ std::string BootMenu::description() const {
 }
 
 std::string Boot::defaultArgs(bool writable) const {
+    if (openHarmony)
+        return "sn=Layer init=/bin/init hardware=virt root=/dev/ram0 rw ohos.boot.hardware=virt"
+               " ohos.required_mount.system=/dev/block/vdb@/usr@ext4@ro,barrier=1@wait,required"
+               " ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required"
+               " ohos.required_mount.sys_prod=/dev/block/vdd@/sys_prod@ext4@rw,barrier=1@wait,required"
+               " ohos.required_mount.chip_prod=/dev/block/vde@/chip_prod@ext4@rw,barrier=1@wait,required"
+               " ohos.required_mount.data=/dev/block/vdf@/data@f2fs@nosuid,nodev,noatime,usrquota,"
+               "grpquota,prjquota@wait,required,reservedsize=104857600 rw";
     if (casper)
         return "boot=casper live-media=/dev/vda noprompt";
     if (diskLinux()) {

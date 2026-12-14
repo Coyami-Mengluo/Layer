@@ -55,6 +55,18 @@ final class BootOptions {
             return type.equals("ubuntu-desktop");
         }
 
+        boolean harmony() {
+            return type.equals("openharmony");
+        }
+
+        boolean multiCore() {
+            return linux() && arch==X64;
+        }
+
+        boolean virtioGpu() {
+            return linux() && arch!=ARM;
+        }
+
         boolean live() {
             return desktop() || type.equals("casper");
         }
@@ -77,7 +89,8 @@ final class BootOptions {
         String system() {
             if (!linux())
                 return method();
-            return (desktop() ? "Ubuntu Desktop"
+            return (harmony() ? "OpenHarmony"
+                          : desktop() ? "Ubuntu Desktop"
                                    : live()                ? "Linux Live"
                                    : android()             ? "Android-x86"
                                    : type.equals("debian") ? "Debian 安装器"
@@ -91,6 +104,8 @@ final class BootOptions {
                 return "";
             if (android())
                 return ANDROID + (alternate ? "" : " DEBUG=1");
+            if (harmony())
+                return alternate ? "loglevel=7" : "";
             if (alternate && !maintenance())
                 return SHELL;
             if (live())

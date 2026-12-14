@@ -1,0 +1,148 @@
+#include "pipeline.h"
+#include <algorithm>
+#include <exception>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace layer::gfx {
+void Scene::capabilities(u8* out){
+    // VirGL capset 1. Only the formats accepted by the data path appear
+    // here. The four masks each cover 512 format codes.
+    std::fill_n(out,capBytes,0);
+    auto bit=[&](unsigned group,u32 f){out[4+64*group+f/8]|=u8(1<<(f&7));};
+    put32(out,1);
+    for(u32 f:{1,2,67,134}){bit(0,f);bit(1,f);}
+    for(u32 f:{64,65})bit(0,f);
+    for(u32 f:{16,19,21}){bit(0,f);bit(2,f);}
+    for(u32 f:{28,29,30,31,60,61,62,63,64,65,66,67})bit(3,f);
+    put32(out+65*4,1u<<7);  // separate RGB and alpha equations
+    put32(out+66*4,120);    // baseline shading language
+    put32(out+67*4,1);
+    put32(out+70*4,1);      // one color buffer
+    put32(out+71*4,1);
+    put32(out+72*4,0x7f);   // points, lines, triangles
+    put32(out+75*4,1);
+}
+
+struct Scene::Owner {
+    using Request=std::function<void(Pipeline&)>;
+    std::mutex mutex;
+    std::condition_variable wake,finished;
+    Request* loan=nullptr;
+    std::exception_ptr exception;
+    bool running=false,quit=false,ok=false;
+    std::string renderer,message;
+    Statistics stats;
+    std::thread worker;
+
+    Owner():worker([this]{work();}){
+        std::unique_lock lock(mutex);
+        finished.wait(lock,[&]{return running || exception;});
+        if(exception){
+            lock.unlock();
+            worker.join();
+            std::rethrow_exception(exception);
+        }
+    }
+    ~Owner(){
+        {
+            std::lock_guard lock(mutex);
+            quit=true;
+        }
+        wake.notify_one();
+        worker.join();
+    }
+    void work() noexcept{
+        try{
+            Pipeline pipeline;
+            std::unique_lock lock(mutex);
+            renderer=pipeline.gl.name;
+            running=true;
+            finished.notify_one();
+            for(;;){
+                wake.wait(lock,[&]{return loan || quit;});
+                if(quit)return;
+                auto* current=loan;
+                lock.unlock();
+                try {
+                    (*current)(pipeline);
+                    ok=true;
+                }catch(const std::exception& e){
+                    ok=false;
+                    ++pipeline.stats.errors;
+                    message=e.what();
+                    if(pipeline.trace && pipeline.stats.errors<150)
+                        std::fprintf(stderr,"Layer 3D: %s\n",message.c_str());
+                }
+                lock.lock();
+                stats=pipeline.stats;
+                loan=nullptr;
+                finished.notify_one();
+            }
+        }catch(...){
+            std::lock_guard guard(mutex);
+            exception=std::current_exception();
+            finished.notify_one();
+        }
+    }
+    bool call(Request job){
+        std::unique_lock lock(mutex);
+        if(exception)std::rethrow_exception(exception);
+        loan=&job;
+        wake.notify_one();
+        finished.wait(lock,[&]{return !loan || exception;});
+        if(exception)std::rethrow_exception(exception);
+        return ok;
+    }
+};
+
+Scene::Scene():owner(std::make_unique<Owner>()){}
+Scene::~Scene()=default;
+void Scene::reset(){owner->call([](Pipeline& p){p.reset();});}
+bool Scene::create(const u8* params){return owner->call([&](Pipeline& p){p.create(params);});}
+void Scene::release(u32 id){owner->call([&](Pipeline& p){p.release(id);});}
+bool Scene::context(u32 id,bool create){
+    return owner->call([&](Pipeline& p){p.context(id,create);});
+}
+bool Scene::reference(u32 id,u32 resource,bool add){
+    return owner->call([&](Pipeline& p){p.reference(id,resource,add);});
+}
+bool Scene::transfer(u32 id,const Upload& rect,std::span<const Segment> pages,
+                    std::span<u8> mem,bool toHost){
+    return owner->call([&](Pipeline& p){p.transfer(id,rect,pages,mem,toHost);});
+}
+bool Scene::scan(u32 id,Bytes& pixels,u32 x,u32 y,u32 width,u32 height){
+    return owner->call([&](Pipeline& p){p.scan(id,pixels,x,y,width,height);});
+}
+bool Scene::window(void* nativeWindow){
+    bool ready=false;
+    return owner->call([&](Pipeline& p){ready=p.gl.attach(nativeWindow);}) && ready;
+}
+bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
+    bool sent=false;
+    return owner->call([&](Pipeline& p){
+        auto& image=p.find(id);
+        ensure(image.color() && image.valid({x,y,0,w,h,1,0,0,0,0}),"scanout bounds");
+        auto& gl=p.gl;
+        int width=0,height=0;
+        if(!gl.extent(width,height))return;
+        gl.ActiveTexture(0x84cf);
+        p.texture(image);
+        gl.BindFramebuffer(0x8ca9,0);
+        gl.BindFramebuffer(0x8ca8,p.readFrame);
+        gl.FramebufferTexture2D(0x8ca8,0x8ce0,0x0de1,image.texture,0);
+        if(gl.CheckFramebufferStatus(0x8ca8)!=0x8cd5)return;
+        gl.Disable(0x0c11);
+        gl.BlitFramebuffer(x,y,x+w,y+h,0,0,width,height,0x4000,0x2600);
+        sent=gl.GetError()==0 && gl.swap();
+    }) && sent;
+}
+bool Scene::submit(u32 id,std::span<const u8> packet){
+    return owner->call([&](Pipeline& p){p.submit(id,packet);});
+}
+Statistics Scene::stats()const{return owner->stats;}
+const std::string& Scene::message()const{return owner->message;}
+const std::string& Scene::device()const{return owner->renderer;}
+} // namespace layer::gfx

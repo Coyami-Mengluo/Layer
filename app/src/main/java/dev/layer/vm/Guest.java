@@ -14,6 +14,10 @@ final class Guest {
     static final int MAX_MEMORY = 3072, MAX_DISK = 65536, MAX_MIPS = 1000;
     int kind, ram, blank, bits, maxMips;
     int idleScale = 1;
+    int cores = 1;
+    boolean autoCores;
+    boolean gl = true, virtioGpu, gpu3d;
+    boolean translate=true;
     boolean fromDisk, fullScreen, externalInitrd, alpine, debianInstaller, customParams;
     boolean lab64, androidX86, arm64;
     // These values are shared with Boot::Target in media.h.
@@ -41,8 +45,25 @@ final class Guest {
     }
 
     boolean canTarget() {
-        return kind == FLOPPY || kind == CD || kind == LINUX;
+        return kind == FLOPPY || kind == CD || (kind == LINUX && !harmony());
     }
+
+    boolean harmony() {
+        return current != null && current.harmony();
+    }
+
+    int runningCores() {
+        return !fromDisk && current!=null && current.multiCore() ? cores : 1;
+    }
+
+    boolean useVirtioGpu() {
+        return hasDisplay() && current!=null && current.virtioGpu() && virtioGpu;
+    }
+
+    int gpuMode() {
+        return !useVirtioGpu() ? 0 : gpu3d && !harmony() ? 2 : 1;
+    }
+    boolean canTranslate(){return !fromDisk && current!=null && current.multiCore();}
 
     File targetFile() {
         File raw = new File(dir, "target.raw");
@@ -154,7 +175,7 @@ final class Guest {
     }
 
     String summary() {
-        return arch() + "   ·   " + ram + " MiB   ·   "
+        return arch() + (runningCores()>1 ? " × "+runningCores() : "") + "   ·   " + ram + " MiB   ·   "
                 + (lab() ? "演示"
                                 : fromDisk ? blank + " MiB"
                                            : format);
@@ -187,7 +208,15 @@ final class Guest {
             vm.routes = new BootOptions(data[10]);
             vm.selectEntry("", -1);
         }
-        if (vm.current != null && vm.current.desktop()) {
+        vm.autoCores = vm.routes != null;
+        if (vm.harmony()) {
+            vm.name="OpenHarmony";
+            vm.virtioGpu=true;
+            vm.output=SCREEN;
+            vm.screenWidth=720;
+            vm.screenHeight=1280;
+        } else if (vm.current != null && vm.current.desktop()) {
+            vm.virtioGpu=true;
             vm.output = SCREEN;
             vm.screenWidth = 1024;
             vm.screenHeight = 768;
@@ -196,7 +225,7 @@ final class Guest {
             vm.screenWidth = 640;
             vm.screenHeight = 480;
         }
-        vm.ram = vm.current != null && vm.current.desktop()             ? 2048
+        vm.ram = vm.harmony() ? 2048 : vm.current != null && vm.current.desktop()             ? 2048
                 : vm.androidX86 || vm.debianInstaller                   ? 1024
                 : vm.current != null && vm.current.type.equals("split") ? 768
                 : vm.linux()                                            ? (vm.bits == 64 ? 384 : 256)
@@ -222,6 +251,10 @@ final class Guest {
             throw new IOException("硬盘范围为 0–" + MAX_DISK + " MiB");
         if (idleScale != 1 && idleScale != 8 && idleScale != 32)
             throw new IOException("无效的空闲快进速度");
+        if (!CpuPlan.valid(cores))
+            throw new IOException("虚拟核心范围为 1–8");
+        if (harmony() && (externalInitrd || blank!=0 || fromDisk))
+            throw new IOException("OpenHarmony 已包含系统盘和启动文件");
         if (maxMips < 0 || maxMips > MAX_MIPS)
             throw new IOException("限速范围为 0–" + MAX_MIPS + " MIPS");
         if (!Terminal.validColumns(columns))
@@ -256,6 +289,12 @@ final class Guest {
                                   .put("bytes", size)
                                   .put("added", added)
                                   .put("memory", ram)
+                                  .put("cores",cores)
+                                  .put("autoCores", autoCores)
+                                  .put("translate",translate)
+                                  .put("gl",gl)
+                                  .put("virtioGpu",virtioGpu)
+                                  .put("gpu3d",gpu3d)
                                   .put("bits", bits)
                                   .put("architectures", architectures)
                                   .put("debianTargets", debianTargets)
@@ -361,6 +400,15 @@ final class Guest {
                 }
             }
             vm.maxMips = j.optInt("maxMips", 0);
+            vm.cores=j.optInt("cores",1);
+            // Existing profiles, including old snapshots, keep their CPU count.
+            vm.autoCores=j.optBoolean("autoCores",false);
+            vm.translate=j.optBoolean("translate",true);
+            if (!CpuPlan.valid(vm.cores))
+                throw new IOException("虚拟核心配置无效");
+            vm.gl=j.optBoolean("gl",true);
+            vm.virtioGpu=j.optBoolean("virtioGpu");
+            vm.gpu3d=vm.virtioGpu && j.optBoolean("gpu3d");
             int scale = j.optInt("idleScale", 1);
             vm.idleScale = scale == 8 || scale == 32 ? scale : 1;
             vm.fullScreen = j.optBoolean("fullScreen");
