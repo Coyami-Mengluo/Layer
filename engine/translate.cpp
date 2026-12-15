@@ -126,7 +126,7 @@ void groupAccesses(Translator::Plan& p){
 // A variable-length libc call is costly on very short traces. Use
 // fixed-size chunks on ordinary RAM after checking the first eight
 // bytes. The last chunk can overlap, but never crosses the checked span.
-bool privateSuffix(const u8* input,const u8* expected,unsigned length){
+[[gnu::always_inline]] inline bool privateSuffix(const u8* input,const u8* expected,unsigned length){
     if(length<=16)return le64(input+length-8)==le64(expected+length-8);
     for(unsigned i=8;i+16<length;i+=16)
         if(std::memcmp(input+i,expected+i,16))return false;
@@ -137,7 +137,7 @@ bool privateSuffix(const u8* input,const u8* expected,unsigned length){
 // instead of rebuilding every unaligned word from two acquire loads.
 // The first word can overlap the key; the final aligned word always
 // fits in the checked guest page, even at the very end of RAM.
-bool orderedSuffix(const u8* input,const u8* expected,unsigned length){
+[[gnu::always_inline]] inline bool orderedSuffix(const u8* input,const u8* expected,unsigned length){
     unsigned i=8-unsigned(reinterpret_cast<uintptr_t>(input)&7);
     auto word=[&](unsigned at){
         return __atomic_load_n(reinterpret_cast<const u64*>(input+at),__ATOMIC_ACQUIRE);
@@ -290,7 +290,9 @@ bool Translator::Plan::decode(unsigned available){
     return true;
 }
 
-const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* chain){
+// Keep the same frame across the dispatch loop. Otherwise ARM64 saves
+// and restores two sets of callee-saved registers per short guest block.
+[[gnu::always_inline]] const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* chain){
     // These blocks relocate, including RIP-relative operands. Match code
     // across address spaces but always validate every byte before calling.
     unsigned offset=c.ip&4095;
@@ -356,27 +358,23 @@ const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* ch
     return &e;
 }
 
-unsigned BlockCache::execute(LongCpu& c,unsigned budget){
-    return execute(c,budget,nullptr,c.stamp|unsigned(bool(c.cs&3)));
-}
-
-unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain,u64 token){
+[[gnu::always_inline]] unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain,u64 token){
     const Entry* found=nullptr;
-    if(chain){
-        const unsigned offset=c.ip&4095;
-        // Fold the complete page offset onto one 64-bit validity mask.
-        const unsigned pos=(offset^(offset>>6))&63;
-        auto& link=chain->links[pos];
-        if((chain->valid&(1ULL<<pos)) && link.offset==offset){
-            found=link.entry;
-            if(found->count>budget)return 0;
-            ++stats.linked;
-        }else if((found=lookup(c,budget,chain))){
-            link={u16(offset),found};
+    const unsigned offset=c.ip&4095;
+    // Fold the complete page offset onto one 64-bit validity mask.
+    const unsigned pos=(offset^(offset>>6))&63;
+    if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].offset==offset){
+        found=chain->links[pos].entry;
+        if(found->count>budget)return 0;
+        ++stats.linked;
+    }else{
+        found=lookup(c,budget,chain);
+        if(!found)return 0;
+        if(chain){
+            chain->links[pos]={u16(offset),found};
             chain->valid|=1ULL<<pos;
         }
-    }else found=lookup(c,budget,nullptr);
-    if(!found)return 0;
+    }
     const auto& e=*found;
     unsigned condition=e.condition&Entry::conditionMask;
     if(e.heat==Entry::direct){
@@ -431,6 +429,10 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain,u64 token){
         }
     }while(true);
     return total;
+}
+
+unsigned BlockCache::execute(LongCpu& c,unsigned budget){
+    return execute(c,budget,nullptr,c.stamp|unsigned(bool(c.cs&3)));
 }
 
 void LongCpu::enableTranslation(){
