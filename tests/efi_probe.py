@@ -3,17 +3,18 @@
 No firmware dump, vendor image, external EFI file or privileged host API is used.
 The test board only implements entry/return and ASCII OutputString on COM1.
 """
+import argparse
 import os
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
-from check import BUILD, EXE, HOST, ROOT, run, write_direct
+from check import BUILD, EXE, HOST, ROOT, digest, guest_test, run, write_direct
 from formats import install_iso
 
 
-def exercise(tmp, runner):
+def exercise(tmp, runner, alpine=None):
     tools = Path(os.environ["ANDROID_NDK"]).resolve() / "toolchains/llvm/prebuilt" / HOST / "bin"
     clang, lld = [tools / (tool + EXE) for tool in ("clang", "ld.lld")]
     flags = ["-Wall", "-Werror", "-Os", "-ffreestanding", "-fno-stack-protector",
@@ -53,10 +54,40 @@ def exercise(tmp, runner):
                 raise RuntimeError(result.stdout)
             print(mode, " ".join(result.stdout.decode("utf-8", "replace").split()))
 
+    if alpine:
+        from boot_media import ALPINE, member
+
+        sha, kernel, initrd, _ = ALPINE["x86_64"]
+        if digest(alpine) != sha:
+            raise ValueError("Expected Alpine 3.24.4 virt x86-64")
+        with alpine.open("rb") as src:
+            (tmp / "kernel.bin").write_bytes(member(src, *kernel))
+            (tmp / "initrd.bin").write_bytes(member(src, *initrd))
+        # Real PE32+ container. The test EFI entry above only prints a marker,
+        # so the Linux shell can only come from direct section boot.
+        (tmp / "parts.S").write_text(
+            '.section .linux,"dr"\n.incbin "kernel.bin"\n'
+            '.section .initrd,"dr"\n.incbin "initrd.bin"\n'
+            '.section .cmdline,"dr"\n.asciz "ignored=1"\n', encoding="ascii")
+        run(clang, "--target=x86_64-pc-windows-msvc", "-c", "parts.S", "-o", "parts.obj", cwd=tmp)
+        run(lld, "-flavor", "link", "/machine:x64", "/entry:efi_main", "/nodefaultlib",
+            "/subsystem:efi_application", "/fixed", "/base:0x400000", "/timestamp:0",
+            "/out:linux.efi", "app.obj", "parts.obj", cwd=tmp)
+        uki = tmp / "linux.efi"
+        menu = run(runner, uki, "--list", capture_output=True).stdout
+        if b"|4|2|uki|-1|1|.linux + .initrd" not in menu:
+            raise RuntimeError(menu)
+        guest_test(runner, uki, "x86_64", False, tmp)
+        if digest(alpine) != sha:
+            raise RuntimeError("Source Alpine ISO changed")
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--alpine64", type=Path, help="Also boot an unsigned UKI with Alpine Linux")
+    args = parser.parse_args()
     runner = BUILD / ("layer-run" + EXE)
     if not runner.exists():
         raise SystemExit("Run python -B tests/check.py --runner-only first")
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        exercise(Path(tmp), runner)
+        exercise(Path(tmp), runner, args.alpine64)

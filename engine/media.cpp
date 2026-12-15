@@ -646,6 +646,67 @@ const char* peName(unsigned machine) {
     }
 }
 
+// A UKI may carry a Linux boot-protocol image and an initrd inside a PE.
+// This is *not* a UEFI implementation: never execute its stub, commands or
+// add-ons. Leave signed, multi-profile and board-specific images to firmware.
+// https://uapi-group.org/specifications/specs/unified_kernel_image/
+void efiKernel(Image& img, u32 offset, unsigned machine, Boot& b) {
+    if ((machine != 0x8664 && machine != 0xaa64) || img.size() > 512u << 20 ||
+        u64(offset) + 264 > img.size())
+        return;
+    auto pe = img.read(offset, 264);
+    const auto* opt = pe.data() + 24;
+    if (le16(pe.data() + 20) != 240 || le16(opt) != 0x20b || le16(opt + 68) != 10)
+        return;
+    b.detail = std::string("UEFI 应用 · ") + peName(machine) + "，需要 UEFI 固件服务";
+    const u32 count = le16(pe.data() + 6), headers = le32(opt + 60);
+    const u32 dirs = le32(opt + 108);
+    if (count == 0 || count > 96 || headers > img.size() || u64(offset) + 264 + count * 40 > headers ||
+        dirs < 5 || dirs > 16 || le64(opt + 112 + 4 * 8))
+        return;
+    auto table = img.read(u64(offset) + 264, count * 40);
+    std::vector<Region> used;
+    Region kernel, rd;
+    for (u32 i = 0; i < count; i++) {
+        auto* row = table.data() + i * 40;
+        std::string name(reinterpret_cast<const char*>(row), 8);
+        while (!name.empty() && !name.back())
+            name.pop_back();
+        if (name == ".profile" || name == ".pcrsig" || name == ".pcrpkey" || name == ".dtb" ||
+            name == ".dtbauto" || name == ".ucode" || name == ".efifw" || name == ".hwids")
+            return;
+        const u32 length = le32(row + 8), raw = le32(row + 16), pos = le32(row + 20);
+        if (raw) {
+            if (pos < headers || u64(pos) + raw > img.size() ||
+                std::any_of(used.begin(), used.end(), [&](Region r) {
+                    return pos < r.start + r.bytes && r.start < u64(pos) + raw;
+                }))
+                return;
+            used.emplace_back(pos, raw);
+        }
+        if (name != ".linux" && name != ".initrd")
+            continue;
+        Region& part = name == ".linux" ? kernel : rd;
+        if (part.bytes || !length || length > raw || length > 256u << 20)
+            return;
+        part = {pos, length};
+    }
+    if (!kernel.bytes)
+        return;
+    Boot candidate = b;
+    if (!kernelImage(img, kernel, candidate) || candidate.kind != Boot::Kernel ||
+        !candidate.longKernel || candidate.arm64 != (machine == 0xaa64)) {
+        b.detail = "Linux UKI 的内核格式或架构不匹配";
+        return;
+    }
+    candidate.initrd = rd;
+    candidate.format = "UKI";
+    candidate.id = "uki";
+    candidate.title = rd.bytes ? ".linux + .initrd" : ".linux";
+    candidate.detail += " · UKI 内核直启（不执行 EFI 引导程序）";
+    b = std::move(candidate);
+}
+
 std::string efiArchitecture(Image& img, const std::vector<Record>& entries) {
     auto efi = findEntry(entries, "efi", true);
     if (!efi)
@@ -847,6 +908,7 @@ Boot detect(Image& img, BootMenu& menu) {
             b.kind = Boot::Unsupported;
             b.format = "PE";
             b.detail = std::string("PE · ") + peName(machine) + "，请选择启动镜像";
+            efiKernel(img, le32(h.data() + 0x3c), machine, b);
             return b;
         }
     }
@@ -948,6 +1010,7 @@ std::string BootMenu::description() const {
                 ch = '_';
         std::string type = e.androidX86                         ? "android"
                            : e.androidBoot                      ? "android-boot"
+                           : e.format == "UKI"                  ? "uki"
                            : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
                            : e.ubuntuDesktop                    ? "ubuntu-desktop"

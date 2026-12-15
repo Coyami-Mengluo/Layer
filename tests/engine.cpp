@@ -1431,6 +1431,26 @@ void checkDual() {
         require(!b.bootable(), "incompatible media rejected");
         return b.detail;
     };
+    for (std::string file : {"linux.efi", "linux-no-rd.efi", "linux-arm.efi"}) {
+        Image img(file);
+        auto b = inspect(img);
+        const bool noRd = file == "linux-no-rd.efi";
+        require(b.format == "UKI" && b.kind == Boot::Kernel && b.longKernel &&
+                        b.arm64 == (file == "linux-arm.efi") &&
+                        b.defaultArgs(false).empty() && b.initrd.bytes == (noRd ? 0u : 5u) &&
+                        (noRd || img.read(b.initrd.start, 5) == Bytes({'r', 'd', '1', '2', '3'})) &&
+                        scan(img).description().find("|uki|-1|") != std::string::npos,
+                "unsigned UKI maps exact raw Linux and initrd extents");
+        Disk disk(img);
+        Machine vm(64);
+        vm.boot(img, disk, b);
+        if (b.arm64)
+            vm.type("exit\r");
+        vm.run(50000);
+        require(b.arm64 ? vm.stopped && vm.error.empty() && vm.serial.find("EL1  /  64 MiB") != std::string::npos
+                        : vm.halted && vm.serial == "LAYER64 OK",
+                "UKI executes inner kernel, not the PE entry point");
+    }
     auto win = reason("win.iso");
     require(win.find("Windows") != std::string::npos && win.find("x86-64") != std::string::npos,
             "Windows boot media");

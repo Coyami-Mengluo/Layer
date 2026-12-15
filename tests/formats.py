@@ -204,6 +204,35 @@ def pe_header(machine, offset=128):
     return file
 
 
+def uki(kernel, initrd, machine=0x8664):
+    """Minimal unsigned PE32+ layout for testing direct Linux section selection."""
+    data = pe_header(machine)
+    data.extend(bytes(512))
+    off = 128
+    opt = off + 24
+    sections = [(b".text", b"\xc3"), (b".linux", kernel)]
+    if initrd:
+        sections.append((b".initrd", initrd))
+    struct.pack_into("<H", data, off + 6, len(sections))
+    struct.pack_into("<HH", data, off + 20, 240, 0x23)
+    struct.pack_into("<H", data, opt, 0x20B)
+    struct.pack_into("<I", data, opt + 16, 4096)
+    struct.pack_into("<QII", data, opt + 24, 0x400000, 4096, 512)
+    struct.pack_into("<I", data, opt + 60, len(data))
+    struct.pack_into("<H", data, opt + 68, 10)
+    struct.pack_into("<I", data, opt + 108, 16)
+    virt = 4096
+    for index, (name, blob) in enumerate(sections):
+        raw = (len(blob) + 511) & ~511
+        row = opt + 240 + index * 40
+        struct.pack_into("<8sIIII", data, row, name, len(blob), virt, raw, len(data))
+        struct.pack_into("<I", data, row + 36, 0x60000020 if index == 0 else 0x40000040)
+        data.extend(blob.ljust(raw, b"\x00"))
+        virt += (len(blob) + 4095) & ~4095
+    struct.pack_into("<I", data, opt + 56, virt)
+    return data
+
+
 def linux_disk(kernel, table="gpt", extents=True, mounts=None):
     """Minimal ext metadata exercised by the reader. This is not a mountable OS."""
     import binascii

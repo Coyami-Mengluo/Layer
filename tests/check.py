@@ -17,7 +17,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from formats import android_boot, compressed, eltorito, install_iso, linux_disk, pe_header, qcow2
+from formats import android_boot, compressed, eltorito, install_iso, linux_disk, pe_header, qcow2, uki
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"guest"))
@@ -347,6 +347,31 @@ def fixtures(tmp):
         "archive": b"PK\x03\x04" + lab[4:],
         "truncated": v3[:513],
     }
+    (tmp / "linux.efi").write_bytes(uki(kernel, b"rd123"))
+    (tmp / "linux-arm.efi").write_bytes(uki(compressed_arm, b"rd123", 0xAA64))
+    (tmp / "linux-no-rd.efi").write_bytes(uki(kernel, b""))
+    invalid["uki-machine"] = uki(arm, b"rd123")
+    invalid["uki-cut"] = uki(kernel, b"rd123")[:-1]
+    invalid["uki-bad-linux"] = uki(bytes(8192), b"rd123")
+    opt = 128 + 24
+    sec = opt + 240
+    for tag, at, fmt, value in (
+        ("not-efi", opt + 68, "H", 3),
+        ("opt", opt, "H", 0x10B),
+        ("headers", opt + 60, "I", 64),
+        ("count", 128 + 6, "H", 0xffff),
+        ("cert", opt + 112 + 4 * 8, "I", 0x1000),
+        ("short", opt + 108, "I", 2),
+        ("offset", sec + 40 + 20, "I", 0xfffffffe),
+        ("too-large", sec + 40 + 8, "I", 0xffffffff),
+        ("dupe", sec + 80, "8s", b".linux"),
+        ("alias", sec + 80 + 20, "I", 1536),
+        ("extra", sec + 80, "8s", b".profile"),
+        ("board", sec + 80, "8s", b".dtb"),
+    ):
+        sample = uki(kernel, b"rd123")
+        struct.pack_into("<" + fmt, sample, at, value)
+        invalid["uki-" + tag] = sample
     for tag, version, at, value in (
         ("boot-page", 0, 36, 6000),
         ("boot-stage", 0, 24, 13),

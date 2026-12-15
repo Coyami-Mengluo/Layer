@@ -710,7 +710,8 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
             bootLinux(disk,b,base,nullptr);
             return;
         }
-        const bool direct = b.format == "bzImage" || b.format == "Image" || b.format == "boot.img";
+        const bool direct = b.format == "bzImage" || b.format == "Image" ||
+                            b.format == "boot.img" || b.format == "UKI";
         blocks.attach(direct ? nullptr : &disk, destination, b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
             Boot now = b;
