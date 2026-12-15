@@ -28,6 +28,7 @@ final class ConsoleView extends View {
     private byte[] frame;
     private int mode;
     private float zoom = 1, dx = 0, dy = 0;
+    private long lastPinch = -2000;
     private final ScaleGestureDetector pinch;
     private final GestureDetector pan;
     private final Touch touch;
@@ -124,14 +125,25 @@ final class ConsoleView extends View {
         if (action == MotionEvent.ACTION_DOWN) {
             multi = false;
             touching = touch.begin(e.getX(), e.getY());
-            if (touching)
-                postDelayed(held, touch.absolute() ? 110 : 400);
+            if (touching) {
+                int tool = e.getToolType(0);
+                boolean precise = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_MOUSE;
+                boolean zooming = zoom > 1f || e.getEventTime() - lastPinch < 1500;
+                long age = android.os.SystemClock.uptimeMillis() - e.getEventTime();
+                long delay = touch.delay(precise, zooming, age);
+                if (precise && delay == 0)
+                    touch.hold();
+                else
+                    postDelayed(held, delay);
+            }
         } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
             cancelContact();
             multi = true;
+            lastPinch = e.getEventTime();
             focusX = (e.getX(0) + e.getX(1)) / 2;
             focusY = (e.getY(0) + e.getY(1)) / 2;
         } else if (action == MotionEvent.ACTION_MOVE && e.getPointerCount() == 2) {
+            lastPinch = e.getEventTime();
             float x = (e.getX(0) + e.getX(1)) / 2;
             float y = (e.getY(0) + e.getY(1)) / 2;
             dx += x - focusX;

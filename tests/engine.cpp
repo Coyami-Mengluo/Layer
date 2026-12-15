@@ -1,6 +1,7 @@
 #include "partition.h"
 #include "vm.h"
 #include "translation.h"
+#include "graphics.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,47 @@ using namespace layer;
 // Compare the two decode paths on the same register file and guest memory.
 // Reusing the same addresses exercises replacement and modified guest code.
 namespace layer {
+struct GraphicsTest {
+    // Simulate a stream with an already latched desktop. Any extra display()
+    // here would require an EGL surface even though only the pointer changed.
+    static void cursor(){
+        Display output;
+        output.configure(800,600);
+        VirtGpu gpu;
+        gpu.output=&output;
+        gpu.stream=true;
+        gpu.selected=1;
+        gpu.region={0,0,800,600};
+        gpu.objects[1].rendered=true;
+        auto& sprite=gpu.objects[2];
+        sprite.w=sprite.h=64;
+        sprite.pixels.resize(64*64*4);
+        put32(sprite.pixels.data(),0xff0000ff);
+        Bytes packet(56),pointer(16+64*64*4);
+        put32(packet.data(),0x300);put32(packet.data()+40,2);
+        put32(packet.data()+44,2);put32(packet.data()+48,3);
+        gpu.moveCursor(packet);
+        gfx::ensure(gpu.publish(false,pointer)==(VirtGpu::PointerOnly|VirtGpu::NewShape) &&
+                    le32(pointer.data())==u32(-2) && le32(pointer.data()+16)==0xff0000ff,
+                    "first cursor image");
+        put32(packet.data(),0x301);
+        for(unsigned i=1;i<=512;++i){
+            put32(packet.data()+28,i);
+            gpu.moveCursor(packet);
+            gfx::ensure(gpu.publish(false,pointer)==VirtGpu::PointerOnly &&
+                        le32(pointer.data())==i-2 && !gpu.publish(false,pointer),"cursor-only frame");
+        }
+        put32(packet.data()+28,UINT32_MAX);
+        gpu.moveCursor(packet);
+        gfx::ensure(gpu.publish(false,pointer)==VirtGpu::PointerOnly && !le32(pointer.data()+8),
+                    "hidden cursor");
+        gpu.present({5,5,2,2});
+        put32(packet.data()+28,40);
+        gpu.moveCursor(packet);
+        gfx::ensure(gpu.streamDirty && output.dirty(),"move did not erase pending desktop update");
+    }
+};
+
 struct DecodeTest {
     static void strings() {
         auto left = std::make_unique<Machine>(4), right = std::make_unique<Machine>(4);
@@ -185,7 +227,13 @@ struct DecodeTest {
             ++vectors;
         }
         trial.compat32 = false;
-        for (u32 raw : {0x90c18966u, 0xc1580ff3u, 0xc1100ff2u, 0x00850f66u}) {
+        trial.ip=0x10420;
+        trial.q[CX]=0x123456789abcdef0ULL;
+        trial.q[AX]=0x1111222233334444ULL;
+        put32(&fast.ram[trial.ip],0x90c18966u);
+        if(!trial.cached() || trial.q[CX]!=0x123456789abc4444ULL || trial.ip!=0x10423)
+            throw std::runtime_error("16-bit MOV clobbered high bits");
+        for (u32 raw : {0x90c189f0u, 0xc1b10ff0u, 0xc1580ff3u, 0xc1100ff2u, 0x00850f66u}) {
             trial.ip = 0x10420;
             put32(&fast.ram[trial.ip], raw);
             if (trial.cached() || trial.ip != 0x10420)
@@ -1426,6 +1474,10 @@ void checkMath() {
 
 int main(int argc, char** argv) {
     try {
+        if(argc==2 && std::string_view(argv[1])=="--graphics"){
+            gfx::checkGraphicsTransfers();
+            return 0;
+        }
         checkMath();
         DecodeTest::strings();
         DecodeTest::compare();
@@ -1445,6 +1497,7 @@ int main(int argc, char** argv) {
         checkSmp();
         checkHarmony();
         checkGpu();
+        GraphicsTest::cursor();
         checkCheckpoint();
         checkIdleSpeed();
         checkTablet();

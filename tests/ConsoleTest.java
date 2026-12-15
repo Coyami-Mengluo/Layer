@@ -150,7 +150,34 @@ public final class ConsoleTest {
         }
     }
 
-    public static void main(String[] args) throws java.io.IOException {
+    private static void wakeOnInput() throws InterruptedException {
+        GuestInput queue = new GuestInput();
+        var waiting = new java.util.concurrent.CountDownLatch(1);
+        var woke = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread guest = new Thread(() -> {
+            try {
+                synchronized (queue) {
+                    waiting.countDown();
+                    queue.idle(10_000_000_000L);
+                }
+                if (queue.poll() != 17) return;
+                queue.offer(18);
+                queue.idle(10_000_000_000L); // input arrived before the wait
+                woke.set(queue.poll() == 18);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        guest.setDaemon(true);
+        guest.start();
+        require(waiting.await(3, java.util.concurrent.TimeUnit.SECONDS), "guest ready");
+        require(queue.offer(17), "wake event");
+        guest.join(3000);
+        require(woke.get() && !guest.isAlive(), "pending events must interrupt idle");
+    }
+
+    public static void main(String[] args) throws Exception {
+        wakeOnInput();
         mediaCheck();
         bootOptions();
         harmony(Path.of(args[0]));
@@ -212,6 +239,9 @@ public final class ConsoleTest {
         require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "tap down and up");
         events.clear();
         touch.setDevice(Touch.DIRECT);
+        require(touch.delay(false, false, 0) == 50 && touch.delay(false, false, 32) == 18
+                        && touch.delay(false, false, 100) == 0 && touch.delay(true, true, 0) == 0
+                        && touch.delay(false, true, 10) == 100, "tap delay and pinch grace period");
         require(touch.absolute() && touch.begin(580, 350), "direct touchscreen selection");
         touch.finish(580, 350);
         require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "direct touch at center");
@@ -229,6 +259,7 @@ public final class ConsoleTest {
                 "zoomed drag and release on cancellation");
         events.clear();
         touch.setDevice(Touch.MOUSE);
+        require(touch.delay(true, false, 0) == 400, "touchpad retains drag threshold");
         touch.begin(500, 200);
         touch.move(530, 204, 1);
         touch.finish(530, 204);
@@ -263,6 +294,41 @@ public final class ConsoleTest {
             int pos = (t.cells[4000] & 255) | ((t.cells[4001] & 255) << 8);
             require(pos < t.screen || pos == 65535, "cursor outside terminal");
         }
+        GuestInput stream = new GuestInput();
+        int press = Integer.MIN_VALUE | Touch.CONTACT;
+        int up = Integer.MIN_VALUE;
+        require(stream.offer(press) && stream.offer(up) && stream.offer(30), "batched quick tap");
+        require(stream.poll(100, 50) == press && stream.poll(100, 50) == GuestInput.EMPTY
+                        && stream.pending() && stream.poll(750000, 74) == GuestInput.EMPTY
+                        && stream.poll(764000, 75) == up && stream.poll(764000, 75) == 30,
+                "short tap separates reports without reordering keys");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 100) == press && stream.poll(1, 154) == GuestInput.EMPTY
+                        && stream.poll(1, 155) == up, "stalled guest release deadline");
+        stream.offer(press);
+        stream.offer(press | 15);
+        stream.offer(up | 15);
+        require(stream.poll(100, 200) == press && stream.poll(100, 200) == (press | 15)
+                        && stream.poll(100, 200) == (up | 15), "no extra wait on drag");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(5, 0) == press && stream.poll() == up, "flush releases immediately");
+        for (int round = 0; round < 400; ++round) {
+            for (int i = 0; i < 240; ++i)
+                require(stream.offer(press | i), "absolute input accepted");
+            require(stream.offer(up | 239) && stream.poll() == press &&
+                    stream.poll() == (press | 239) && stream.poll() == (up | 239) &&
+                    stream.poll() == GuestInput.EMPTY, "drag origin, newest position and release");
+        }
+        int[] order = {press, press | 1, 28, press | 4, up | 4,
+                press | Touch.RELATIVE, press | Touch.RELATIVE | 2,
+                press | Touch.RELATIVE | 3, up | Touch.RELATIVE};
+        for (int event : order) require(stream.offer(event), "mixed input");
+        for (int event : order) require(stream.poll() == event, "input order");
+        require(stream.offer(press), "press before keyboard input");
+        while (stream.remainingCapacity() > 2) require(stream.offer(9), "fill keyboard buffer");
+        require(!stream.offer(9) && stream.offer(up), "room for a release");
         Pacer cap = new Pacer(2);
         require(cap.batch(true) == 12000, "batch size");
         require(cap.remaining(100000000L, 100100000L, 12000) == 5900000L, "instruction pacing");

@@ -16,6 +16,7 @@ struct X64 {
     std::array<Exit,3*Translator::limit> exits{};
     unsigned nExit=0;
     bool shared=false;
+    bool nativeFlags=false;
 
     void byte(unsigned v){out.byte(v);}
     void word(u32 v){out.word(v);}
@@ -25,7 +26,8 @@ struct X64 {
     }
 
     // The only memory bases admitted here are selected by the compiler.
-    // No guest byte is ever copied into an opcode or a branch displacement.
+    // Only decoded, allowlisted operations select opcodes. Control-flow
+    // displacements within the generated code are patched by the emitter.
     void ins(unsigned op,unsigned width,int reg,int base,int disp=direct){
         if(width==2)byte(0x66);
         rex(width,reg,base);
@@ -74,6 +76,10 @@ struct X64 {
 
     void address(const Node& node,unsigned i) {
         const auto& t=node.insn;
+        if(node.continuation){
+            if(node.delta)imm(0,ptr,u32(node.delta));
+            return;
+        }
         if(node.part){
             imm(0,ptr,node.write?u32(-8):8);
             return;
@@ -96,14 +102,20 @@ struct X64 {
         // A single worker can read packed data directly if the entire
         // operation lies inside the validated page. Preserve natural
         // alignment for parallel accesses and grouped stack operations.
-        bool aligned=shared || node.stack;
+        bool aligned=shared || node.stack || node.atomic;
         if(t.width>1 && aligned){
             ins(0xf7,4,0,ptr);word(t.width-1);
             bail(false,i,node.at);
         }
         copy(b,ptr,4);imm(4,b,4095,4);
-        if(t.width>1 && !aligned){
-            imm(7,b,4096-t.width,4);
+        if(node.extent || (t.width>1 && !aligned)){
+            auto off=b;
+            if(node.before){
+                copy(a,b,4);
+                imm(5,a,node.before,4);
+                off=a;
+            }
+            imm(7,off,4096-(node.extent?node.extent:t.width),4);
             branch(7,i,node.at);
         }
         if(node.span>1){
@@ -136,7 +148,46 @@ struct X64 {
         auto write=[&](int base,unsigned off){
             byte(0xf3);ins(0xf7f,4,0,base,off);
         };
-        if(node.memory && shared){
+        if(t.kind==Op::XmmHalf){
+            unsigned lane=left+(t.fn&4?8:0);
+            if(node.write){load(a,file,lane,8);save(a,ptr,0,8);}
+            else{
+                if(node.memory)load(a,ptr,0,8);
+                else load(a,file,right+(t.fn==0x12?8:0),8);
+                save(a,file,lane,8);
+            }
+            return;
+        }
+        if(t.kind==Op::XmmFloat){
+            read(0,file,left);
+            byte(t.width==4?0xf3:0xf2);
+            if(node.memory)ins(0xf00|t.fn,4,0,ptr,0);
+            else ins(0xf00|t.fn,4,0,file,right);
+            write(file,left);
+            return;
+        }
+        if(t.kind==Op::XmmGprLoad || t.kind==Op::XmmLowLoad){
+            if(node.memory)load(a,ptr,0,t.width);
+            else load(a,file,t.kind==Op::XmmGprLoad?t.b*8:right,t.width);
+            if(t.kind==Op::XmmLowLoad && t.fn)save(a,file,left,t.width);
+            else{
+                byte(0x66);ins(0xf6e,t.width,0,a); // MOVD/Q clears the upper lanes.
+                write(file,left);
+            }
+            return;
+        }
+        if(t.kind==Op::XmmGprStore || t.kind==Op::XmmLowStore){
+            load(a,file,left,t.width);
+            if(node.memory)save(a,ptr,0,t.width);
+            else if(t.kind==Op::XmmGprStore)save(a,file,t.b*8,8);
+            else if(t.fn)save(a,file,right,t.width);
+            else{
+                byte(0x66);ins(0xf6e,8,0,a);
+                write(file,right);
+            }
+            return;
+        }
+        if(node.memory && shared && (t.kind==Op::XmmLoad || t.kind==Op::XmmStore)){
             for(unsigned j:{0u,8u}){
                 if(node.write){load(a,file,left+j,8);save(a,ptr,j,8);}
                 else {load(a,ptr,j,8);save(a,file,left+j,8);}
@@ -149,17 +200,31 @@ struct X64 {
             save(a,file,t.a*8,8);
             return;
         }
-        if(t.kind==Op::XmmLoad){
+        if(t.kind==Op::XmmShift){
+            read(0,file,left);
+            byte(0x66);
+            ins(t.big==16?0xf71:t.big==32?0xf72:0xf73,4,t.fn,0);
+            byte(t.value);
+        }else if(t.kind==Op::XmmLoad){
             if(node.memory)read(0,ptr,0);else read(0,file,right);
         }else{
-            read(0,file,left);
+            if(t.kind==Op::XmmStore || (t.fn!=0x5b && t.fn!=0x70))read(0,file,left);
             if(t.kind==Op::XmmStore){
                 if(node.memory)write(ptr,0);else write(file,right);
                 return;
             }
-            read(1,file,right);
-            byte(0x66);
-            ins(t.kind==Op::XmmXor?0xfef:t.kind==Op::XmmEqual?0xf74:0xfda,4,0,1);
+            if(t.kind!=Op::XmmPacked){out.good=false;return;}
+            if(!node.memory)read(1,file,right);
+            else if(!shared)read(1,ptr,0);
+            else{
+                byte(0xf3);ins(0xf7e,4,1,ptr,0);
+                ins(0xf16,4,1,ptr,8); // MOVQ + MOVHPS, matching the two shared reads.
+            }
+            // The decoder admits only SSE2 register arithmetic here. Guest
+            // addressing and prefixes never reach the host instruction.
+            if(t.fn!=0xc6 && (t.fn>=0x60 || t.value))byte(0x66);
+            ins(0xf00|t.fn,4,0,1);
+            if(t.fn==0x70 || t.fn==0xc6)byte(t.value);
         }
         write(file,left);
     }
@@ -178,13 +243,17 @@ struct X64 {
     void op(const Node& node,unsigned i){
         const auto& t=node.insn;
         unsigned n=t.width;
+        // A register move or conditional branch immediately after arithmetic
+        // can still use the host flags. Never carry them over a page guard.
+        bool reuse=nativeFlags && !node.memory;
+        nativeFlags=false;
         if(node.branchMask){
-            condition(node,a);
-            bail(t.fn&1,(i+1)|Translator::taken,node.at+t.length+t.value);
+            if(!reuse)condition(node,a);
+            branch(reuse?t.fn:(t.fn&1?4:5),(i+1)|Translator::taken,node.at+t.length+t.value);
             return;
         }
         if(node.memory || t.kind==Op::Lea)address(node,i);
-        if(n==16){vector(node);return;}
+        if(t.vectorOp()){vector(node);return;}
         if(node.stack || t.kind==Op::Indirect){
             if(t.kind==Op::Indirect){
                 if(t.big)load(b,file,t.b*8,8);else load(b,ptr,0,8);
@@ -208,18 +277,37 @@ struct X64 {
         }
         auto saveA=[&](int src){save(src,file,node.offset(t.a),n==4?8:n);};
         auto arg=[&](int dst,int reg){load(dst,file,node.offset(reg),n);};
+        if(node.atomic){
+            // Only naturally aligned, writable, non-code RAM reaches here.
+            // Always use the hardware atomic, even in a one-worker slice.
+            if(t.kind==Op::LockedCompare){
+                arg(a,AX);
+                arg(b,t.a);
+                byte(0xf0);ins(0xfb1,n,b,ptr,0);
+                // On success the full guest RAX must survive a 32-bit CAS.
+                ins(0xf44,8,a,file,AX*8); // CMOVE RAX,[RCX]
+                save(a,file,AX*8,8);
+            }else{
+                arg(a,t.a);
+                if(t.kind==Op::Exchange)ins(0x87,n,a,ptr,0);
+                else{byte(0xf0);ins(0xfc1,n,a,ptr,0);}
+                saveA(a);
+            }
+            if(node.flags){byte(0x9c);byte(0x41);byte(0x5b);}
+            return;
+        }
         switch(t.kind){
             case Op::Nop:case Op::Cond:case Op::Jump:return;
             case Op::Mov:arg(a,t.b);saveA(a);return;
             case Op::MoveIf:
                 arg(a,t.a);
                 if(node.memory)load(b,ptr,0,n);else arg(b,t.b);
-                condition(node,ptr);
-                ins((t.fn&1)?0xf44:0xf45,n,a,b);
+                if(!reuse)condition(node,ptr);
+                ins(reuse?0xf40+t.fn:((t.fn&1)?0xf44:0xf45),n,a,b);
                 saveA(a);return;
             case Op::SetIf:
-                condition(node,a);
-                ins((t.fn&1)?0xf94:0xf95,1,0,a);
+                if(!reuse)condition(node,a);
+                ins(reuse?0xf90+t.fn:((t.fn&1)?0xf94:0xf95),1,0,a);
                 if(node.write)save(a,ptr,0,1);else saveA(a);
                 return;
             case Op::ByteSwap:
@@ -233,17 +321,61 @@ struct X64 {
             case Op::Load:load(a,ptr,0,n);saveA(a);return;
             case Op::Store:arg(a,t.a);save(a,ptr,0,n);return;
             case Op::StoreLiteral:literal(a,i64(t.value));save(a,ptr,0,n);return;
+            case Op::BitScan:
+                if(node.memory)load(b,ptr,0,n);else arg(b,t.b);
+                ins(t.fn?0xfbd:0xfbc,n,a,b);
+                ins(0xf44,8,a,file,t.a*8); // Preserve the entire register for a zero input.
+                if(node.flags){
+                    ins(0xf94,1,0,b); // SETZ
+                    ins(0xfb6,4,b,b);
+                    shift(4,b,6,4);
+                    imm(4,status,~u32(ZF),4);
+                    ins(9,4,b,status);
+                }
+                saveA(a);return;
+            case Op::Multiply:{
+                if(t.fn)literal(a,i64(t.value));else arg(a,t.a);
+                if(node.memory)load(b,ptr,0,n);else arg(b,t.b);
+                ins(0xfaf,n,a,b);
+                saveA(a);
+                // IMUL defines only OF and CF. The interpreter preserves
+                // the remaining flags, including parity and auxiliary carry.
+                if(node.flags){
+                    ins(0xf90,1,0,b); // SETO
+                    ins(0xfb6,4,b,b);
+                    imm(4,status,~u32(CF|OF),4);
+                    ins(9,4,b,status);
+                    shift(4,b,11,4);
+                    ins(9,4,b,status);
+                }
+                return;
+            }
             case Op::Extend:
                 if(node.memory)load(a,ptr,0,n,t.fn&8);
                 else load(a,file,node.offset(t.b),n,t.fn&8);
                 if(t.big==4 && (t.fn&8))copy(a,a,4);
                 save(a,file,t.a*8,8);return;
-            case Op::Shift:
+            case Op::Shift:{
                 arg(a,t.a);
-                if(t.fn<2){
-                    shift(t.fn,a,t.value,n);
-                    saveA(a);
-                    if(node.flags){
+                if(node.flags && t.fn==5)copy(b,a,n);
+                if(t.value<0){
+                    // CL aliases our file pointer. Restore it before any
+                    // access to guest registers, including an ECX destination.
+                    copy(ptr,file);
+                    load(file,file,CX*8,4);
+                    ins(0xd3,n,t.fn,a);
+                    copy(file,ptr);
+                }else shift(t.fn,a,t.value,n);
+                if(node.flags){
+                    if(t.fn>=4){
+                        byte(0x9c);byte(0x41);byte(0x5a); // PUSHFQ / POP R10
+                    }
+                    unsigned skip=0;
+                    if(t.value<0){
+                        ins(0xf6,1,0,file,CX*8);byte(n*8-1);
+                        byte(0x0f);byte(0x84);skip=out.used;word(0);
+                    }
+                    if(t.fn<2){
                         // Match LongCpu::shift even for multi-bit rotates,
                         // whose OF value differs between host processors.
                         copy(b,a,n);shift(5,b,n*8-1,n);
@@ -254,28 +386,25 @@ struct X64 {
                         ins(9,4,t.fn?b:ptr,status);
                         ins(0x31,4,ptr,b);
                         shift(4,b,11,4);ins(9,4,b,status);
-                    }
-                    return;
-                }
-                if(node.flags && t.fn==5)copy(b,a,n);
-                shift(t.fn,a,t.value,n);
-                saveA(a);
-                if(node.flags){
-                    byte(0x9c);byte(0x41);byte(0x5a); // PUSHFQ / POP R10
-                    imm(4,ptr,CF|ZF|PF|SF,4);
-                    imm(4,status,AF,4);
-                    ins(9,4,ptr,status);
-                    if(t.fn!=7){
-                        if(t.fn==4)copy(b,a,n);
-                        shift(5,b,n*8-1,n);
-                        if(t.fn==4){
-                            ins(0x31,4,status,b);
-                            imm(4,b,1,4);
+                    }else{
+                        imm(4,ptr,CF|ZF|PF|SF,4);
+                        imm(4,status,AF,4);
+                        ins(9,4,ptr,status);
+                        if(t.fn!=7){
+                            if(t.fn==4)copy(b,a,n);
+                            shift(5,b,n*8-1,n);
+                            if(t.fn==4){
+                                ins(0x31,4,status,b);
+                                imm(4,b,1,4);
+                            }
+                            shift(4,b,11,4);ins(9,4,b,status);
                         }
-                        shift(4,b,11,4);ins(9,4,b,status);
                     }
+                    if(skip)out.patch(skip,out.used-skip-4);
                 }
+                saveA(a);
                 return;
+            }
             default:break;
         }
         bool test=t.kind==Op::Test || t.kind==Op::TestBits || t.kind==Op::TestMem ||
@@ -305,6 +434,7 @@ struct X64 {
                 imm(4,status,~u32(CF),4);imm(4,b,CF,4);ins(9,4,b,status);
             }
             if(fn==1 || fn==4 || fn==6)imm(4,status,~unsigned(AF),4);
+            else nativeFlags=!node.preserveCarry;
         }
         if(!test && fn!=7){
             if(node.write)save(a,ptr,0,n);

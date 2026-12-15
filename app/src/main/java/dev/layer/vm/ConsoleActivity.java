@@ -15,7 +15,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private volatile int online=1;
     private volatile long translated;
     private volatile long draws,graphicsErrors,readbacks;
-    private final ArrayBlockingQueue<Integer> input = new ArrayBlockingQueue<>(1024);
+    private final GuestInput input = new GuestInput();
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Pacer.Meter meter = new Pacer.Meter();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -402,9 +402,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     }
 
     private void sendPending(long handle, int limit) throws IOException {
+        if (!input.pending())
+            return;
+        boolean pace = !saving && guest.gpuMode() == 2 && guest.current != null && guest.current.desktop();
+        long ticks = pace ? Core.ticks(handle) : -1;
+        long ms = pace ? SystemClock.uptimeMillis() : 0;
         for (int i = 0; i < limit; ++i) {
-            Integer code = input.poll();
-            if (code == null)
+            int code = input.poll(ticks, ms);
+            if (code == GuestInput.EMPTY)
                 break;
             if (code < 0) {
                 Core.contact(handle, code);
@@ -598,8 +603,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 if (result == 1) {
                     long ticks = guest.canTranslate() ? Core.idleTicks(handle) : 0;
                     long sleep = pacer.idle(start, System.nanoTime(), ticks, guest.idleScale);
-                    if (sleep > 0)
-                        java.util.concurrent.locks.LockSupport.parkNanos(sleep);
+                    input.idle(sleep);
                 } else if (guest.maxMips > 0) {
                     long remaining = pacer.remaining(start, System.nanoTime(), Core.count(handle) - count);
                     if (remaining > 100000)

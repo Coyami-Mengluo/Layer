@@ -336,4 +336,7 @@ JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_translated(JNIEnv*,jclass,jlong k
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_count(JNIEnv*, jclass, jlong key) {
     return jlong(handle(key).vm.steps);
 }
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_ticks(JNIEnv*, jclass, jlong key) {
+    return jlong(handle(key).vm.ticks);
+}
 }

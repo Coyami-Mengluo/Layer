@@ -141,9 +141,7 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
         return u32(addr);
     bool user = !sys && bool(cs & 3);
     u64 tag = ((addr >> 12) << 3) | (user ? 4 : 0) | (write ? 2 : 0) | (exec ? 1 : 0);
-    // Mix the access type into the page number, rather than reserving seven
-    // neighbours of every instruction entry for the other access types.
-    auto& t = tlb[((tag >> 3) ^ (tag >> 15) ^ ((tag & 7) * 607)) & 4095];
+    auto& t = pageSlot(tag);
     if (t.tag != tag || t.epoch != epoch) {
         u32 phys = walk(addr, write, user, exec);
         t = {tag, phys & ~4095u, epoch};
@@ -536,7 +534,7 @@ bool LongCpu::cached() {
     if((ip&31)<t.length)entering=true;
     const unsigned a = t.a, b = t.b, n = t.width;
     int stack = compat32 ? 4 : 8;
-    if (t.kind >= Cached::XmmLoad && t.kind <= Cached::XmmMask && (cr0 & 8))
+    if (t.vectorOp() && (cr0 & 8))
         throw Fault{7};
     auto addr = [&] {
         u64 address = t.disp;
@@ -673,6 +671,27 @@ bool LongCpu::cached() {
         case Cached::ByteSwap:
             q[a]=n==8?__builtin_bswap64(q[a]):__builtin_bswap32(u32(q[a]));
             break;
+        case Cached::Multiply:{
+            auto rhs=t.big?reg(b,n):mem(addr(),n);
+            putreg(a,n,imul(t.fn?u64(i64(t.value)):reg(a,n),rhs,n));
+            break;
+        }
+        case Cached::Exchange:case Cached::LockedAdd:case Cached::LockedCompare:{
+            Arg operand{-1,addr()};
+            u64 rhs=reg(a,n);
+            if(t.kind==Cached::LockedCompare){
+                u64 expected=reg(AX,n);
+                auto old=lockedUpdate(operand,n,[&](u64 v){return v==expected?rhs:v;});
+                alu(7,expected,old,n);
+                if(old!=expected)putreg(AX,n,old);
+            }else{
+                auto old=lockedUpdate(operand,n,[&](u64 v){
+                    return t.kind==Cached::LockedAdd?alu(0,v,rhs,n):rhs;
+                });
+                putreg(a,n,old);
+            }
+            break;
+        }
         case Cached::Invert:
             putreg(a,n,~reg(a,n));
             break;
@@ -709,6 +728,10 @@ bool LongCpu::cached() {
         }
         case Cached::Nop:
             break;
+        case Cached::XmmPacked:case Cached::XmmShift:
+        case Cached::XmmGprLoad:case Cached::XmmGprStore:
+        case Cached::XmmHalf:case Cached::XmmFloat:
+        case Cached::XmmLowLoad:case Cached::XmmLowStore:
         case Cached::Slow:
             return false;
     }

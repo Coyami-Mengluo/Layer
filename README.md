@@ -2,6 +2,8 @@
 
 在 Android 上创建、配置和启动本地虚拟机。导入你自己的镜像，或直接用内置的 **Layer Lab** 试运行。
 
+[下载 APK](https://github.com/Coyami-Mengluo/Layer/releases/latest) · [构建与测试](docs/BUILD.md) · [性能与限制](docs/PERFORMANCE.md)
+
 Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解释器、x86-64 动态翻译、虚拟设备与磁盘读写。可在 Android 10 及以上的 ARM64 或 x86-64 设备上离线运行，无需电脑、Root 或额外的模拟器。项目采用 [MIT 许可证](LICENSE)。
 
 ## 第一次启动
@@ -20,7 +22,7 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 | Alpine Linux virt 3.24.4 ISO | x86、x86-64、ARM64 | Live 登录和命令行。ARM64 还验证了虚拟屏幕、键盘、休眠恢复和 16 GiB 数据盘的持久写入 |
 | 多架构测试 ISO | x86、x86-64、ARM64 | 在同一份镜像中选择各自的 Alpine 内核和 initramfs，进入快速终端并检查 `uname -m` |
 | Ubuntu Minimal 24.04.5 云镜像 | x86-64、ARM64 | 自动匹配独立的启动分区和根分区。两种架构都到达登录提示，并在维护终端核对了版本和架构 |
-| Ubuntu Desktop 22.04.5 原版 ISO | x86-64 | 电脑端已进入 GNOME X11 桌面，验证日历、应用列表和计算器。手机上已验证到 Live 文件系统挂载、试用用户创建和触摸驱动加载 |
+| Ubuntu Desktop 22.04.5 原版 ISO | x86-64 | 电脑端进入 GNOME X11，验证日历、应用列表、计算器和选牌。3D 仍有卡顿和偶发点击无响应，0.8.2 尚未在手机上复测 |
 | OpenHarmony 7.0 社区 x86_64_virt phone 包 | x86-64 | 电脑端用双核和 VirtIO 2D 进入桌面，打开设置和关于设备。仅适用于该虚拟设备的整套包 |
 | CirrOS 0.6.3 QCOW2 | x86-64、ARM64 | 从压缩磁盘冷启动两次，复用根文件系统并到达登录提示。ARM64 有一条来宾进程异常，见[测试说明](docs/BUILD.md) |
 | Debian 13 netboot mini.iso | x86-64、ARM64 | 文本安装器的语言选择页，未验证完整安装 |

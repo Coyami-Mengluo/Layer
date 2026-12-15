@@ -12,10 +12,11 @@ class Translator {
     struct Node {
         Op insn;
         unsigned at=0;
-        bool flags=false;
+        unsigned flags=0; // arithmetic bits needed by a later use or an exit
         bool memory=false;
         bool write=false;
         bool stack=false;
+        bool atomic=false;
         bool preserveCarry=false;
         bool consumesCarry=false;
         unsigned branchMask=0;
@@ -25,6 +26,11 @@ class Translator {
             return masks[insn.fn>>1];
         }
         unsigned span=1,part=0;
+        // A range head checks [address - before, address - before + extent).
+        // Each continuation advances the already validated host pointer.
+        u16 before=0,extent=0;
+        i16 delta=0;
+        bool continuation=false;
         unsigned offset(unsigned reg) const {
             return insn.width==1 && !insn.prefix && reg>=4 && reg<8 ? (reg-4)*8+1:reg*8;
         }

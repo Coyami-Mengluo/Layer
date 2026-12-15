@@ -77,13 +77,16 @@ void depth(Gl& gl,Batch& b){
         }
     }
 }
-void setProgram(Gl& gl,Id program,const Stage& stage,Shader& info,const char* uniform){
-    if(!info.constants)return;
-    int slot=gl.GetUniformLocation(program,uniform);
-    if(slot<0)return;
-    std::array<float,192*4> values{};
-    std::copy_n(stage.uniforms.begin(),std::min(stage.uniforms.size(),values.size()),values.begin());
-    gl.Uniform4fv(slot,info.constants,values.data());
+void constants(Gl& gl,int slot,const Stage& stage,unsigned count){
+    if(!count || slot<0)return;
+    if(stage.uniforms.size()>=count*4){
+        gl.Uniform4fv(slot,count,stage.uniforms.data());
+    }else{
+        std::array<float,192*4> values{};
+        ensure(count<=192,"constant count");
+        std::copy(stage.uniforms.begin(),stage.uniforms.end(),values.begin());
+        gl.Uniform4fv(slot,count,values.data());
+    }
 }
 } // namespace
 
@@ -93,7 +96,6 @@ void Pipeline::target(Context& ctx,Batch& b){
     gl.ActiveTexture(0x84cf);
     texture(color);
     gl.BindFramebuffer(framebuffer,frame);
-    gl.FramebufferTexture2D(framebuffer,color0,tex2d,color.texture,0);
     Id depthTexture=0;
     if(b.depth){
         auto& z=access(ctx,b.lookup(8,b.depth).words[1]);
@@ -102,8 +104,15 @@ void Pipeline::target(Context& ctx,Batch& b){
         texture(z);
         depthTexture=z.texture;
     }
-    gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,depthTexture,0);
-    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"draw framebuffer");
+    if(attachedColor!=color.texture || attachedDepth!=depthTexture){
+        attachedColor=0;
+        gl.FramebufferTexture2D(framebuffer,color0,tex2d,color.texture,0);
+        gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,depthTexture,0);
+        ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"draw framebuffer");
+        check("draw attachments");
+        attachedColor=color.texture;
+        attachedDepth=depthTexture;
+    }
     clip(gl,b);
     color.rendered|=1;
 }
@@ -121,9 +130,10 @@ void Pipeline::clear(Context& ctx,Batch& b,Words p){
     gl.ClearStencil(p[7]&255);
     gl.Clear(((p[0]&1)?depthBit:0)|((p[0]&2)?stencilBit:0)|((p[0]&4)?rgba:0));
     check("clear");
+    pendingGpu=true;
 }
 
-Id Pipeline::link(Batch& b){
+Program Pipeline::link(Batch& b){
     u32 vertex=b.stages[0].program,fragment=b.stages[1].program;
     u64 key=(u64(vertex)<<32)|fragment;
     auto found=b.programs.find(key);
@@ -163,9 +173,23 @@ Id Pipeline::link(Batch& b){
         gl.DeleteProgram(program);
         throw Error(std::string("shader link: ")+log);
     }
-    b.programs.emplace(key,program);
+    // Uniform locations and texture unit assignments only change when the
+    // shader pair is relinked. Programs are private to the batch.
+    Program linked{program,gl.GetUniformLocation(program,"layerView"),
+                   gl.GetUniformLocation(program,"vc[0]"),gl.GetUniformLocation(program,"fc[0]")};
+    try{
+        gl.UseProgram(program);
+        unsigned mask=b.lookup(4,fragment).shader.samplers;
+        for(unsigned i=0;i<16;++i)if(mask&(1u<<i))
+            gl.Uniform1i(gl.GetUniformLocation(program,("s"+std::to_string(i)).c_str()),i);
+        check("shader uniforms");
+        b.programs.emplace(key,linked);
+    }catch(...){
+        gl.DeleteProgram(program);
+        throw;
+    }
     ++programCount;
-    return program;
+    return linked;
 }
 
 void Pipeline::bindTexture(Context& ctx,Batch& b,unsigned unit){
@@ -177,6 +201,8 @@ void Pipeline::bindTexture(Context& ctx,Batch& b,unsigned unit){
     gl.ActiveTexture(0x84c0+unit);
     texture(image);
     u32 mode=stage.samplers[unit]?b.lookup(7,stage.samplers[unit]).words[1]:0;
+    if(image.configured && image.sampler==mode && image.swizzle==view[5])return;
+    image.configured=false;
     auto wrap=[](unsigned n){return n==0?0x2901:n==4?0x8370:0x812f;};
     gl.TexParameteri(tex2d,0x2802,wrap(mode&7));
     gl.TexParameteri(tex2d,0x2803,wrap((mode>>3)&7));
@@ -188,6 +214,10 @@ void Pipeline::bindTexture(Context& ctx,Batch& b,unsigned unit){
         ensure(swizzle<6,"texture swizzle");
         gl.TexParameteri(tex2d,0x8e42+i,channels[swizzle]);
     }
+    check("texture view");
+    image.configured=true;
+    image.sampler=mode;
+    image.swizzle=view[5];
 }
 
 void Pipeline::draw(Context& ctx,Batch& b,Words p){
@@ -281,7 +311,7 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
     auto& fs=b.lookup(4,b.stages[1].program).shader;
     ensure((vs.attributes>>attr)==0,"unbound vertex input");
     target(ctx,b);
-    gl.UseProgram(program);
+    gl.UseProgram(program.id);
     u32 rs=b.state[2]?b.lookup(2,b.state[2]).words[1]:0;
     if(rs&8)return;
     auto cull=(rs>>8)&3;
@@ -298,13 +328,10 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
     bool halfZ=rs&4;
     gl.DepthRangef(halfZ?v[5]:v[5]-v[2],v[5]+v[2]);
     float view[]={v[0]<0?-1.f:1.f,v[1]<0?-1.f:1.f,halfZ?2.f:1.f,halfZ?-1.f:0.f};
-    gl.Uniform4fv(gl.GetUniformLocation(program,"layerView"),1,view);
-    setProgram(gl,program,b.stages[0],vs,"vc[0]");
-    setProgram(gl,program,b.stages[1],fs,"fc[0]");
-    for(unsigned k=0;k<16;++k)if(fs.samplers&(1u<<k)){
-        bindTexture(ctx,b,k);
-        gl.Uniform1i(gl.GetUniformLocation(program,("s"+std::to_string(k)).c_str()),k);
-    }
+    gl.Uniform4fv(program.view,1,view);
+    constants(gl,program.vertex,b.stages[0],vs.constants);
+    constants(gl,program.fragment,b.stages[1],fs.constants);
+    for(unsigned k=0;k<16;++k)if(fs.samplers&(1u<<k))bindTexture(ctx,b,k);
     if(buffered && indices)bindBuffer(*indices,indexBuffer);
     else gl.BindBuffer(indexBuffer,0);
     if(!buffered){
@@ -314,9 +341,9 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
         stats.bufferBytes+=vertices.size()*4;
     }
     ImageData* last=nullptr;
-    for(unsigned i=0;i<16;++i){
-        if(i>=attr){gl.DisableVertexAttribArray(i);continue;}
-        gl.EnableVertexAttribArray(i);
+    while(enabledAttributes>attr)gl.DisableVertexAttribArray(--enabledAttributes);
+    while(enabledAttributes<attr)gl.EnableVertexAttribArray(enabledAttributes++);
+    for(unsigned i=0;i<attr;++i){
         if(buffered){
             auto& v=inputs[i];
             if(v.image!=last)bindBuffer(*v.image,arrayBuffer);
@@ -333,6 +360,7 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
         gl.DrawElements(mode,count,type,reinterpret_cast<const void*>(first));
     }else gl.DrawArrays(mode,0,count);
     check("draw");
+    pendingGpu=true;
     if(buffered)++stats.bufferedDraws;
     ++stats.draws;stats.vertices+=count;
 }
@@ -367,6 +395,7 @@ void Pipeline::blit(Context& ctx,Words p,bool copy){
     texture(src);texture(dst);
     gl.Disable(scissorTest);
     gl.BindFramebuffer(framebuffer,frame);
+    attachedColor=0; // Blits can bind a different mip level of the same texture.
     gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,0,0);
     gl.FramebufferTexture2D(framebuffer,color0,tex2d,dst.texture,int(to));
     ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"blit target");
@@ -375,6 +404,7 @@ void Pipeline::blit(Context& ctx,Words p,bool copy){
     ensure(gl.CheckFramebufferStatus(0x8ca8)==0x8cd5,"blit source");
     gl.BlitFramebuffer(a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],rgba,!copy && (p[0]&256)?linear:nearest);
     check("blit");
+    pendingGpu=true;
     dst.rendered|=1u<<to;
 }
 } // namespace layer::gfx

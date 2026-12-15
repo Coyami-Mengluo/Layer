@@ -21,7 +21,7 @@ struct TranslationTest {
         if(!ok)throw std::runtime_error(what);
     }
 
-    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0){
+    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false){
         Translator::Buffer binary;
         check(Translator::a64(p,binary),"AArch64 generation");
         auto ram=m3->ram.data();
@@ -42,6 +42,7 @@ struct TranslationTest {
             u64 offset=sim.pc-(Arm64::base+armCode);
             check(offset<binary.used && !(offset&3),"A64 branch out of range");
             sim.last=le32(ram+armCode+offset);
+            if(lose && (sim.last&0x3fe0fc00)==0x0800fc00)sim.exclusive=~0ULL;
             sim.here=sim.pc;
             sim.pc+=4;
             sim.step(sim.last);
@@ -56,15 +57,267 @@ struct TranslationTest {
         unsigned pos=0;
         auto put=[&](unsigned v){bytes[pos++]=u8(v);};
         auto immediate=[&](unsigned n){for(unsigned j=0;j<n;++j)put(random());};
+        if(trial>=38000){
+            // Exercise all rotations of a contiguous 32-bit field, repeated
+            // subfields, zero/all-ones, and masks with no ARM immediate.
+            unsigned id=trial-38000,bits=2u<<((id/1024)%5);
+            unsigned count=(id/32)%bits+1;
+            u32 element=UINT32_MAX>>(32-count);
+            for(unsigned shift=bits;shift<32;shift*=2)element|=element<<shift;
+            u32 value=std::rotr(element,int(id&31));
+            if(id>=5120)value=id%3?u32(random()):0;
+            u64 literal=0;
+            for(unsigned j=0;j<4;++j){
+                unsigned mode=(id>>(2*j))&3;
+                u64 word=mode==0?0:mode==1?65535:u16(random());
+                literal|=word<<(16*j);
+            }
+            put(0x48);put(0xba);put64(bytes+pos,literal);pos+=8;
+            constexpr u8 ops[]={1,4,6,0};
+            auto k=ops[random()&3];
+            if(random()&1)put(0x48);
+            put(k?0x81:0xf7);put(0xc2|(k<<3));put32(bytes+pos,value);pos+=4;
+            put(0xeb);put(0);
+            check(plan.decode(pos+15) && plan.count==3,"constant materialization plan");
+            return plan;
+        }
+        if(trial>=34000){
+            // Ascending, descending, repeated and nonmonotonic addresses.
+            // Each access must use the prior start, not the prior end.
+            unsigned type=(trial/4)%4;
+            bool store=trial&1;
+            for(unsigned i=0;i<6;++i){
+                unsigned reg=random()&15;
+                if(reg==SI)reg=DI;
+                if(type==3)put(0xf3);
+                put(0x40|((reg>>3)<<2)|(type==2?8:0));
+                if(type==3){put(0x0f);put(store?0x7f:0x6f);}
+                else put((store?0x88:0x8a)|(type!=0));
+                put(0x40|((reg&7)<<3)|SI);
+                put((random()&7)*16);
+            }
+            put(0xeb);put(0);
+            plan.shared=trial&2;
+            check(plan.decode(pos+15) && plan.count==7 && plan.nodes[0].extent &&
+                  plan.nodes[5].continuation,"coalesced access plan");
+            return plan;
+        }
+        if(trial>=32120){
+            auto dst=random()&15;
+            unsigned src=trial&4?unsigned(SI):trial&8?unsigned(dst):unsigned(CX);
+            put(0x83);put(0xc0);put(7);
+            put(0x40|((trial&1)<<3)|((dst>>3)<<2)|(src>>3));put(0x0f);put(0xbc+((trial>>1)&1));
+            put((trial&4?0x40:0xc0)|((dst&7)<<3)|(src&7));
+            if(trial&4)put(32);
+            put(0xeb);put(0);
+            plan.shared=trial&32;
+            check(plan.decode(pos+15) && plan.count==3,"bit scan plan");
+            return plan;
+        }
+        if(trial>=27000){
+            constexpr u8 fn[]={0,1,4,5,7};
+            unsigned spec=(trial-27000)/256;
+            unsigned dst=spec>=10?unsigned(CX):9;
+            // The producer before the shift must remain live for CL=0.
+            put(0x48);put(0x01);put(0xd3);
+            put(0x40|((spec&1)<<3)|(dst>>3));put(0xd3);
+            put(0xc0|(fn[(spec/2)%5]<<3)|(dst&7));
+            put(0x0f);put(0x90+(trial&15));put(0xc0);
+            put(0xeb);put(0);
+            check(plan.decode(pos+15) && plan.count==4 && plan.nodes[0].flags==mathFlags,
+                  "masked shift count must preserve flags");
+            return plan;
+        }
+        if(trial>=26000){
+            switch(trial%8){
+                case 0:put(0x70+(trial/8)%16);put(0xfe);break;
+                case 1:put(0x0f);put(0x80+(trial/8)%16);put32(bytes+pos,224);pos+=4;break;
+                case 2:put(0xe9);immediate(4);break;
+                case 3:put(0x41);put(0xff);put(0xe0+(trial/8)%8);break;
+                case 4:put(0xe8);immediate(4);break;
+                case 5:put(0xff);put(0xd0+(trial/8)%8);break;
+                case 6:put(0xc3);break;
+                default:put(0xff);put(0x25);put32(bytes+pos,data-guest-6);pos+=4;break;
+            }
+            check(plan.decode(pos+15) && plan.count==1 && plan.condition,"single transfer plan");
+            return plan;
+        }
+        if(trial>=20000){
+            // Mix partial-register writes with 32-bit zero extension, live
+            // aliases and more distinct registers than fit in the A64 pool.
+            auto reg=[&](){
+                unsigned r=random()&(trial&1?15:3);
+                return r==SI?unsigned(AX):r;
+            };
+            constexpr u8 ops[]={0x01,0x09,0x11,0x19,0x21,0x29,0x31,0x39,0x85,0x89};
+            for(unsigned j=0;j<12;++j){
+                unsigned a=reg(),b=reg(),kind=random()%16;
+                if(kind==0){put(0x88);put(0xc4|(b&3)<<3|(a&3));continue;} // AH..BH
+                if(kind==1){put(0x66);put(0x89);put(0xc0|(b&3)<<3|(a&3));continue;}
+                if(kind>=12)b=0;
+                put(0x40|((random()&1)<<3)|((b>>3)<<2)|(a>>3));
+                if(kind==12 || kind==13){
+                    put(0x81);put((kind==12?0xc0:0xe8)|(a&7));
+                    put(random());put(random()&15);put(0);put(0);
+                }else if(kind>=14){
+                    put(0xff);put((kind==14?0xc0:0xc8)|(a&7));
+                }else{
+                    put(ops[kind-2]);put(0xc0|((b&7)<<3)|(a&7));
+                }
+            }
+            put(0x70+(trial&15));put(4);
+            put(0x48);put(0x83);put(0xc0);put(1);
+            put(0x48);put(0x89);put(0x46);put(64);
+            put(0xeb);put(0);
+            plan.shared=random()&1;
+            check(plan.decode(pos+15) && plan.count==16,"integer reuse plan");
+            return plan;
+        }
+        if(trial>=18000){
+            // Result flags feed only one condition before a clobber. Include
+            // partial flag writers and branch exits that need every flag.
+            unsigned cc=trial&15,form=(trial>>4)%4,producer=(trial>>6)%7;
+            constexpr u8 ops[]={0x01,0x29,0x11,0x19,0x39,0xff,0xff};
+            if(random()&1)put(0x48);
+            put(ops[producer]);put(producer==5?0xc2:0xca);
+            if(form==0){put(0x70+cc);put(3);}
+            else if(form==1){put(0x41);put(0x0f);put(0x90+cc);put(0xc0);}
+            else if(form==2){put(0x4d);put(0x0f);put(0x40+cc);put(0xc1);}
+            else{put(0x11);put(0xd3);}
+            put(0x83);put(0xc0);put(17);
+            put(0xeb);put(0);
+            check(plan.decode(pos+15) && plan.count==4,"live flags plan");
+            if(form==3 && producer!=5 && producer!=6)
+                check(plan.nodes[0].flags==CF,"ADC should request only CF");
+            return plan;
+        }
+        if(trial>=16000){
+            // Keep aliases in flight, then force both a memory guard and a
+            // branch exit. Each exit must see exactly the completed values.
+            auto vec=[&](u8 pre,u8 op,unsigned dst,unsigned src){
+                if(pre)put(pre);
+                put(0x40|((dst>>3)<<2)|(src>>3));
+                put(0x0f);put(op);put(0xc0|((dst&7)<<3)|(src&7));
+            };
+            unsigned a=random()&15,b=random()&15,c=random()&15;
+            vec(0xf3,0x6f,a,b);
+            vec(0,0xc6,a,a);put((trial%4)*0x55);
+            vec(0x66,0xfe,a,c);
+            vec(0x66,0x70,b,a);put(random());
+            vec(0xf3,0x10,c,b);
+            put(0x74);put(11);
+            vec(0x66,0xdf,b,a);
+            put(0xf3);put(0x40|((b>>3)<<2));put(0x0f);put(0x7f);
+            put(0x40|((b&7)<<3)|SI);put(64);
+            vec(0x66,0x7e,c,AX);
+            put(0xeb);put(0);
+            plan.shared=random()&1;
+            check(plan.decode(pos+15) && plan.count==10 && plan.vectors,"vector reuse plan");
+            return plan;
+        }
+        if(trial>=14000){
+            unsigned type=trial%3,source=random()&15;
+            if(type || (random()&1))put(0xf0);
+            put(0x40|(trial&1?8:0)|(source>>3)*4);
+            if(type)put(0x0f);
+            put(type==0?0x87:type==1?0xc1:0xb1);
+            put(0x40|((source&7)<<3)|SI);put(16);
+            put(0xeb);put(0);
+            plan.shared=true;
+            check(plan.decode(pos+15) && plan.count==2 && plan.nodes[0].atomic,"atomic plan");
+            return plan;
+        }
         if(trial>=4500){
             unsigned a=random()&15,b=random()&15,c=random()&15;
-            auto sse=[&](u8 prefix,u8 opcode,unsigned dest,unsigned src,bool mem=false,int disp=0){
+            auto sse=[&](u8 prefix,u8 opcode,unsigned dest,unsigned src,bool mem=false,int disp=0,bool wide=false){
                 if(prefix)put(prefix);
-                if(dest>=8 || src>=8)put(0x40|(dest>>3)*4|(src>>3));
+                if(wide || dest>=8 || src>=8)put(0x40|(wide?8:0)|(dest>>3)*4|(src>>3));
                 put(0x0f);put(opcode);
                 put((mem?0x40:0xc0)|((dest&7)<<3)|(src&7));
                 if(mem)put(disp);
             };
+            if(trial>=10000){
+                bool mem=random()&1,wide=random()&1;
+                unsigned src=mem?unsigned(SI):b;
+                if(trial<11000){
+                    constexpr u8 ops[]={0x01,0x03,0x09,0x21,0x2b,0x33,0x39,0x3b,0x85,0x89,0x8b,
+                                        0x81,0x83,0xc7,0xf7};
+                    auto op=ops[trial%std::size(ops)];
+                    put(0x66);
+                    if(op==0xc7 || op==0xf7)a=0;
+                    if(op==0x81 || op==0x83)a=(a&1)?0:5;
+                    put(0x40|((a>>3)<<2)|(src>>3));
+                    put(op);put((mem?0x40:0xc0)|((a&7)<<3)|(src&7));
+                    if(mem)put(64);
+                    if(op==0x81 || op==0xc7 || op==0xf7)immediate(2);
+                    if(op==0x83)immediate(1);
+                }else if(trial<12000){
+                    if(trial%4==0){
+                        if(wide)put(0x48);
+                        put(0x98);
+                    }else{
+                        put(0x40|(wide?8:0)|((a>>3)<<2)|(src>>3));
+                        if(trial%4==1){put(0x0f);put(0xaf);}
+                        else put(trial%4==2?0x69:0x6b);
+                        put((mem?0x40:0xc0)|((a&7)<<3)|(src&7));
+                        if(mem)put(16);
+                        if(trial%4>1)immediate(trial%4==2?4:1);
+                    }
+                }else if(trial<13000){
+                    constexpr u8 ops[]={0x58,0x59,0x5c,0x5e};
+                    sse(wide?0xf2:0xf3,ops[trial%4],a,src,mem,32);
+                }else{
+                    constexpr u8 ops[]={0x12,0x13,0x16,0x17};
+                    u8 op=ops[trial%4];
+                    mem|=bool(op&1);
+                    sse(mem && wide?0x66:0,op,a,mem?unsigned(SI):b,mem,40);
+                }
+                put(0xeb);put(0);
+                plan.shared=random()&1;
+                check(plan.decode(pos+15) && plan.count==2,"word, multiply or scalar plan");
+                return plan;
+            }
+            if(trial>=5000){
+                bool mem=random()&1;
+                unsigned src=mem?unsigned(SI):b;
+                unsigned count=1;
+                if(trial<6536){
+                    unsigned form=(trial-5000)/256;
+                    // Every immediate, both one- and two-input permutations.
+                    bool shuffle=form%3!=0;
+                    bool ram=form>=3 && form!=4;
+                    sse(shuffle?0:0x66,shuffle?0xc6:0x70,a,ram?unsigned(SI):form%3==1?a:b,ram,16);
+                    put(trial-5000);
+                }else if(trial<7700){
+                    constexpr u8 ops[]={0x58,0x59,0x5b,0x5c,0x5e,0x54,0x55,0x56,0x57};
+                    auto op=ops[trial%std::size(ops)];
+                    sse(op!=0x5b && (random()&1)?0x66:0,op,a,src,mem,32);
+                }else if(trial<8600){
+                    unsigned which=trial%8;
+                    unsigned bits=which<3?16:which<6?32:64;
+                    unsigned form=which==7?6:2*(which%3+1);
+                    sse(0x66,bits==16?0x71:bits==32?0x72:0x73,form,a);
+                    unsigned amounts[]={0,1,bits-1,bits,bits+1,255,unsigned(random())%bits};
+                    put(amounts[(trial/8)%std::size(amounts)]);
+                }else if(trial<9300){
+                    constexpr u8 pref[]={0xf2,0xf2,0xf3,0xf3,0xf3,0x66,0x66,0x66};
+                    constexpr u8 ops[]={0x10,0x11,0x10,0x11,0x7e,0xd6,0x6e,0x7e};
+                    unsigned n=trial%std::size(ops);
+                    sse(pref[n],ops[n],a,src,mem,64,n>=6 && (random()&1));
+                }else{
+                    constexpr u8 ops[]={0x60,0x61,0x62,0x64,0x65,0x66,0x68,0x69,0x6a,0x6c,0x6d,
+                        0x74,0x75,0x76,0xd4,0xd5,0xda,0xdb,0xde,0xdf,0xea,0xeb,0xee,0xef,
+                        0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe};
+                    sse(0x66,ops[trial%std::size(ops)],a,src,mem,16);
+                    sse(0x66,ops[random()%std::size(ops)],c,a);
+                    sse(0xf3,0x7f,c,SI,true,96);
+                    count=3;
+                }
+                put(0xeb);put(0);
+                plan.shared=random()&1;
+                check(plan.decode(pos+15) && plan.count==count+1 && plan.vectors,"packed SSE2 plan");
+                return plan;
+            }
             sse(0xf3,0x6f,a,SI,true,16);
             sse(0,0x10,c,SI,true,48);
             sse(0x66,0xef,a,b);
@@ -73,7 +326,7 @@ struct TranslationTest {
             sse(0x66,0xd7,(trial&1)?CX:10,b);
             sse(0xf3,0x7f,b,SI,true,96);
             put(0xeb);put(0);
-            plan.shared=!(trial%8);
+            plan.shared=random()&1;
             check(plan.decode(pos+15) && plan.count==8 && plan.vectors,"SSE2 plan");
             return plan;
         }
@@ -188,10 +441,16 @@ struct TranslationTest {
     void verify(unsigned trial){
         auto plan=workload(trial);
         for(unsigned i=0;i<16;++i)reference.q[i]=native.q[i]=random();
-        native.q[SI]=reference.q[SI]=data+(trial%8);
+        bool atomic=trial>=14000 && trial<16000;
+        native.q[SI]=reference.q[SI]=data+(plan.shared?0:trial%8);
         native.fs=reference.fs=data+8;
         native.gs=reference.gs=data;
         native.q[SP]=reference.q[SP]=data+96;
+        if(trial>=32120 && trial<34000 && (trial&16)){
+            auto b=plan.nodes[1].insn.b;
+            if(!(trial&4))native.q[b]=reference.q[b]=trial&1?0:0xdeadbeef00000000ULL;
+        }else if(trial>=27000 && trial<32120)
+            native.q[CX]=reference.q[CX]=(reference.q[CX]&~255ull)|u8(trial-27000);
         reference.ip=native.ip=guest;
         reference.flags=native.flags=(random()&mathFlags)|0x202;
         for(unsigned i=0;i<16;++i){
@@ -201,14 +460,31 @@ struct TranslationTest {
         }
         for(unsigned i=0;i<192;i+=8){
             u64 v=random();
+            if(i==16 && atomic && (trial&2))v=reference.q[AX];
             for(auto* m:{m1.get(),m2.get(),m3.get()})put64(m->ram.data()+data+i,v);
         }
+        if(trial>=32120 && trial<34000 && (trial&20)==20)
+            for(auto* m:{m1.get(),m2.get(),m3.get()})put64(m->ram.data()+reference.q[SI]+32,0);
         for(auto* m:{m1.get(),m2.get()})
             std::memcpy(m->ram.data()+guest,plan.source.data(),plan.length+8);
         auto initial=static_cast<Registers&>(native);
+        if(atomic){
+            auto failed=arm(plan,initial,0,true);
+            check((failed&65535)==0 && !(((failed>>16)^initial.flags)&mathFlags) &&
+                !std::memcmp(m3->ram.data()+armFile,initial.q,sizeof(initial.q)) &&
+                !std::memcmp(m3->ram.data()+data,m1->ram.data()+data,192),"lost exclusive reservation");
+        }
         unsigned expectedCount=plan.count,expectedOffset=plan.length;
         for(unsigned i=0;i<plan.count;++i){
             const auto& op=plan.nodes[i];
+            if(trial>=16000 && op.memory && op.write && !op.continuation){
+                auto failed=arm(plan,initial,2);
+                check((failed&65535)==(op.at<<8|i) && !(((failed>>16)^reference.flags)&mathFlags) &&
+                    !std::memcmp(m3->ram.data()+armFile,reference.q,sizeof(reference.q)) &&
+                    !std::memcmp(m3->ram.data()+armFile+offsetof(Registers,xmm),reference.xmm,sizeof(reference.xmm)) &&
+                    !std::memcmp(m3->ram.data()+data,m1->ram.data()+data,192),
+                    "register spill at failed store "+std::to_string(trial));
+            }
             reference.step();
             if(op.branchMask && reference.ip!=guest+op.at+op.insn.length){
                 expectedCount=i+1;expectedOffset=unsigned(reference.ip-guest);break;
@@ -238,21 +514,151 @@ struct TranslationTest {
             native.cr0&=~8ull;
         }
         if(trial%7==0){
-            // Change the last byte, outside the lookup key. A stale block
-            // must be rejected even when the first word remained identical.
+            // Keep the lookup key identical on long blocks. On short stubs
+            // choose UD2: flipping one bit can select another valid cached
+            // stub, which is allowed to execute immediately.
             native.ip=guest;
-            m2->ram[guest+plan.length-1]^=1;
+            if(plan.length>8)m2->ram[guest+plan.length-1]^=1;
+            else put16(m2->ram.data()+guest,0x0b0f);
             check(!native.blocks->execute(native,Translator::limit),"stale translated code");
         }
     }
+    void crossPage() {
+        // Jump to an already executable second page and back. A data TLB
+        // entry, a different CPL and a stale translation must not suffice.
+        auto trial = std::make_unique<Machine>(4);
+        trial->translateBlocks = true;
+        LongCpu cpu{*trial,guest,0};
+        cpu.enableTranslation();
+        constexpr u32 remote = guest + 0x5000;
+        for (u32 base : {guest, remote}) {
+            u8* p = trial->ram.data() + base;
+            p[0]=0x48; p[1]=0xff; p[2]=0xc0; // inc rax
+            p[3]=0xe9;
+            put32(p+4, (base == guest ? remote : guest) - base - 8);
+            cpu.ip = base;
+            (void)cpu.mem(base,1);
+            check(!cpu.selectCodePage(),"data mapping used for execute");
+            (void)cpu.translate(base,false,false,true);
+            check(cpu.selectCodePage(),"executable RAM not found");
+        }
+        cpu.ip = guest;
+        for(unsigned i=0;i<400;++i){
+            cpu.entering=true;
+            if(!cpu.accelerate(2))continue;
+        }
+        cpu.ip=guest;cpu.entering=true;cpu.q[AX]=0;
+        auto n=cpu.accelerate(512);
+        check(n>=480 && n<=512 && cpu.q[AX]*2==n,"cross-page chain budget");
+        cpu.cs=3;
+        check(!cpu.selectCodePage(),"kernel execute mapping reused by user");
+        cpu.cs=16;
+        cpu.reset();
+        check(!cpu.selectCodePage(),"stale executable translation");
+    }
+    void ranges(){
+        auto decode=[&](Bytes raw){
+            Translator::Plan p;
+            std::copy(raw.begin(),raw.end(),p.source.begin());
+            check(p.decode(unsigned(raw.size()+15)) && p.count>=3,"range decode");
+            return p;
+        };
+        auto split=[&](Bytes raw){
+            auto p=decode(std::move(raw));
+            check(!p.nodes[1].continuation,"unexpected guest address reuse");
+        };
+        split({0x48,0x8b,0x76,8,0x48,0x8b,0x4e,16,0xeb,0}); // first load changes RSI
+        split({0x8a,0x20,0x8a,0x48,1,0xeb,0}); // AH aliases the low index bits of RAX
+        split({0x8b,0x46,8,0x89,0x4e,16,0xeb,0}); // different permissions
+        split({0x8b,0x46,8,0x8b,0x4e,17,0xeb,0}); // different alignment
+        split({0x8b,0x46,8,0x64,0x8b,0x4e,16,0xeb,0}); // FS override
+        split({0x8b,0x46,8,0x8b,0x4f,16,0xeb,0}); // different base
+        split({0x8b,0x04,0x0e,0x8b,0x14,0x5e,0xeb,0}); // different index/scale
+        split({0x8b,0x06,0x8b,0x8e,0,2,0,0,0xeb,0}); // large displacement
+        auto p=decode({0x48,0x89,0x46,0,0x48,0x89,0x4e,0xf8,0x48,0x89,0x56,8,0xeb,0});
+        check(p.nodes[0].before==8 && p.nodes[0].extent==24,"two-sided range");
+        Registers initial{};
+        initial.q[AX]=1;initial.q[CX]=2;initial.q[DX]=3;
+        for(bool shared:{false,true}){
+            p.shared=shared;
+            for(unsigned pos:{0u,4088u}){
+                initial.q[SI]=data+pos;
+                auto* target=m3->ram.data()+data+pos;
+                put64(target,0x42);
+                check(!(arm(p,initial)&65535) && le64(target)==0x42,"split range changed memory");
+            }
+            for(unsigned pos:{8u,4080u}){
+                initial.q[SI]=data+pos;
+                auto* target=m3->ram.data()+data+pos;
+                check((arm(p,initial)&127)==4 && le64(target-8)==2 && le64(target)==1 &&
+                      le64(target+8)==3,"valid range at page end");
+            }
+        }
+        auto machine=std::make_unique<Machine>(4);
+        machine->translateBlocks=true;
+        LongCpu cpu{*machine,guest,0};
+        cpu.enableTranslation();
+        cpu.codeTag=guest&~4095;
+        cpu.code=machine->ram.data()+cpu.codeTag;
+        std::copy_n(p.source.data(),p.length,machine->ram.data()+guest);
+        (void)cpu.ramPage(data,true);
+        cpu.q[AX]=1;cpu.q[CX]=2;cpu.q[DX]=3;
+        auto run=[&](unsigned pos){
+            cpu.ip=guest;
+            cpu.q[SI]=data+pos;
+            return cpu.blocks->execute(cpu,24);
+        };
+        for(unsigned i=0;i<400;++i)run(8);
+        for(unsigned pos:{0u,4088u,8u,4080u}){
+            auto* target=machine->ram.data()+data+pos;
+            put64(target,0x42);
+            if(pos==0 || pos==4088)
+                check(!run(pos) && le64(target)==0x42,"split host range changed memory");
+            else check(run(pos)==4 && le64(target-8)==2 && le64(target)==1 &&
+                       le64(target+8)==3,"valid host range at page end");
+        }
+    }
+    void loop(){
+        auto machine=std::make_unique<Machine>(4);
+        machine->translateBlocks=true;
+        LongCpu c{*machine,guest,0};
+        c.enableTranslation();
+        c.codeTag=guest&~4095;
+        c.code=machine->ram.data()+c.codeTag;
+        // mov [rsi],rax / add rsi,8 / dec rcx / jnz back
+        const u8 program[]={0x48,0x89,0x06,0x48,0x83,0xc6,8,0x48,0xff,0xc9,0x75,0xf4};
+        std::copy_n(program,sizeof(program),machine->ram.data()+guest);
+        (void)c.ramPage(data,true);
+        c.q[AX]=0x12345678;
+        auto run=[&](u64 ptr,u64 n,unsigned budget){
+            c.ip=guest;c.q[SI]=ptr;c.q[CX]=n;
+            return c.blocks->execute(c,budget);
+        };
+        for(unsigned i=0;i<400;++i)run(data,1,24);
+        check(run(data,17,96)==68 && c.ip==guest+sizeof(program) && !c.q[CX] &&
+              le64(machine->ram.data()+data+128)==c.q[AX],"loop exit count");
+        auto n=run(data,800,99);
+        check(n>=76 && n<=99 && c.ip==guest && c.q[CX]==800-n/4,"loop budget");
+        check(run(data+4096-24,7,128)==12 && c.ip==guest && c.q[SI]==data+4096 &&
+              !c.entering && c.q[CX]==4,"guard on repeated entry");
+        std::atomic<u32> gate{1};
+        c.gate=&gate;
+        check(run(data,17,128)==4 && c.ip==guest,"concurrent loop needs revalidation");
+        c.gate=nullptr;
+        machine->ram[guest+11]=0;
+        check(!run(data,17,128),"stale loop displacement");
+    }
     void tests(){
+        crossPage();
+        ranges();
+        loop();
         m2->translateBlocks=true;
         native.enableTranslation();
         native.codeTag=guest&~4095;
         native.code=m2->ram.data()+native.codeTag;
         (void)native.ramPage(data,false);
         (void)native.ramPage(data,true);
-        for(unsigned i=0;i<5000;++i)verify(i);
+        for(unsigned i=0;i<44000;++i)verify(i);
         Translator::Plan p;
         const u8 ops[]={0x83,0xc0,1,0x89,0x06,0x31,0xd2,0xeb,0};
         std::copy_n(ops,sizeof(ops),p.source.data());
@@ -280,7 +686,7 @@ struct TranslationTest {
             check(n==1 && native.ip==guest+3 && !native.q[AX] && (native.flags&ZF),
                 "host exit preserves the last completed flags");
         }
-        std::cout<<"5000 translated x86-64 blocks checked on host and simulated ARM64, exit guards OK\n";
+        std::cout<<"44000 translated x86-64 blocks checked on host and simulated ARM64, exit guards OK\n";
     }
 
     static void run(){std::make_unique<TranslationTest>()->tests();}

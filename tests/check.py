@@ -371,6 +371,7 @@ def java_test(tmp):
         tmp,
         JAVA / "Terminal.java",
         JAVA / "Touch.java",
+        JAVA / "GuestInput.java",
         JAVA / "Pacer.java",
         JAVA / "BootOptions.java",
         JAVA / "CpuPlan.java",
@@ -535,8 +536,7 @@ def harmony_session(runner,path,tmp):
     print(f"OpenHarmony boot and 720x1280 display OK. SHA-256 {base}")
 
 
-def desktop_session(runner, path, tmp, whp=False, graphics=False):
-    """Check the Live user's GNOME session and the rendered framebuffer."""
+def desktop_args(path):
     expected = "bfd1cee02bc4f35db939e69b934ba49a39a378797ce9aee20f6e3e3e728fefbf"
     if digest(path) != expected:
         raise RuntimeError(
@@ -549,6 +549,12 @@ def desktop_session(runner, path, tmp, whp=False, graphics=False):
         "systemd.mask=snapd.service systemd.mask=snapd.socket systemd.mask=snapd.seeded.service "
         "systemd.mask=snapd.apparmor.service"
     )
+    return args, expected
+
+
+def desktop_session(runner, path, tmp, whp=False, graphics=False):
+    """Check the Live user's GNOME session and the rendered framebuffer."""
+    args, expected = desktop_args(path)
     # Use the Live session's own serial prompt. Split the final marker to
     # avoid a false match against the terminal echo.
     command = (
@@ -869,11 +875,18 @@ def main():
         action="store_true",
         help="Also start the Ubuntu Desktop Live session and verify graphics",
     )
+    parser.add_argument(
+        "--interact",
+        action="store_true",
+        help="Measure GNOME touch to scanout on the software CPU with 3D enabled",
+    )
     args = parser.parse_args()
     if args.whp and (os.name!="nt" or platform.machine().lower() not in ("amd64","x86_64")):
         parser.error("--whp requires Windows x64")
     if args.gnome and (not args.ubuntu_desktop or args.runner_only):
         parser.error("--gnome requires --ubuntu-desktop and a boot test")
+    if args.interact and (not args.ubuntu_desktop or not args.gpu3d or args.runner_only or args.whp):
+        parser.error("--interact requires --ubuntu-desktop and --gpu3d without --runner-only or --whp")
     BUILD.mkdir(exist_ok=True)
     runner = BUILD / ("layer-run" + EXE)
     have_runner = any(
@@ -911,6 +924,7 @@ def main():
         if have_runner:
             capture_test(runner, tmp)
         if args.gpu3d:
+            run(test, "--graphics", cwd=tmp, timeout=120)
             graphics_test(runner,tmp,args.whp)
         for path, arch in (
             (args.freedos, "dos"),
@@ -930,6 +944,15 @@ def main():
                 guest_test(runner, path.resolve(), arch, args.full, tmp)
         if args.gnome:
             desktop_session(runner, args.ubuntu_desktop.resolve(), tmp,args.whp,args.gpu3d)
+        if args.interact:
+            iso = args.ubuntu_desktop.resolve()
+            params, expected = desktop_args(iso)
+            interaction = tmp / ("interaction" + EXE)
+            build("tests/interaction.cpp", interaction, args.sanitize)
+            print("Starting GNOME touch and scanout test", flush=True)
+            run(interaction, iso, params, cwd=tmp, timeout=5700)
+            if digest(iso) != expected:
+                raise RuntimeError("The Live ISO changed during the interaction test")
         if args.openharmony:
             harmony_session(runner,args.openharmony.resolve(),tmp)
 

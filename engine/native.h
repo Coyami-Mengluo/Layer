@@ -68,6 +68,7 @@ class BlockCache {
     friend class Translator;
     struct Entry {
         static constexpr u8 vectorBit=128;
+        static constexpr u8 direct=254,slow=255;
         u64 code=0;
         u64 key=0;
         i32 jump=0;

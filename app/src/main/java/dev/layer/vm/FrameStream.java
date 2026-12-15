@@ -15,6 +15,7 @@ import static android.opengl.GLES20.*;
  * allocation, GPU fences and lifetime of each image in flight.
  */
 final class FrameStream {
+    static final int FRAME=1, POINTER_ONLY=3, NEW_SHAPE=4;
     private static final String VS =
         "attribute vec2 p; uniform vec4 box; uniform mat4 image; uniform vec4 cursor;"+
         "varying vec2 uv; varying vec2 arrow;"+
@@ -33,6 +34,7 @@ final class FrameStream {
     private final int program,texture,cursor,position,box,image,arrow;
     private final float[] transform=new float[16];
     boolean queued;
+    boolean cursorDirty=true;
     private int samples;
     private long start;
     private volatile long last;
@@ -104,9 +106,12 @@ final class FrameStream {
         int w=pointer.getInt(8),h=pointer.getInt(12);
         if(w>0 && h>0) {
             glUniform4f(arrow,w/64f,h/64f,-pointer.getInt(0)/64f,-pointer.getInt(4)/64f);
-            pointer.position(16);
-            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,64,64,GL_RGBA,GL_UNSIGNED_BYTE,pointer);
-            pointer.position(0);
+            if(cursorDirty){
+                pointer.position(16);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,64,64,GL_RGBA,GL_UNSIGNED_BYTE,pointer);
+                pointer.position(0);
+                cursorDirty=false;
+            }
         } else glUniform4f(arrow,0,0,-1,-1);
         glActiveTexture(GL_TEXTURE0);
         glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad);

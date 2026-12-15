@@ -78,10 +78,15 @@ python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
 python -B tests/check.py --ubuntu-amd64 ubuntu-24.04-minimal-cloudimg-amd64.img --ubuntu-arm64 ubuntu-24.04-minimal-cloudimg-arm64.img --full
 python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso
 python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso --gnome --gpu3d
+python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso --interact --gpu3d
 python -B tests/check.py --openharmony oh-x86_64.tar.gz
 ```
 
 `--gnome` 会校验原版镜像摘要，再使用双核、2048 MiB、1024 × 768 和暂不加载 Snap 的试用配置启动。测试从串口检查 GNOME X11 会话，另行检查屏幕像素。默认测试 VirtIO 2D，加上 `--gpu3d` 还会核对来宾驱动、绘制次数与错误计数。Windows x64 的可选 `--whp` 模式使用单核硬件虚拟化，适合单独检查兼容性。
+
+`--interact --gpu3d` 使用软件翻译、双核、2048 MiB 和 800 × 600。测试只接受原版 Ubuntu Desktop 22.04.5 amd64 光盘，校验后在临时 Live 会话里请求关闭动画和自动锁屏。它会确认 GNOME 已加载虚拟显卡驱动，再通过虚拟触屏打开、关闭日历，启动系统自带的麻将游戏并连续选择和取消选择同一张牌。测试使用固定的英文桌面布局。
+
+日志里的 `ms` 是从发送按下事件到来宾画面满足判定条件的电脑耗时。`steps` 是这段时间内完成的来宾指令数，`frames` 是虚拟显卡的更新次数。漏点会输出 `MISS` 并让测试失败。测试不包含安卓手势识别、窗口合成和物理屏延迟。
 
 `--openharmony` 仅面向 [社区提供的 x86_64_virt phone 包](https://github.com/harmony-contrib/ohos-qemu/releases/tag/v20261213)。测试接受 tar 或 tar.gz。压缩版会解到临时目录，需为约 5.2 GB 的归档和差分盘留出空间。测试检查启动日志、桌面颜色和原始归档摘要。
 

@@ -114,14 +114,21 @@ bool VirtGpu::window(void* nativeWindow) {
 }
 
 int VirtGpu::publish(bool refresh,std::span<u8> pointer){
-    if(!stream || !selected || !objects.at(selected).rendered)return 2;
-    if(!refresh && !output->dirty())return 0;
+    if(!stream || !selected || !objects.at(selected).rendered)return Staged;
+    if(!refresh && !output->dirty())return Unchanged;
     if(pointer.size()<16+64*64*4)throw Error("无效的光标缓冲区");
     // Multiple FLUSHes collapse into the last scanout for this display
     // interval. No GPU readback or channel swizzle on the hot path.
-    if(!scene->display(selected,region.x,region.y,region.w,region.h)){
-        window(nullptr);
-        return -1;
+    // An Android cursor is an overlay. Moving it need not enqueue another
+    // copy of the same desktop in SurfaceTexture's producer queue.
+    int update=PointerOnly;
+    if(refresh || streamDirty){
+        if(!scene->display(selected,region.x,region.y,region.w,region.h)){
+            window(nullptr);
+            return -1;
+        }
+        update=Frame;
+        streamDirty=false;
     }
     std::fill_n(pointer.data(),16,0);
     if(cursor && cursorX<region.w+64 && cursorY<region.h+64){
@@ -131,16 +138,20 @@ int VirtGpu::publish(bool refresh,std::span<u8> pointer){
             put32(pointer.data()+4,cursorY-hotY);
             put32(pointer.data()+8,region.w);
             put32(pointer.data()+12,region.h);
-            std::memcpy(pointer.data()+16,arrow.pixels.data(),64*64*4);
+            if(refresh || std::memcmp(pointer.data()+16,arrow.pixels.data(),64*64*4)){
+                std::memcpy(pointer.data()+16,arrow.pixels.data(),64*64*4);
+                update|=NewShape;
+            }
         }
     }
     output->clean();
-    return 1;
+    return update;
 }
 
 void VirtGpu::disableScanout(){
     if(!selected)return;
     selected=0;
+    streamDirty=false;
     region={};
     // Leave the legacy boot framebuffer alone until the first scanout.
     // Once enabled, both the staged and the direct path must replace the
@@ -152,13 +163,14 @@ void VirtGpu::disableScanout(){
     }
 }
 
-void VirtGpu::present(Rect damage){
+void VirtGpu::present(Rect damage,bool cursorOnly){
     if(!output || !selected)return;
     const auto& r=objects.at(selected);
     const u32 w=output->w,h=output->h;
     if(damage.y+damage.h<=region.y || damage.y>=region.y+region.h ||
        damage.x+damage.w<=region.x || damage.x>=region.x+region.w)return;
     if(stream && r.rendered){
+        streamDirty|=!cursorOnly;
         output->damage(0,0,w,h);
         ++frames;
         return;
@@ -209,7 +221,7 @@ void VirtGpu::moveCursor(const Bytes& data){
         i64 x=i64(cursorX)-hotX,y=i64(cursorY)-hotY;
         i64 l=std::max<i64>(0,x),t=std::max<i64>(0,y);
         i64 r=std::min<i64>(region.w,x+resource.w),b=std::min<i64>(region.h,y+resource.h);
-        if(l<r && t<b)present({region.x+u32(l),region.y+u32(t),u32(r-l),u32(b-t)});
+        if(l<r && t<b)present({region.x+u32(l),region.y+u32(t),u32(r-l),u32(b-t)},true);
     };
     if(le32(data.data())==0x300){
         if(data.size()<56)return;
@@ -353,7 +365,7 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
         case 0x102:
             if(object.rendered && scene)scene->release(id);
             if(id==selected)disableScanout();
-            if(id==cursor){cursor=0;if(selected)present(region);}
+            if(id==cursor){cursor=0;if(selected)present(region,true);}
             allocated-=u32(object.pixels.size());
             objects.erase(entry);
             return response(ok);

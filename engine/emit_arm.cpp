@@ -12,23 +12,109 @@ struct A64 {
         tmp=7,u=8,v=9,status=13,zr=31;
     Translator::Buffer& out;
     struct Exit {unsigned at,count,offset,condition;};
-    std::array<Exit,3*Translator::limit> exits{};
+    std::array<Exit,4*Translator::limit> exits{};
     unsigned nExit=0;
     bool shared=false;
+    enum class Nzcv {None, Add, Sub, IncDec};
+    Nzcv previous=Nzcv::None;
 
     void emit(u32 ins){out.word(ins);}
     void literal(unsigned reg,u64 value){
-        emit(0xd2800000|((value&65535)<<5)|reg);
-        for(unsigned i=1;i<4;++i){
-            u32 imm=(value>>(i*16))&65535;
-            if(imm)emit(0xf2800000|(i<<21)|(imm<<5)|reg);
+        if(value<=65535){emit(0xd2800000|(u32(value)<<5)|reg);return;}
+        // MOVN fills all the other halfwords with ones. Start with it for
+        // sign-extended constants rather than patching every high halfword.
+        unsigned words=value<=UINT32_MAX?2:4;
+        unsigned wide=words==4?0x80000000u:0;
+        int advantage=0;
+        for(unsigned i=0;i<words;++i){
+            auto w=u16(value>>(16*i));
+            advantage+=(w==65535)-(w==0);
+        }
+        bool negative=advantage>0,first=true;
+        for(unsigned i=0;i<words;++i){
+            u32 w=u16(value>>(16*i));
+            if(w==(negative?65535u:0u) && (!first || i+1<words))continue;
+            u32 opcode=first?(negative?0x12800000:0x52800000):0x72800000;
+            if(first && negative)w^=65535;
+            emit(wide|opcode|(i<<21)|(w<<5)|reg);
+            first=false;
         }
     }
+    // A logical immediate is a repeated power-of-two element containing
+    // one rotated run of ones. Return only the encoding, never guest bits.
+    static u32 bitMask(u64 value,unsigned bits){
+        constexpr u32 invalid=~0u;
+        u64 mask=UINT64_MAX>>(64-bits);
+        value&=mask;
+        if(!value || value==mask)return invalid;
+        while(bits>2 && (value>>(bits/2))==(value&(mask>>(bits/2)))){
+            bits/=2;
+            mask>>=bits;
+            value&=mask;
+        }
+        bool wraps=(value&1) && (value>>(bits-1));
+        if(wraps)value^=mask;
+        unsigned start=std::countr_zero(value);
+        value>>=start;
+        if(value&(value+1))return invalid;
+        unsigned ones=std::countr_one(value);
+        if(wraps){start+=ones;ones=bits-ones;}
+        return ((bits==64?1u:0u)<<22)|(((-start)&(bits-1))<<16)|
+               ((((-2u*bits)&63)|(ones-1))<<10);
+    }
     static unsigned size(unsigned bytes){return std::countr_zero(bytes)<<30;}
+    // Volatile integer registers that do not overlap the ABI arguments,
+    // temporary registers or the platform register. A destination gets a
+    // fresh register: flags can still inspect both pre-operation operands.
+    static constexpr unsigned pool=(7u<<10)|(15u<<14);
+    unsigned freeRegs=pool,pending=0;
+    std::array<u8,16> host{};
+    unsigned reserve(unsigned fallback){
+        if(!freeRegs)return fallback;
+        unsigned r=std::countr_zero(freeRegs);
+        freeRegs&=freeRegs-1;
+        return r;
+    }
+    void flush(unsigned reg){
+        if(pending&(1u<<reg)){
+            emit(0xf9000000|(reg<<10)|(file<<5)|host[reg]);
+            pending&=~(1u<<reg);
+        }
+    }
+    void forget(unsigned reg){
+        if(host[reg])freeRegs|=1u<<host[reg];
+        host[reg]=0;
+        pending&=~(1u<<reg);
+    }
     void load(unsigned d,unsigned base,unsigned offset,unsigned n=8){
+        static_assert(offsetof(Registers,q)==0 && sizeof(Registers::q)==128);
+        if(base==file && offset<128 && host[offset/8]){
+            auto r=host[offset/8];
+            if(n<4)extract(d,r,8*(offset%8),8*n);
+            else binary(n==8?0xaa000000:0x2a000000,d,zr,r);
+            return;
+        }
         emit(0x39400000|size(n)|((offset/n)<<10)|(base<<5)|d);
     }
+    unsigned gpr(unsigned reg,unsigned fallback){
+        if(host[reg])return host[reg];
+        auto d=reserve(fallback);
+        load(d,file,reg*8);
+        if(d!=fallback)host[reg]=u8(d);
+        return d;
+    }
     void save(unsigned d,unsigned offset,unsigned n){
+        if(offset<128){
+            unsigned reg=offset/8;
+            // A byte or word merge must retain the older high bits.
+            if(n<4)flush(reg);
+            forget(reg);
+            if(pool&(1u<<d)){
+                host[reg]=u8(d);
+                pending|=1u<<reg;
+                return;
+            }
+        }
         if(n==4)n=8;
         emit(0x39000000|size(n)|((offset/n)<<10)|(file<<5)|d);
     }
@@ -65,56 +151,81 @@ struct A64 {
     }
     void address(const Node& node,unsigned i) {
         auto& t=node.insn;
+        if(node.continuation){
+            // The preceding pair of ordered 64-bit vector accesses left
+            // the pointer on its second half, eight bytes past the start.
+            int shift=node.delta-(shared && t.width==16?8:0);
+            if(shift)emit((shift<0?0xd1000000u:0x91000000u)|
+                          (unsigned(shift<0?-shift:shift)<<10)|(ptr<<5)|ptr);
+            return;
+        }
         if(node.part){
             emit((node.write?0xd1000000u:0x91000000u)|(8<<10)|(ptr<<5)|ptr);
             return;
         }
-        if(node.stack)load(ptr,file,8*SP);
-        else if(t.b<16)load(ptr,file,t.b*8);
+        unsigned base=ptr;
+        if(node.stack)base=gpr(SP,ptr);
+        else if(t.b<16)base=gpr(t.b,ptr);
         else if(t.b==17)load(ptr,file,offsetof(Registers,ip));
-        else literal(ptr,0);
+        else base=zr;
         if(!node.stack && t.index<16){
-            load(tmp,file,t.index*8);
-            binary(0x8b000000,ptr,ptr,tmp,t.scale);
+            auto index=gpr(t.index,tmp);
+            binary(0x8b000000,ptr,base,index,t.scale);
+            base=ptr;
         }
         i64 disp=node.stack?(node.write?-8:0):i64(t.disp)+(t.b==17?i64(node.at+t.length):0);
+        if(base==zr){
+            literal(ptr,u64(disp));
+            base=ptr;disp=0;
+        }
+        unsigned logical=ptr;
         if(disp){
             u32 absolute=u32(disp<0?-disp:disp);
             if(absolute<4096)
-                emit((disp<0?0xd1000000u:0x91000000u)|(absolute<<10)|(ptr<<5)|ptr);
+                emit((disp<0?0xd1000000u:0x91000000u)|(absolute<<10)|(base<<5)|ptr);
             else {
                 literal(tmp,absolute);
-                binary(disp<0?0xcb000000:0x8b000000,ptr,ptr,tmp);
+                binary(disp<0?0xcb000000:0x8b000000,ptr,base,tmp);
             }
-        }
+        }else if(node.memory)logical=base;
+        else if(base!=ptr)binary(0xaa000000,ptr,zr,base);
         if(!node.memory)return;
         if(!node.stack && t.segment){
             load(tmp,file,t.segment==0x64?offsetof(Registers,fs):offsetof(Registers,gs));
-            binary(0x8b000000,ptr,ptr,tmp);
+            binary(0x8b000000,ptr,logical,tmp);
+            logical=ptr;
         }
-        bool aligned=shared || node.stack;
+        bool aligned=shared || node.stack || node.atomic;
         if(t.width>1 && aligned){
-            extract(tmp,ptr,0,std::countr_zero(unsigned(t.width)));
-            binary(0xeb000000,zr,tmp,zr);
+            unsigned bits=std::countr_zero(unsigned(t.width));
+            emit(0xf240001f|((bits-1)<<10)|(logical<<5)); // TST address, #(width-1)
             bail(1,i,node.at);
         }
-        extract(tmp,ptr,12,std::countr_zero(fastPages));
+        extract(tmp,logical,12,std::countr_zero(fastPages));
         binary(0x8b000000,tmp,table,tmp,4);
         if(node.write)emit(0x91400000|((fastPages*sizeof(FastPage)/4096)<<10)|(tmp<<5)|tmp);
-        extract(u,ptr,12,52);
+        // Read this CPU's tag and host base together. The base may only
+        // be used after comparing the full page, privilege and generation.
+        static_assert(offsetof(FastPage,host)==8);
+        emit(0xa9400000|(v<<10)|(tmp<<5)|tmp); // LDP X7,X9,[X7]
+        extract(u,logical,12,52);
         binary(0xaa000000,u,token,u,12);
-        load(v,tmp,0);
-        binary(0xeb000000,zr,v,u);
+        binary(0xeb000000,zr,tmp,u);
         bail(1,i,node.at);
-        load(v,tmp,offsetof(FastPage,host));
         if(node.write){
             load(u,file,offsetof(Registers,code));
             binary(0xeb000000,zr,v,u);
             bail(0,i,node.at);
         }
-        extract(ptr,ptr,0,12);
-        if(t.width>1 && !aligned){
-            emit(0xf100001f|((4096-t.width)<<10)|(ptr<<5));
+        extract(ptr,logical,0,12);
+        if(node.extent || (t.width>1 && !aligned)){
+            auto off=ptr;
+            if(node.before){
+                emit(0xd1000000|(unsigned(node.before)<<10)|(ptr<<5)|tmp);
+                off=tmp;
+            }
+            unsigned bytes=node.extent?node.extent:t.width;
+            emit(0xf100001f|((4096-bytes)<<10)|(off<<5));
             bail(8,i,node.at);
         }
         if(node.span>1){
@@ -125,53 +236,220 @@ struct A64 {
         binary(0x8b000000,ptr,v,ptr);
     }
 
-    // C and V must be consumed before the zero test. Subtraction inverts
-    // carry between ARM and x86. PF is parity of the low byte only.
-    void flags(unsigned n,bool arithmetic,bool subtract,bool preserveCarry){
-        if(arithmetic){
-            if(preserveCarry)extract(status,status,0,1);
-            else cset(status,subtract?3:2);
+    // ADDS/SUBS already provide N, Z, C and V. The small integer paths
+    // left-align the operands before arithmetic, so their NZCV is valid too.
+    void flags(const Node& node,bool arithmetic,bool subtract,
+               unsigned left=a,unsigned right=b,unsigned dest=result,int immediate=-1){
+        unsigned live=node.flags;
+        // All instructions below the arithmetic path preserve host NZCV.
+        if(arithmetic)previous=node.preserveCarry?Nzcv::IncDec:subtract?Nzcv::Sub:Nzcv::Add;
+        if(node.preserveCarry)extract(status,status,0,1);
+        else if(arithmetic && (live&CF))cset(status,subtract?3:2);
+        else literal(status,0);
+        if(arithmetic && (live&OF)){
             cset(u,6);
             binary(0x2a000000,status,status,u,11);
-            binary(0x4a000000,u,a,b);
-            binary(0x4a000000,u,u,result);
+        }
+        if(arithmetic && (live&AF)){
+            binary(0x4a000000,u,left,dest);
+            if(immediate<0)binary(0x4a000000,u,u,right);
             extract(u,u,4,1);
+            if(immediate>=0 && (immediate&16))emit(0x52000000|(u<<5)|u);
             binary(0x2a000000,status,status,u,4);
-        }else literal(status,0);
-        binary(0xeb000000,zr,result,zr);
-        cset(u,0);
-        binary(0x2a000000,status,status,u,6);
-        extract(u,result,n*8-1,1);
-        binary(0x2a000000,status,status,u,7);
-        binary(0x4a400000,u,result,result,4);
-        binary(0x4a400000,u,u,u,2);
-        binary(0x4a400000,u,u,u,1);
-        emit(0x52000000|(u<<5)|u); // EOR W8,W8,#1
-        extract(u,u,0,1);
-        binary(0x2a000000,status,status,u,2);
+        }
+        if(live&ZF){
+            if(!arithmetic)binary(0xeb000000,zr,dest,zr);
+            cset(u,0);
+            binary(0x2a000000,status,status,u,6);
+        }
+        if(live&SF){
+            if(arithmetic)cset(u,4);
+            else extract(u,dest,node.insn.width*8-1,1);
+            binary(0x2a000000,status,status,u,7);
+        }
+        if(live&PF){
+            binary(0x4a400000,u,dest,dest,4);
+            binary(0x4a400000,u,u,u,2);
+            binary(0x4a400000,u,u,u,1);
+            emit(0x52000000|(u<<5)|u); // EOR W8,W8,#1
+            emit(0x331e0000|(u<<5)|status); // BFI W13,W8,#2,#1
+        }
+    }
+    // V16..V31 are volatile under AAPCS64. Assign each guest XMM a home
+    // for the duration of one leaf block. Only load a value on first use
+    // and only spill modified registers at observable exits.
+    unsigned present=0,dirty=0;
+    static unsigned xmm(unsigned r){return 16+r;}
+    unsigned source(unsigned r){
+        if(!(present&(1u<<r))){
+            static_assert(offsetof(Registers,xmm)%16==0);
+            auto off=offsetof(Registers,xmm)/16+r;
+            emit(0x3dc00000|(off<<10)|(file<<5)|xmm(r));
+            present|=1u<<r;
+        }
+        return xmm(r);
+    }
+    void modified(unsigned r){
+        present|=1u<<r;
+        dirty|=1u<<r;
+    }
+    void spill(){
+        // Only pair stores within the private register file. Guest RAM
+        // retains its own ordering and alignment rules.
+        while(pending){
+            unsigned r=std::countr_zero(pending);
+            if(pending&(2u<<r)){
+                emit(0xa9000000|(r<<15)|(host[r+1]<<10)|(file<<5)|host[r]);
+                pending&=~(3u<<r);
+            }else flush(r);
+        }
+        while(dirty){
+            unsigned r=std::countr_zero(dirty);
+            auto off=offsetof(Registers,xmm)/16+r;
+            static_assert(offsetof(Registers,xmm)/16+15<64);
+            if(dirty&(2u<<r)){
+                emit(0xad000000|(off<<15)|(xmm(r+1)<<10)|(file<<5)|xmm(r));
+                dirty&=~(3u<<r);
+            }else{
+                emit(0x3d800000|(off<<10)|(file<<5)|xmm(r));
+                dirty&=dirty-1;
+            }
+        }
+    }
+    void qcopy(unsigned d,unsigned s){
+        if(d!=s)binary(0x4ea01c00,d,s,s); // ORR
+    }
+    void qread(unsigned d){
+        if(!shared){emit(0x3dc00000|(ptr<<5)|d);return;}
+        // Match the interpreter's two ordered 64-bit transfers for SMP.
+        readMem(a,8);
+        emit(0x91000000|(8<<10)|(ptr<<5)|ptr);
+        readMem(b,8);
+        emit(0x9e670000|(a<<5)|d);
+        emit(0x4e181c00|(b<<5)|d);
+    }
+    void qwrite(unsigned s){
+        if(!shared){emit(0x3d800000|(ptr<<5)|s);return;}
+        emit(0x4e083c00|(s<<5)|a);
+        emit(0x4e183c00|(s<<5)|b);
+        writeMem(a,8);
+        emit(0x91000000|(8<<10)|(ptr<<5)|ptr);
+        writeMem(b,8);
+    }
+
+    // SHUFPS selects its low half from the left input. PSHUFD selects
+    // every lane from the right. Specialize broadcasts and permutations,
+    // including SHUFPS with aliased inputs.
+    void shuffle(unsigned d,unsigned l,unsigned r,unsigned selector){
+        if(l==r){
+            if(selector==(selector&3)*0x55){
+                emit(0x4e040400|((selector&3)<<19)|(r<<5)|d); // DUP
+                return;
+            }
+            switch(selector){
+                case 0xe4:qcopy(d,r);return;
+                case 0xb1:emit(0x4ea00800|(r<<5)|d);return; // REV64
+                case 0x4e:binary(0x6e004000,d,r,r);return; // EXT #8
+                case 0xa0:binary(0x4e802800,d,r,r);return; // TRN1
+                case 0xf5:binary(0x4e806800,d,r,r);return; // TRN2
+            }
+        }
+        unsigned out=(d==l || d==r)?2:d;
+        for(unsigned i=0;i<4;++i){
+            unsigned lane=(selector>>(2*i))&3;
+            emit(0x6e040400|(i<<19)|(lane<<13)|((i<2?l:r)<<5)|out); // INS
+        }
+        qcopy(d,out);
+    }
+    void packed(const Op& t,unsigned d,unsigned r){
+        unsigned lanes=(t.fn&3u)<<22;
+        unsigned fp=t.value==1?1u<<22:0;
+        auto pair=[&](u32 op){binary(op,d,d,r);};
+        switch(t.fn){
+            case 0x58:pair(0x4e20d400|fp);break; // FADD
+            case 0x59:pair(0x6e20dc00|fp);break; // FMUL
+            case 0x5b:emit(0x4e21d800|(r<<5)|d);break; // SCVTF
+            case 0x5c:pair(0x4ea0d400|fp);break; // FSUB
+            case 0x5e:pair(0x6e20fc00|fp);break; // FDIV
+            case 0x60:case 0x61:case 0x62:pair(0x4e003800|lanes);break; // ZIP1
+            case 0x68:case 0x69:case 0x6a:pair(0x4e007800|lanes);break; // ZIP2
+            case 0x6c:pair(0x4ec03800);break;
+            case 0x6d:pair(0x4ec07800);break;
+            case 0x64:case 0x65:case 0x66:pair(0x4e203400|lanes);break; // CMGT
+            case 0x74:case 0x75:case 0x76:pair(0x6e208c00|lanes);break; // CMEQ
+            case 0x70:case 0xc6:shuffle(d,t.fn==0x70?r:d,r,t.value);break;
+            case 0xd4:pair(0x4ee08400);break; // ADD .2D
+            case 0xd5:pair(0x4e609c00);break; // MUL .8H
+            case 0xda:pair(0x6e206c00);break; // UMIN
+            case 0xde:pair(0x6e206400);break; // UMAX
+            case 0xea:pair(0x4e606c00);break; // SMIN
+            case 0xee:pair(0x4e606400);break; // SMAX
+            case 0xdb:pair(0x4e201c00);break; // AND
+            case 0xdf:binary(0x4e601c00,d,r,d);break; // BIC
+            case 0xeb:pair(0x4ea01c00);break; // ORR
+            case 0xef:pair(0x6e201c00);break; // EOR
+            case 0xf8:case 0xf9:case 0xfa:case 0xfb:pair(0x6e208400|lanes);break;
+            case 0xfc:case 0xfd:case 0xfe:pair(0x4e208400|lanes);break;
+            default:out.good=false;
+        }
     }
     void vector(const Node& node) {
         const auto& t=node.insn;
-        unsigned left=offsetof(Registers,xmm)+16*t.a;
-        unsigned right=offsetof(Registers,xmm)+16*t.b;
-        static_assert(offsetof(Registers,xmm)%16==0);
-        if(node.memory && shared){
-            // Match the interpreter's pair of naturally aligned 64-bit
-            // ordered transfers when other CPUs can touch the same RAM.
-            for(unsigned j:{0u,8u}){
-                if(j)emit(0x91000000|(8<<10)|(ptr<<5)|ptr);
-                if(node.write){load(a,file,left+j);writeMem(a,8);}
-                else{readMem(a,8);save(a,left+j,8);}
+        unsigned d=xmm(t.a),n=t.width;
+        auto fromInt=[&](unsigned dest){
+            emit((n==4?0x1e270000u:0x9e670000u)|(a<<5)|dest);
+        };
+        auto toInt=[&](unsigned src){
+            emit((n==4?0x1e260000u:0x9e660000u)|(src<<5)|a);
+        };
+        if(t.kind==Op::XmmHalf){
+            source(t.a);
+            unsigned lane=t.fn&4?1u<<20:0;
+            if(node.write){
+                emit(0x4e083c00|lane|(d<<5)|a);
+                writeMem(a,8);
+                return;
             }
+            if(node.memory){
+                readMem(a,8);
+                emit(0x4e081c00|lane|(a<<5)|d);
+            }else emit(0x6e080400|lane|(t.fn==0x12?1u<<14:0)|(source(t.b)<<5)|d);
+        }else if(t.kind==Op::XmmFloat){
+            source(t.a);
+            unsigned r=1;
+            if(node.memory){readMem(a,n);fromInt(r);}
+            else r=source(t.b);
+            unsigned operation=t.fn==0x59?0:t.fn==0x5e?1:t.fn==0x58?2:3;
+            binary(0x1e200800|((n==8?1u:0u)<<22)|(operation<<12),0,d,r);
+            // Scalar SSE preserves the rest of the destination.
+            emit((n==4?0x6e040400:0x6e080400)|d);
+        }else if(t.kind==Op::XmmGprLoad){
+            if(node.memory)readMem(a,n);else load(a,file,t.b*8,n);
+            fromInt(d);
+        }else if(t.kind==Op::XmmGprStore || (t.kind==Op::XmmLowStore && node.write)){
+            toInt(source(t.a));
+            if(node.write)writeMem(a,n);else save(a,t.b*8,8);
             return;
-        }
-        if(t.kind==Op::XmmMask){
-            // Compress the sign bits of each group of eight bytes into
-            // the high byte of a product, then join both halves.
+        }else if(t.kind==Op::XmmLowLoad || t.kind==Op::XmmLowStore){
+            if(node.memory){
+                readMem(a,n);fromInt(d);
+            }else{
+                bool store=t.kind==Op::XmmLowStore;
+                unsigned dest=store?t.b:t.a,src=source(store?t.a:t.b);
+                if(t.fn){
+                    unsigned to=source(dest);
+                    emit((n==4?0x6e040400:0x6e080400)|(src<<5)|to);
+                }else emit(0x1e604000|(src<<5)|xmm(dest)); // FMOV D clears high half
+                modified(dest);
+                return;
+            }
+        }else if(t.kind==Op::XmmMask){
+            // Compress sign bits into the high byte of each half's product.
+            unsigned src=source(t.b);
             literal(tmp,0x8080808080808080ull);
             literal(u,0x0002040810204081ull);
-            for(unsigned j:{0u,8u}){
-                load(a,file,right+j);
+            for(unsigned j:{0u,1u}){
+                emit(0x4e083c00|(j<<20)|(src<<5)|a);
                 binary(0x8a000000,a,a,tmp);
                 binary(0x9b007c00,a,a,u);
                 extract(j?b:result,a,56,8);
@@ -179,28 +457,48 @@ struct A64 {
             binary(0x2a000000,result,result,b,8);
             save(result,t.a*8,8);
             return;
-        }
-        auto read=[&](unsigned d,unsigned src,unsigned off){
-            emit(0x3dc00000|((off/16)<<10)|(src<<5)|d);
-        };
-        auto write=[&](unsigned dst,unsigned off){
-            emit(0x3d800000|((off/16)<<10)|(dst<<5));
-        };
-        if(t.kind==Op::XmmLoad){
-            if(node.memory)read(0,ptr,0);else read(0,file,right);
-        }else{
-            read(0,file,left);
-            if(t.kind==Op::XmmStore){
-                if(node.memory)write(ptr,0);else write(file,right);
-                return;
+        }else if(t.kind==Op::XmmShift){
+            unsigned count=unsigned(t.value),bits=t.big;
+            if(!count)return;
+            if(count>=bits && t.fn!=4)emit(0x4f00e400|d); // MOVI #0
+            else{
+                source(t.a);
+                if(t.fn==6)emit(0x4f005400|((bits+count)<<16)|(d<<5)|d);
+                else emit((t.fn==2?0x6f000400:0x4f000400)|
+                    ((2*bits-std::min(count,bits))<<16)|(d<<5)|d);
             }
-            read(1,file,right);
-            // EOR / CMEQ / UMIN V0.16B,V0.16B,V1.16B
-            emit(t.kind==Op::XmmXor?0x6e211c00:t.kind==Op::XmmEqual?0x6e218c00:0x6e216c00);
-        }
-        write(file,left);
+        }else if(t.kind==Op::XmmLoad){
+            if(node.memory)qread(d);else qcopy(d,source(t.b));
+        }else if(t.kind==Op::XmmStore){
+            unsigned src=source(t.a);
+            if(node.memory)qwrite(src);
+            else{qcopy(xmm(t.b),src);modified(t.b);}
+            return;
+        }else if(t.kind==Op::XmmPacked){
+            if(t.fn!=0x70 && t.fn!=0x5b)source(t.a);
+            unsigned r=1;
+            if(node.memory)qread(r);else r=source(t.b);
+            packed(t,d,r);
+        }else{out.good=false;return;}
+        modified(t.a);
     }
-    unsigned condition(const Node& node){
+    unsigned condition(const Node& node,Nzcv producer){
+        // Consume NZCV directly only on the immediately following operation.
+        // Address guards overwrite it. ARM subtraction defines C as no borrow.
+        if(!node.memory && producer!=Nzcv::None){
+            unsigned invert=node.insn.fn&1;
+            switch(node.insn.fn>>1){
+                case 0:return 6^invert; // overflow
+                case 1:
+                    if(producer!=Nzcv::IncDec)return (producer==Nzcv::Sub?3:2)^invert;
+                    break;
+                case 2:return invert; // zero
+                case 3:if(producer==Nzcv::Sub)return 9^invert;break;
+                case 4:return 4^invert; // negative
+                case 6:return 11^invert; // N != V
+                case 7:return 13^invert; // Z || N != V
+            }
+        }
         unsigned source=status;
         if(node.insn.fn>=12){
             extract(tmp,status,11,1);
@@ -211,18 +509,62 @@ struct A64 {
         binary(0x6a000000,zr,source,tmp);
         return (node.insn.fn&1)?0:1;
     }
+    // A lost exclusive reservation exits before the operation. No guest
+    // register or flag is modified until STLXR has committed the write.
+    // The interpreter can retry and service a waiting device reservation.
+    void atomic(const Node& node,unsigned i){
+        const auto& t=node.insn;
+        bool compare=t.kind==Op::LockedCompare,add=t.kind==Op::LockedAdd;
+        unsigned n=t.width,wide=n==8?0x80000000u:0;
+        load(b,file,t.a*8,n);
+        if(compare)load(u,file,AX*8);
+        emit(0xd5033bbf); // DMB ISH
+        emit(0x085ffc00|size(n)|(ptr<<5)|a); // LDAXR
+        if(add)binary(wide|0x0b000000,result,a,b);
+        if(compare){
+            binary(wide|0x6b000000,zr,u,a);
+            emit(wide|0x1a800000|(a<<16)|(b<<5)|result); // CSEL result,b,a,EQ
+        }
+        emit(0x0800fc00|size(n)|(v<<16)|(ptr<<5)|(add||compare?result:b)); // STLXR
+        binary(0x6b000000,zr,v,zr);
+        bail(1,i,node.at);
+        emit(0xd5033bbf);
+        if(compare){
+            binary(0xaa000000,b,zr,a);
+            binary(0xaa000000,a,zr,u);
+            binary(wide|0x6b000000,result,a,b);
+            // Preserve the upper half of RAX only when the comparison succeeds.
+            emit(0x9a800000|(b<<16)|(a<<5)|v);
+            save(v,AX*8,8);
+        }else{
+            save(a,t.a*8,8);
+            if(node.flags)binary(wide|0x2b000000,result,a,b);
+        }
+        if(node.flags)flags(node,true,compare);
+    }
     void op(const Node& node,unsigned i){
         auto& t=node.insn;
         unsigned n=t.width;
+        auto producer=previous;
+        previous=Nzcv::None;
+        // A failed address guard or taken side branch exits here. Spill
+        // first and keep the register cache live on the fallthrough path.
+        if((node.memory && !node.continuation) || node.branchMask)spill();
         if(node.branchMask){
-            bail(condition(node),(i+1)|Translator::taken,node.at+t.length+t.value);
+            bail(condition(node,producer),(i+1)|Translator::taken,node.at+t.length+t.value);
             return;
         }
         auto arg=[&](unsigned d,unsigned reg){load(d,file,node.offset(reg),n);};
+        auto input=[&](unsigned d,unsigned reg){
+            if(n>=4)return gpr(reg,d);
+            arg(d,reg);return d;
+        };
+        auto output=[&](){return n>=4?reserve(result):result;};
         auto saveA=[&](unsigned d){save(d,node.offset(t.a),n);};
         auto lit=[&](unsigned d){literal(d,n==8?u64(i64(t.value)):u32(t.value)&(UINT32_MAX>>(32-n*8)));};
         if(node.memory || t.kind==Op::Lea)address(node,i);
-        if(n==16){vector(node);return;}
+        if(node.atomic){atomic(node,i);return;}
+        if(t.vectorOp()){vector(node);return;}
         if(node.stack || t.kind==Op::Indirect){
             if(t.kind==Op::Indirect){
                 if(t.big)load(b,file,t.b*8);else readMem(b,8);
@@ -251,20 +593,69 @@ struct A64 {
             case Op::Lea:
                 if(n==4)extract(ptr,ptr,0,32);
                 saveA(ptr);return;
-            case Op::Store:arg(a,t.a);writeMem(a,n);return;
+            case Op::Store:writeMem(input(a,t.a),n);return;
             case Op::StoreLiteral:lit(a);writeMem(a,n);return;
-            case Op::Literal:literal(a,t.constant());saveA(a);return;
-            case Op::Load:readMem(a,n);saveA(a);return;
-            case Op::Mov:arg(a,t.b);saveA(a);return;
-            case Op::MoveIf:{
-                arg(a,t.a);
+            case Op::BitScan:{
+                // Match the interpreter's zero-input policy, including the
+                // upper 32 bits of the original destination.
+                unsigned src=a,wide=n==8?0x80000000u:0;
+                if(node.memory)readMem(a,n);else src=input(a,t.b);
+                binary(wide|0x6b000000,zr,src,zr);
+                if(!t.fn)emit(wide|0x5ac00000|(src<<5)|result); // RBIT
+                emit(wide|0x5ac01000|((t.fn?src:result)<<5)|result); // CLZ
+                if(t.fn){
+                    literal(tmp,n*8-1);
+                    binary(0x4b000000,result,tmp,result);
+                }
+                auto old=gpr(t.a,b),d=output();
+                emit(0x9a800000|(result<<16)|(old<<5)|d); // CSEL old, result, EQ
+                if(node.flags){
+                    cset(u,0);
+                    emit(0x331a0000|(u<<5)|status); // BFI W13,W8,#6,#1
+                }
+                saveA(d);
+                return;
+            }
+            case Op::Multiply:{
+                if(t.fn)lit(a);else arg(a,t.a);
                 if(node.memory)readMem(b,n);else arg(b,t.b);
-                unsigned cc=condition(node);
-                emit((n==8?0x9a800000u:0x1a800000u)|(a<<16)|(cc<<12)|(b<<5)|result);
-                saveA(result);return;
+                binary(n==8?0x9b007c00u:0x9b207c00u,result,a,b); // MUL or SMULL
+                if(node.flags){
+                    if(n==8){
+                        binary(0x9b407c00,u,a,b); // SMULH
+                        extract(v,result,63,1,true);
+                    }else{
+                        binary(0xaa000000,u,zr,result);
+                        extract(v,result,0,32,true);
+                    }
+                    binary(0xeb000000,zr,u,v);
+                    cset(u,1);
+                    literal(tmp,CF|OF);
+                    binary(0x0a200000,status,status,tmp);
+                    binary(0x2a000000,status,status,u);
+                    binary(0x2a000000,status,status,u,11);
+                }
+                if(n==4)extract(result,result,0,32);
+                saveA(result);
+                return;
+            }
+            case Op::Literal:{auto d=output();literal(d,t.constant());saveA(d);return;}
+            case Op::Load:{auto d=output();readMem(d,n);saveA(d);return;}
+            case Op::Mov:{
+                // Copy at operand width, including the implicit zero-extension
+                // of 32-bit MOV. Never alias two live architectural registers.
+                auto d=output();arg(d,t.b);saveA(d);return;
+            }
+            case Op::MoveIf:{
+                auto l=input(a,t.a),r=b;
+                if(node.memory)readMem(b,n);else r=input(b,t.b);
+                auto d=output();
+                unsigned cc=condition(node,producer);
+                emit((n==8?0x9a800000u:0x1a800000u)|(l<<16)|(cc<<12)|(r<<5)|d);
+                saveA(d);return;
             }
             case Op::SetIf:
-                cset(result,condition(node));
+                cset(result,condition(node,producer));
                 if(node.write)writeMem(result,1);else saveA(result);
                 return;
             case Op::ByteSwap:
@@ -277,30 +668,43 @@ struct A64 {
                 if(node.memory)readMem(a,n);else arg(a,t.b);
                 if(t.fn&8)extract(a,a,0,8*n,true,t.big==8);
                 save(a,8*t.a,8);return;
-            case Op::Shift:
+            case Op::Shift:{
                 arg(a,t.a);
-                if(t.fn<2){
-                    binary(n==8?0xaac00000u:0x2ac00000u,result,zr,a,t.fn?t.value:n*8-t.value);
-                    saveA(result);
-                    if(node.flags){
-                        extract(u,result,8*n-1,1);
-                        extract(v,result,t.fn?8*n-2:0,1);
-                        literal(tmp,CF|OF);
-                        binary(0x0a200000,status,status,tmp);
-                        binary(0x2a000000,status,status,t.fn?u:v);
-                        binary(0x4a000000,u,u,v);
-                        binary(0x2a000000,status,status,u,11);
-                    }
-                    return;
-                }
-                if(t.fn==4)lsl(result,a,t.value,n==8);
+                unsigned wide=n==8?0x80000000u:0;
+                unsigned skip=0;
+                if(t.value<0){
+                    load(b,file,CX*8,4);
+                    if(node.flags)extract(b,b,0,n==8?6:5,false,false);
+                    if(!t.fn)binary(0x4b000000,tmp,zr,b); // ROL is ROR by -CL
+                    unsigned mode=t.fn==4?0:t.fn==5?1:t.fn==7?2:3;
+                    binary(wide|0x1ac02000|(mode<<10),result,a,t.fn?b:tmp);
+                }else if(t.fn<2){
+                    binary(wide|0x2ac00000u,result,zr,a,t.fn?t.value:n*8-t.value);
+                }else if(t.fn==4)lsl(result,a,t.value,n==8);
                 else extract(result,a,t.value,8*n-t.value,t.fn==7,n==8);
                 saveA(result);
-                if(node.flags){
+                if(!node.flags)return;
+                // A zero-count 32-bit operation still zero-extends the
+                // destination, but must leave all incoming flags intact.
+                if(t.value<0){skip=out.used;emit(0);}
+                if(t.fn<2){
+                    extract(u,result,8*n-1,1);
+                    extract(v,result,t.fn?8*n-2:0,1);
+                    literal(tmp,CF|OF);
+                    binary(0x0a200000,status,status,tmp);
+                    binary(0x2a000000,status,status,t.fn?u:v);
+                    binary(0x4a000000,u,u,v);
+                    binary(0x2a000000,status,status,u,11);
+                }else{
                     extract(v,status,4,1);
-                    flags(n,false,false,false);
+                    flags(node,false,false);
                     binary(0x2a000000,status,status,v,4);
-                    extract(u,a,t.fn==4 ? 8*n-t.value : t.value-1,1);
+                    if(t.value<0){
+                        if(t.fn==4)binary(0x4b000000,tmp,zr,b);
+                        else emit(0x51000400|(b<<5)|tmp);
+                        binary(wide|0x1ac02400,u,a,tmp);
+                        extract(u,u,0,1);
+                    }else extract(u,a,t.fn==4 ? 8*n-t.value : t.value-1,1);
                     binary(0x2a000000,status,status,u);
                     if(t.fn!=7){
                         extract(v,t.fn==4?result:a,8*n-1,1);
@@ -308,23 +712,45 @@ struct A64 {
                         binary(0x2a000000,status,status,v,11);
                     }
                 }
+                if(skip)out.patch(skip,0x34000000|(((out.used-skip)/4)<<5)|b); // CBZ
                 return;
+            }
             default:break;
         }
         bool test=t.kind==Op::Test || t.kind==Op::TestMem || t.kind==Op::TestBits || t.kind==Op::TestBitsMem;
+        unsigned fn=test?4:t.fn;
+        if(t.kind==Op::Binary && t.a==t.b && (fn==5 || fn==6 || fn==7)){
+            // XOR/SUB of a register with itself has a known result even
+            // when an earlier value of that register has never been loaded.
+            if(fn!=7){auto d=output();literal(d,0);saveA(d);}
+            if(node.flags)literal(status,ZF|PF);
+            return;
+        }
+        bool sub=fn==7 || fn==5 || fn==3,arithmetic=sub || fn==0 || fn==2;
+        unsigned l=a,r=b;
+        int imm=-1;
+        u32 mask=~0u;
         if(node.memory && t.kind!=Op::BinaryFromMem)readMem(a,n);
-        else arg(a,t.a);
+        else l=input(a,t.a);
         switch(t.kind){
-            case Op::Immediate:case Op::ImmediateMem:case Op::TestBits:case Op::TestBitsMem:lit(b);break;
-            case Op::BinaryToMem:case Op::TestMem:arg(b,t.a);break;
-            case Op::IncMem:case Op::IncDec:literal(b,1);break;
-            case Op::Negate:binary(0xaa000000,b,zr,a);literal(a,0);break;
+            case Op::Immediate:case Op::ImmediateMem:case Op::TestBits:case Op::TestBitsMem:
+                if(arithmetic && !node.consumesCarry && n>=4 && u32(t.value)<4096)imm=t.value;
+                else {
+                    if(!arithmetic && n>=4)mask=bitMask(u64(i64(t.value)),n*8);
+                    if(mask==~0u)lit(b);
+                }
+                break;
+            case Op::BinaryToMem:case Op::TestMem:r=input(b,t.a);break;
+            case Op::IncMem:case Op::IncDec:
+                if(n>=4)imm=1;else literal(b,1);
+                break;
+            case Op::Negate:r=l;l=zr;break;
             case Op::BinaryFromMem:readMem(b,n);break;
-            case Op::Binary:case Op::Test:arg(b,t.b);break;
+            case Op::Binary:case Op::Test:r=input(b,t.b);break;
             default:out.good=false;return;
         }
-        unsigned fn=test?4:t.fn;
-        bool sub=fn==7 || fn==5 || fn==3,arithmetic=sub || fn==0 || fn==2;
+        bool store=!test && fn!=7;
+        unsigned d=store && !node.write?output():result;
         if(arithmetic){
             unsigned width=n==8?0x80000000:0;
             u32 inst=width|(sub?0x6b000000:0x2b000000);
@@ -333,20 +759,26 @@ struct A64 {
                 // ADCS consumes C, SBCS consumes !C as the borrow.
                 if(sub)binary(0x6b000000,zr,zr,tmp);
                 else emit(0x7100041f|(tmp<<5)); // CMP W7,1
-                binary(width|(sub?0x7a000000u:0x3a000000u),result,a,b);
+                binary(width|(sub?0x7a000000u:0x3a000000u),d,l,r);
             }else if(n<4){
                 unsigned amount=32-8*n;
-                lsl(tmp,a,amount,false);
-                binary(inst,result,tmp,b,amount);
-                extract(result,result,amount,8*n);
-            }else binary(inst,result,a,b);
+                lsl(tmp,l,amount,false);
+                binary(inst,d,tmp,r,amount);
+                extract(d,d,amount,8*n);
+            }else if(imm>=0){
+                emit(width|(sub?0x71000000:0x31000000)|(unsigned(imm)<<10)|(l<<5)|d);
+            }else binary(inst,d,l,r);
+        }else if(mask!=~0u){
+            u32 op=fn==1?0x32000000:fn==4?0x12000000:0x52000000;
+            emit((n==8?0x80000000u:0)|op|mask|(l<<5)|d);
         }else {
-            binary(fn==1?0xaa000000:fn==4?0x8a000000:0xca000000,result,a,b);
+            u32 op=fn==1?0x2a000000:fn==4?0x0a000000:0x4a000000;
+            binary(n==8?op|0x80000000u:op,d,l,r);
         }
-        if(node.flags)flags(n,arithmetic,sub,node.preserveCarry);
-        if(!test && fn!=7){
-            if(node.write)writeMem(result,n);
-            else saveA(result);
+        if(node.flags)flags(node,arithmetic,sub,l,r,d,imm);
+        if(store){
+            if(node.write)writeMem(d,n);
+            else saveA(d);
         }
     }
     void generate(const Translator::Plan& p){
@@ -354,6 +786,7 @@ struct A64 {
         emit(0xd503245f); // BTI c
         load(status,file,offsetof(Registers,flags),4);
         for(unsigned i=0;i<p.count && out.good;++i)op(p.nodes[i],i);
+        spill();
         finish(p.count,p.length);
         unsigned last=~0u,target=0;
         for(unsigned i=0;i<nExit && out.good;++i){

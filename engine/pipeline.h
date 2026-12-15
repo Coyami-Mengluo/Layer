@@ -16,6 +16,9 @@ struct Level {
 struct ImageData {
     Id texture=0;
     Id buffer=0;
+    // Sampler state is attached to this GLES texture, not to the guest view.
+    u32 sampler=0,swizzle=0;
+    bool configured=false;
     size_t dirtyBegin=0,dirtyEnd=0;
     // The range was computed from this resource's actual index bytes.
     // Discard it on any write, including copies and partial DMA.
@@ -58,6 +61,10 @@ struct Stage {
     std::array<u32,16> samplers{},views{};
     std::vector<float> uniforms;
 };
+struct Program {
+    Id id;
+    int view,vertex,fragment;
+};
 struct Batch {
     std::map<u64,Object> objects;
     std::array<u32,11> state{};
@@ -69,7 +76,7 @@ struct Batch {
     std::array<u32,4> clip{};
     u32 color=0,depth=0,stencil=0;
     bool clipped=false;
-    std::map<u64,Id> programs;
+    std::map<u64,Program> programs;
     Object& lookup(unsigned type,u32 id);
 };
 struct Context {
@@ -88,6 +95,10 @@ struct Pipeline {
     size_t resident=0;
     size_t allocated=0;
     Id frame=0,readFrame=0,stream=0;
+    Id attachedColor=0,attachedDepth=0;
+    unsigned enabledAttributes=0;
+    bool pendingGpu=false;
+    std::vector<u32> snapshot;
     Bytes scratch;
     std::vector<float> vertices;
     bool trace=false;
@@ -114,14 +125,15 @@ struct Pipeline {
     void texture(ImageData&);
     void bindBuffer(ImageData& data,Id target);
     void freeStorage(ImageData& image);
-    void download(ImageData&);
+    void edited(ImageData&,const Upload&);
+    void download(ImageData&,const Upload&);
     void check(View step);
     void target(Context& ctx,Batch& b);
     void clear(Context& ctx,Batch& b,Words p);
     void draw(Context& ctx,Batch& b,Words p);
     void blit(Context& ctx,Words p,bool copy);
     void bindTexture(Context& ctx,Batch& b,unsigned unit);
-    Id link(Batch& b);
+    Program link(Batch& b);
 };
 inline void ensure(bool ok,View reason){
     if(!ok)throw Error(std::string(reason));

@@ -554,7 +554,7 @@ public final class LibraryActivity extends Ui {
                         + "暂不支持现代 Windows 和手机固件。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.8.1   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.8.2   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);

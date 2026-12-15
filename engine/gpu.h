@@ -35,7 +35,7 @@ class VirtGpu {
     Display* output=nullptr;
     std::unique_ptr<gfx::Scene> scene;
     u32 features()const{return (scene?virgl:0)|edid;}
-    bool stream=false;
+    bool stream=false,streamDirty=false;
     bool sync(u32 id,Resource&,Rect,bool allowStream=false);
     u32 bar=0xd2000000;
     u16 command=6;
@@ -55,7 +55,7 @@ class VirtGpu {
     bool submit(bool pointer, Ring& q,u16 head, std::span<u8> ram,u32& bytes);
     Bytes execute(const Bytes& request,bool pointer,std::span<u8> ram);
     bool transfer(Resource&, Rect rect,u64 offset,std::span<const u8> ram);
-    void present(Rect damage);
+    void present(Rect damage,bool cursorOnly=false);
     void disableScanout();
     void moveCursor(const Bytes& request);
 
@@ -67,6 +67,9 @@ class VirtGpu {
     // Only the host can supply a native surface. A failed stream is
     // materialised back into Display before returning to the CPU path.
     bool window(void* nativeWindow);
+    // Low two bits select the update. A cursor bitmap can accompany either
+    // kind of direct update. Keep in sync with FrameStream.java.
+    enum Publish { Unchanged=0, Frame=1, Staged=2, PointerOnly=3, NewShape=4 };
     int publish(bool refresh,std::span<u8> pointer);
     u64 frameCount() const {return frames;}
     u64 requests() const {return submitted;}

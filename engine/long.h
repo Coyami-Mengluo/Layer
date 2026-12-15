@@ -95,6 +95,12 @@ class LongCpu : private Registers {
 
     u32 epoch = 1;
     std::array<Page, 4096> tlb;
+    Page& pageSlot(u64 tag) {
+        // Mix the access type into the page number so data, code and stack
+        // accesses do not all contend for the same translation slot.
+        return tlb[((tag >> 3) ^ (tag >> 15) ^ ((tag & 7) * 607)) & 4095];
+    }
+    bool selectCodePage();
 
     struct Pref {
         int segment = 0;
@@ -288,12 +294,24 @@ class LongCpu : private Registers {
             ByteSwap,
             Invert,
             Negate,
+            Multiply,
+            Exchange,
+            LockedAdd,
+            LockedCompare,
             XmmLoad,
             XmmStore,
             XmmXor,
             XmmEqual,
             XmmMin,
             XmmMask,
+            XmmPacked,
+            XmmShift,
+            XmmGprLoad,
+            XmmGprStore,
+            XmmHalf,
+            XmmFloat,
+            XmmLowLoad,
+            XmmLowStore,
             Nop
         };
 
@@ -308,7 +326,9 @@ class LongCpu : private Registers {
             if(kind==Literal && big==8)return (u64(u32(disp))<<32)|u32(value);
             return u64(i64(value))&mask(width);
         }
-        void parse(const u8* p, u64 raw, bool compat32);
+        bool vectorOp() const {return kind>=XmmLoad && kind<=XmmLowStore;}
+        void parse(const u8* p, u64 raw, bool compat32, bool native=false);
+        bool packed(u8 prefix,u8 opcode,bool direct,bool wide,const u8*& p);
     };
 
     static constexpr unsigned slots = 16384;

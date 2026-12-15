@@ -32,6 +32,7 @@ final class Core {
     static native long draws(long handle);
     static native long graphicsErrors(long handle);
     static native long count(long handle);
+    static native long ticks(long handle);
 
     private Core() {}
 }

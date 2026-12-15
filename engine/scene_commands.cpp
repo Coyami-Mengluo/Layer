@@ -22,7 +22,7 @@ Object& Batch::lookup(unsigned type,u32 id){
 }
 
 void Pipeline::discard(Batch& b){
-    for(auto& [_,program]:b.programs)gl.DeleteProgram(program);
+    for(auto& [_,program]:b.programs)gl.DeleteProgram(program.id);
     for(auto& [key,obj]:b.objects){
         if(obj.native)gl.DeleteShader(obj.native);
         if((key>>32)==4)--shaderCount;
@@ -36,7 +36,7 @@ void Pipeline::remove(Batch& b,u32 type,u32 id){
     if(type==4){
         for(auto i=b.programs.begin();i!=b.programs.end();){
             if((i->first>>32)==id || u32(i->first)==id){
-                gl.DeleteProgram(i->second);
+                gl.DeleteProgram(i->second.id);
                 i=b.programs.erase(i);
                 --programCount;
             }else ++i;
@@ -114,7 +114,7 @@ void Pipeline::submit(u32 id,std::span<const u8> input){
     ensure(it!=contexts.end() && !(input.size()&3) && input.size()<=512*1024,"invalid submit");
     ++stats.batches;
     // Snapshot once. The worker never resolves pointers from the wire.
-    std::vector<u32> snapshot(input.size()/4);
+    snapshot.resize(input.size()/4);
     for(size_t j=0;j<snapshot.size();++j)snapshot[j]=le32(input.data()+4*j);
     Words packet=snapshot;
     unsigned commands=0;
@@ -138,7 +138,11 @@ void Pipeline::submit(u32 id,std::span<const u8> input){
         }
         packet=packet.subspan(n+1);
     }
-    gl.Flush();
+    // Many guest batches only define or bind state. Keep those on the CPU.
+    if(pendingGpu){
+        gl.Flush();
+        pendingGpu=false;
+    }
     check("batch");
 }
 

@@ -4,20 +4,37 @@
 namespace layer {
 namespace {
 using Op=Translator::Op;
-bool updates(const Op& t){
-    return (t.kind>=Op::Binary && t.kind<=Op::TestBitsMem) ||
-        t.kind==Op::IncDec || t.kind==Op::IncMem || t.kind==Op::Negate ||
-        (t.kind>=Op::Immediate && t.kind<=Op::TestBits);
+unsigned writtenFlags(const Op& t){
+    if(t.kind==Op::IncDec || t.kind==Op::IncMem)return mathFlags&~CF;
+    if(t.kind==Op::Multiply)return CF|OF;
+    if(t.kind==Op::BitScan)return ZF;
+    if(t.kind==Op::Shift)return t.fn<2?CF|OF:mathFlags&~AF;
+    if((t.kind>=Op::Binary && t.kind<=Op::TestBitsMem) || t.kind==Op::Negate ||
+       t.kind==Op::LockedAdd || t.kind==Op::LockedCompare ||
+       (t.kind>=Op::Immediate && t.kind<=Op::TestBits))return mathFlags;
+    return 0;
 }
 bool supported(Translator::Node& n){
     auto& t=n.insn;
     switch(t.kind){
+        case Op::Exchange:case Op::LockedAdd:case Op::LockedCompare:
+            n.atomic=n.memory=n.write=true;
+            return t.width==4 || t.width==8;
+        case Op::BitScan:case Op::Multiply:case Op::XmmFloat:case Op::XmmHalf:
+            n.memory=!t.big;
+            n.write=n.memory && t.kind==Op::XmmHalf && (t.fn&1);
+            return true;
         case Op::XmmLoad:case Op::XmmStore:
             n.memory=!t.big;
             n.write=n.memory && t.kind==Op::XmmStore;
             t.width=16;
             return true;
-        case Op::XmmXor:case Op::XmmEqual:case Op::XmmMin:case Op::XmmMask:
+        case Op::XmmPacked:case Op::XmmGprLoad:case Op::XmmGprStore:
+        case Op::XmmLowLoad:case Op::XmmLowStore:
+            n.memory=!t.big;
+            n.write=n.memory && (t.kind==Op::XmmGprStore || t.kind==Op::XmmLowStore);
+            return true;
+        case Op::XmmShift:case Op::XmmMask:
             t.width=16;return true;
         case Op::IncDec:case Op::IncMem:
             n.preserveCarry=true;
@@ -51,12 +68,57 @@ bool supported(Translator::Node& n){
         case Op::Extend:
             n.memory=!(t.fn&1);return true;
         case Op::Shift:
-            return t.width>=4 && t.value>0 && unsigned(t.value)<8u*t.width &&
+            return t.width>=4 && (t.value<0 || (t.value>0 && unsigned(t.value)<8u*t.width)) &&
                 (t.fn<2 || t.fn==4 || t.fn==5 || t.fn==7);
         case Op::Invert:case Op::ByteSwap:case Op::Negate:
         case Op::Mov:case Op::Lea:case Op::Test:case Op::TestBits:
         case Op::Literal:case Op::Nop:case Op::Jump:case Op::Cond:return true;
         default:return false;
+    }
+}
+
+// Only these operations leave the host memory pointer usable by their
+// successor. Do not share a translation across a branch, an atomic, a
+// privilege change or a write to a base/index (including AH..BH).
+bool adjacent(const Translator::Node& n){
+    auto& t=n.insn;
+    return n.memory && t.b!=17 && (t.vectorOp() || t.kind==Op::Load ||
+           t.kind==Op::Extend || t.kind==Op::Store || t.kind==Op::StoreLiteral);
+}
+
+void groupAccesses(Translator::Plan& p){
+    for(unsigned i=0;i+1<p.count;){
+        auto& first=p.nodes[i];
+        if(!adjacent(first)){++i;continue;}
+        auto& base=first.insn;
+        i64 low=base.disp,high=base.disp;
+        unsigned j=i+1;
+        for(;j<p.count;++j){
+            auto& prev=p.nodes[j-1];
+            auto& op=prev.insn;
+            if(op.kind==Op::Load || op.kind==Op::Extend){
+                unsigned written=op.kind==Op::Extend?op.a:prev.offset(op.a)/8;
+                if(written==base.b || written==base.index)break;
+            }
+            auto& next=p.nodes[j];
+            auto& t=next.insn;
+            if(!adjacent(next) || next.write!=first.write || t.width!=base.width ||
+               t.b!=base.b || t.index!=base.index || t.scale!=base.scale ||
+               t.segment!=base.segment)break;
+            i64 delta=i64(t.disp)-op.disp;
+            auto lo=std::min(low,i64(t.disp)),hi=std::max(high,i64(t.disp));
+            // Equal alignment also makes each ordered SMP access legal.
+            // Keep the window small to avoid frequent page-end fallbacks.
+            if(delta%t.width || hi-lo+t.width>512)break;
+            low=lo;high=hi;
+            next.continuation=true;
+            next.delta=i16(delta);
+        }
+        if(j>i+1){
+            first.before=u16(base.disp-low);
+            first.extent=u16(high-low+base.width);
+        }
+        i=j;
     }
 }
 
@@ -76,9 +138,9 @@ bool Translator::Plan::decode(unsigned available){
         auto& node=nodes[count];
         const auto* p=source.data()+length;
         auto& t=node.insn;
-        t.parse(p,le64(p),false);
+        t.parse(p,le64(p),false,true);
         if(!t.length || !supported(node))break;
-        vectors|=t.width==16;
+        vectors|=t.vectorOp();
         node.at=length;
         length+=t.length;
         ++count;
@@ -96,19 +158,23 @@ bool Translator::Plan::decode(unsigned available){
             break;
         }
     }
-    // Only elide overwritten flags. A failed load/store exits before the
-    // faulting instruction, so the preceding state must be materialized there.
-    bool needed=true;
+    groupAccesses(*this);
+    // Compute liveness one bit at a time. ADC may need only the preceding
+    // carry, while IMUL, INC and shifts leave some older bits observable.
+    unsigned needed=mathFlags;
     for(unsigned i=count;i--;){
         auto& n=nodes[i];
-        if(updates(n.insn)){
-            n.flags=needed;
-            // INC/DEC preserve CF. Match the interpreter's deterministic AF
-            // choice for shifts, even when the ISA leaves that bit undefined.
-            needed=needed && (n.preserveCarry || n.insn.kind==Op::Shift);
+        unsigned written=writtenFlags(n.insn);
+        n.flags=needed&written;
+        // A shift by CL with a masked count of zero preserves every flag.
+        if(n.insn.kind!=Op::Shift || n.insn.value>=0)needed&=~written;
+        if(n.consumesCarry)needed|=CF;
+        if(n.insn.kind==Op::MoveIf || n.insn.kind==Op::SetIf){
+            needed|=n.conditionMask();
+            if(n.insn.fn>=12)needed|=OF;
         }
-        if(n.memory || n.branchMask || n.consumesCarry ||
-            n.insn.kind==Op::MoveIf || n.insn.kind==Op::SetIf)needed=true;
+        // A failed guard exits before the instruction that could fault.
+        if((n.memory && !n.continuation) || n.branchMask)needed=mathFlags;
     }
     // One range check can cover an uninterrupted save or restore sequence.
     // Do not group a write to RSP or a push that observes the changed RSP.
@@ -122,7 +188,9 @@ bool Translator::Plan::decode(unsigned available){
         }
         i=j;
     }
-    return count>=2;
+    // Small linkage stubs often contain a single control transfer. They
+    // still have a definite successor and can continue a translated chain.
+    return count>=2 || (count==1 && condition);
 }
 
 bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
@@ -139,6 +207,17 @@ bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
     }
     // Another core could have touched the first word since the lookup.
     if(le64(p.source.data())!=e.key || !p.decode(available))return false;
+    if(p.count==1 && p.length<=8){
+        // The full instruction fits in the validated key. A relative jump
+        // or JMP register needs neither an executable allocation nor an
+        // indirect host call. Calls and memory operands retain all guards.
+        auto& t=p.nodes[0].insn;
+        if(t.kind==Op::Cond || t.kind==Op::Jump || (t.kind==Op::Indirect && t.big && t.fn==4)){
+            e={0,e.key,t.kind==Op::Indirect?int(t.b):p.jump,u8(p.length),
+               1,p.condition,BlockCache::Entry::direct};
+            return true;
+        }
+    }
     Buffer out;
     // Keeping the immutable guest bytes right before the entry gives each
     // lookup a cheap exact content check, including self-modified code.
@@ -185,7 +264,7 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
                 hit=other;
             else if(hit->code && other->code && hit->code>other->code)
                 hit=other;
-            else if(!hit->code && !other->code && hit->heat>other->heat && other->heat!=255)
+            else if(!hit->code && !other->code && hit->heat>other->heat && other->heat!=Entry::slow)
                 hit=other;
             *hit={};hit->key=key;hit->heat=1;return 0;
         }
@@ -197,8 +276,20 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
         e.heat=64;
     }
     if(!e.code){
-        if(e.heat==255 || ++e.heat<96)return 0;
-        if(!Translator::compile(c,*this,e)){e.heat=255;return 0;}
+        if(e.heat!=Entry::direct){
+            if(e.heat==Entry::slow || ++e.heat<96)return 0;
+            if(!Translator::compile(c,*this,e)){e.heat=Entry::slow;return 0;}
+        }
+        if(e.heat==Entry::direct){
+            if(!budget)return 0;
+            if(e.condition==18)c.ip=c.q[e.jump];
+            else {
+                c.ip+=e.length;
+                if(e.condition==17 || c.test(e.condition-1))c.ip+=i64(e.jump);
+            }
+            c.entering=true;
+            return 1;
+        }
     }
     if(e.count>budget || offset+e.length>4096)return 0;
     // CR0.TS may change without invalidating the code page. Leave delivery
@@ -227,21 +318,34 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
     if(!valid){
         e.code=0;e.heat=1;return 0;
     }
-    const u32 result=enter(address,&c,c.fast.data(),c.stamp|unsigned(bool(c.cs&3)));
-    const unsigned done=result&127;
-    const bool branch=result&Translator::taken;
-    ++stats.entries;
-    stats.instructions+=done;
-    if(!branch && done!=e.count)++stats.misses;
-    if(!done)return 0;
-    c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
-    if(branch || done!=e.count || condition!=18){
-        c.ip+=u8(result>>8);
-        if(!branch && done==e.count && condition && (condition==17 || c.test(condition-1)))
-            c.ip+=i64(e.jump);
-    }
-    c.entering=branch || done==e.count;
-    return done;
+    const u64 start=c.ip;
+    const auto token=c.stamp|unsigned(bool(c.cs&3));
+    unsigned total=0;
+    do{
+        const u32 result=enter(address,&c,c.fast.data(),token);
+        const unsigned done=result&127;
+        const bool branch=result&Translator::taken;
+        ++stats.entries;
+        stats.instructions+=done;
+        if(!branch && done!=e.count)++stats.misses;
+        if(!done){
+            c.entering=false;
+            break;
+        }
+        total+=done;
+        c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
+        if(branch || done!=e.count || condition!=18){
+            c.ip+=u8(result>>8);
+            if(!branch && done==e.count && condition && (condition==17 || c.test(condition-1)))
+                c.ip+=i64(e.jump);
+        }
+        c.entering=branch || done==e.count;
+        // Re-enter a self-loop without another lookup only with exclusive
+        // access to RAM. Stores to the executing physical page, MMIO and
+        // page walks all side-exit. With another active CPU, always go
+        // through the bus check and validate all source bytes again.
+    }while(c.ip==start && !c.gate && c.entering && budget-total>=Translator::limit);
+    return total;
 }
 
 void LongCpu::enableTranslation(){
@@ -250,17 +354,34 @@ void LongCpu::enableTranslation(){
     if(!blocks)unavailable=true;
 }
 
+// Calls, returns and jumps between shared libraries frequently leave the
+// current page. Only chain across a cached *execute* translation at the
+// current privilege and generation. On a miss the normal fetch performs
+// the walk and can fault at the next IP, after the preceding block retired.
+bool LongCpu::selectCodePage() {
+    const u64 next = (ip & ~4095ULL) | (cs & 3);
+    if (codeTag == next)
+        return true;
+    const u64 tag = ((ip >> 12) << 3) | ((cs & 3) ? 5u : 1u);
+    const auto& t = pageSlot(tag);
+    if (t.tag != tag || t.epoch != epoch || t.base > bus.ram.size() - 4096)
+        return false;
+    codeTag = next;
+    code = bus.ram.data() + t.base;
+    return true;
+}
+
 unsigned LongCpu::accelerate(unsigned budget){
     if(!entering || budget<2 || unavailable || compat32 || !(cr0&0x80000000) ||
-        (flags&TF) || repeats || codeTag!=((ip&~4095ULL)|(cs&3)))return 0;
+        (flags&TF) || repeats || !selectCodePage())return 0;
     unsigned total=0;
     do{
         unsigned n=blocks->execute(*this,budget);
         if(!n){entering=false;break;}
         total+=n;
         budget-=n;
-    }while(budget>=Translator::limit && entering && codeTag==((ip&~4095ULL)|(cs&3)) &&
-        !unavailable && (!gate || gate->load(std::memory_order_relaxed)<busRequest));
+    }while(budget>=Translator::limit && entering && !unavailable &&
+        (!gate || gate->load(std::memory_order_relaxed)<busRequest) && selectCodePage());
     return total;
 }
 

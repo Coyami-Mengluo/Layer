@@ -1,0 +1,86 @@
+package dev.layer.vm;
+
+/** One UI producer, one VM consumer. Never wait for the VM in a touch callback. */
+final class GuestInput {
+    static final int EMPTY = -1; // No key or packed pointer report has this encoding.
+    private final int[] events = new int[1024];
+    private int first;
+    private boolean pressed;
+    private volatile int count;
+    private boolean delivered, tap;
+    private long pressTicks, pressMs;
+
+    int remainingCapacity() {
+        return events.length - count;
+    }
+
+    private static boolean absoluteDown(int event) {
+        return event < 0 && (event & (Touch.RELATIVE | Touch.CONTACT)) == Touch.CONTACT;
+    }
+
+    synchronized boolean offer(int event) {
+        int next = (first + count) % events.length;
+        // Keep the original contact and the latest position. An intervening
+        // release, key or relative delta must retain its place in the stream.
+        if (count >= 2 && absoluteDown(event)) {
+            int last = (next + events.length - 1) % events.length;
+            int before = (next + events.length - 2) % events.length;
+            if (absoluteDown(events[last]) && absoluteDown(events[before])) {
+                events[last] = event;
+                return true;
+            }
+        }
+        boolean release = pressed && event < 0 && (event & Touch.CONTACT) == 0;
+        if (count == events.length || (count >= events.length - 2 && !release))
+            return false;
+        if (event < 0)
+            pressed = (event & Touch.CONTACT) != 0;
+        events[next] = event;
+        ++count;
+        if (count == 1)
+            notify();
+        return true;
+    }
+
+    boolean pending() {
+        return count != 0;
+    }
+
+    int poll() {
+        return poll(-1, 0);
+    }
+
+    // A short tap can arrive as DOWN and UP in the same Android callback.
+    // Send DOWN now and let the guest run before UP. Keep a host deadline
+    // so a busy or halted guest cannot trap a release in the queue.
+    int poll(long ticks, long ms) {
+        if (count == 0)
+            return EMPTY;
+        synchronized (this) {
+            int value = events[first];
+            if (value < 0) {
+                boolean down = absoluteDown(value);
+                if (down) {
+                    tap = ticks >= 0 && !delivered;
+                    pressTicks = ticks;
+                    pressMs = ms;
+                } else {
+                    if (tap && ticks >= pressTicks && ticks - pressTicks < 19_090_912L / 25
+                            && ms >= pressMs && ms - pressMs < 55 && (value & Touch.RELATIVE) == 0)
+                        return EMPTY;
+                    tap = false;
+                }
+                delivered = down;
+            }
+            first = (first + 1) % events.length;
+            --count;
+            return value;
+        }
+    }
+
+    // Only wake an idle VM. The explicit MIPS cap is paced separately.
+    synchronized void idle(long ns) throws InterruptedException {
+        if (count == 0 && ns > 0)
+            wait(ns / 1_000_000L, (int) (ns % 1_000_000L));
+    }
+}

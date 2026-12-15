@@ -17,6 +17,7 @@ struct Upload {
 struct Statistics {
     u64 batches=0,draws=0,readbacks=0,vertices=0,errors=0;
     u64 bufferedDraws=0,bufferBytes=0;
+    u64 textureBytes=0,subImageBytes=0,readbackBytes=0;
 };
 
 // Opt-in 3D command processor. All host rendering runs on a single private

@@ -69,7 +69,17 @@ final class Touch {
         pressing = down;
     }
 
-    // Delay the initial contact briefly so a two-finger zoom does not tap the guest.
+    // The second finger needs a short window to claim a pinch. Keep the
+    // original grace period when already zoomed or adjusting a recent pinch.
+    // Include time the DOWN event has already spent waiting on Android.
+    long delay(boolean precise, boolean zooming, long elapsedMs) {
+        if (!absolute())
+            return 400; // relative mode uses long-press for dragging
+        if (precise)
+            return 0;
+        return Math.max(0L, (zooming ? 110L : 50L) - Math.max(0L, elapsedMs));
+    }
+
     void hold() {
         if (!pending)
             return;

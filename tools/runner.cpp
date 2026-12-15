@@ -278,6 +278,7 @@ int main(int argc, char** argv) {
             auto s=r->stats();
             std::cerr<<"Layer 3D "<<r->device()<<" batches="<<s.batches<<" draws="<<s.draws<<" vertices="<<s.vertices
                      <<" buffered="<<s.bufferedDraws<<" uploaded="<<s.bufferBytes<<" readbacks="<<s.readbacks
+                     <<" textures="<<s.textureBytes<<" subimage="<<s.subImageBytes<<" downloaded="<<s.readbackBytes
                      <<" errors="<<s.errors<<" "<<r->message()<<"\n";
         }
         if (!vm.linuxBoot)

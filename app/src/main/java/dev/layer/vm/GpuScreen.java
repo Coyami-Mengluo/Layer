@@ -103,8 +103,10 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
                     if(bound.queued && !last)return 0;
                     int status=Core.publish(handle,bound.pointer,refresh);
                     if(status==0)return 0;
-                    if(status==1){
-                        bound.queued=true;
+                    int kind=status&3;
+                    if(status>0 && (kind==FrameStream.FRAME || kind==FrameStream.POINTER_ONLY)){
+                        bound.queued|=kind==FrameStream.FRAME;
+                        bound.cursorDirty|=(status&FrameStream.NEW_SHAPE)!=0;
                         direct=true;
                         requestRender();
                         return height;

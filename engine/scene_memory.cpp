@@ -116,7 +116,10 @@ void Pipeline::create(const u8* p){
     allocated+=bytes;
 }
 void Pipeline::freeStorage(ImageData& image){
-    if(image.texture)gl.DeleteTextures(1,&image.texture);
+    if(image.texture){
+        if(image.texture==attachedColor || image.texture==attachedDepth)attachedColor=0;
+        gl.DeleteTextures(1,&image.texture);
+    }
     if(image.buffer){
         gl.DeleteBuffers(1,&image.buffer);
         resident-=image.pixels.size();
@@ -193,14 +196,16 @@ void Pipeline::transfer(u32 id,const Upload& r,std::span<const Segment> pages,
     ensure(image.valid(r) && !image.depth(),"transfer bounds");
     auto& level=image.levels[r.level];
     const size_t bytes=size_t(r.width)*image.bpp;
-    const size_t stride=rowStride(r,image.target?image.rowBytes(r.level):bytes);
+    // A zero stride refers to the full guest image row. An explicit DMA
+    // stride may describe a tightly packed subrectangle in its own buffer.
+    const size_t stride=!r.stride && image.target?image.rowBytes(r.level):rowStride(r,bytes);
     u64 extent=0;
     for(auto [address,size]:pages){
         ensure(size && address<=ram.size() && size<=ram.size()-address,"DMA bounds");
         extent+=size;
     }
     ensure(r.offset<=extent && u64(stride)*(r.height-1)+bytes<=extent-r.offset,"transfer extent");
-    if(image.rendered)download(image);
+    if(!toHost)download(image,r);
     u64 start=0;
     size_t index=0;
     for(u32 y=0;y<r.height;++y){
@@ -221,23 +226,53 @@ void Pipeline::transfer(u32 id,const Upload& r,std::span<const Segment> pages,
             first+=n;
         }
     }
-    if(toHost)image.dirty(level.offset+size_t(r.y)*image.rowBytes(r.level)+r.x*image.bpp,
-                          size_t(r.height-1)*image.rowBytes(r.level)+bytes);
+    if(toHost)edited(image,r);
 }
 
 void Pipeline::inlineWrite(ImageData& image,const Upload& r,std::span<const u8> source){
     ensure(image.valid(r) && !image.depth(),"inline upload bounds");
     size_t bytes=size_t(r.width)*image.bpp,stride=rowStride(r,bytes);
     ensure(stride*(r.height-1)+bytes<=source.size(),"short inline data");
-    if(image.rendered){
-        account(image.pixels.size());
-        download(image);
-    }
     account(bytes*r.height);
     auto start=image.levels[r.level].offset+r.y*image.rowBytes(r.level)+r.x*image.bpp;
     for(u32 row=0;row<r.height;++row)
         std::memcpy(image.pixels.data()+start+row*image.rowBytes(r.level),source.data()+row*stride,bytes);
-    image.dirty(start,size_t(r.height-1)*image.rowBytes(r.level)+bytes);
+    edited(image,r);
+}
+
+// Before first use the CPU copy is authoritative. Once a texture has
+// storage, the GPU may own pixels outside this rectangle. Do not download
+// those pixels or overwrite them with the stale CPU copy.
+void Pipeline::edited(ImageData& image,const Upload& r){
+    auto [w,h,base]=image.levels[r.level];
+    size_t pitch=image.rowBytes(r.level),bytes=size_t(r.width)*image.bpp;
+    size_t start=base+r.y*pitch+r.x*image.bpp;
+    if(!image.target || image.changed){
+        image.dirty(start,size_t(r.height-1)*pitch+bytes);
+        return;
+    }
+    ensure(image.texture && !image.depth(),"texture update");
+    const u8* data=image.pixels.data()+start;
+    bool strided=r.width!=w && r.height>1;
+    if(image.bpp==4 && image.format!=67){
+        scratch.resize(bytes*r.height);
+        for(unsigned y=0;y<r.height;++y)
+            swizzle(scratch.data()+y*bytes,data+y*pitch,r.width,image.format);
+        data=scratch.data();
+        strided=false;
+    }
+    gl.ActiveTexture(0x84cf);
+    gl.BindTexture(texture2d,image.texture);
+    constexpr Id unpackRowLength=0x0cf2;
+    if(strided)gl.PixelStorei(unpackRowLength,int(w));
+    gl.TexSubImage2D(texture2d,r.level,r.x,r.y,r.width,r.height,
+                     image.bpp==1?0x1903:image.bpp==2?0x8227:rgba,byte,data);
+    if(strided)gl.PixelStorei(unpackRowLength,0);
+    check("texture rectangle");
+    pendingGpu=true;
+    stats.textureBytes+=bytes*r.height;
+    stats.subImageBytes+=bytes*r.height;
+    if(r.width==w && r.height==h)image.rendered&=~(1u<<r.level);
 }
 
 void Pipeline::texture(ImageData& image){
@@ -272,24 +307,30 @@ void Pipeline::texture(ImageData& image){
         }
     }
     check("texture storage");
+    pendingGpu=true;
+    stats.textureBytes+=image.depth()?image.pixels.size()/image.bpp*4:image.pixels.size();
     image.changed=false;
 }
-void Pipeline::download(ImageData& image){
-    if(!image.rendered)return;
+void Pipeline::download(ImageData& image,const Upload& r){
+    const u32 bit=1u<<r.level;
+    if(!(image.rendered&bit))return;
     ensure(image.color() && image.texture,"unreadable attachment");
     gl.BindFramebuffer(framebuffer,readFrame);
-    for(unsigned i=0;i<image.levels.size();++i){
-        if(!(image.rendered&(1u<<i)))continue;
-        auto [w,h,offset]=image.levels[i];
-        gl.FramebufferTexture2D(framebuffer,0x8ce0,texture2d,image.texture,int(i));
-        ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"read framebuffer");
-        scratch.resize(size_t(w)*h*4);
-        gl.ReadPixels(0,0,w,h,rgba,byte,scratch.data());
-        check("read pixels");
-        swizzle(image.pixels.data()+offset,scratch.data(),w*h,image.format);
-        image.rendered&=~(1u<<i);
-        ++stats.readbacks;
-    }
+    auto [w,h,offset]=image.levels[r.level];
+    gl.FramebufferTexture2D(framebuffer,0x8ce0,texture2d,image.texture,int(r.level));
+    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"read framebuffer");
+    size_t bytes=size_t(r.width)*4;
+    auto* to=image.pixels.data()+offset+(size_t(r.y)*w+r.x)*4;
+    bool contiguous=image.format==67 && (w==r.width || r.height==1);
+    if(!contiguous)scratch.resize(bytes*r.height);
+    gl.ReadPixels(r.x,r.y,r.width,r.height,rgba,byte,contiguous?to:scratch.data());
+    check("read pixels");
+    if(!contiguous)
+        for(unsigned y=0;y<r.height;++y)
+            swizzle(to+y*image.rowBytes(r.level),scratch.data()+y*bytes,r.width,image.format);
+    if(r.width==w && r.height==h)image.rendered&=~bit;
+    ++stats.readbacks;
+    stats.readbackBytes+=bytes*r.height;
 }
 
 void Pipeline::scan(u32 id,Bytes& output,u32 x,u32 y,u32 w,u32 h){
@@ -297,7 +338,7 @@ void Pipeline::scan(u32 id,Bytes& output,u32 x,u32 y,u32 w,u32 h){
     ensure(image.color() && image.valid({x,y,0,w,h,1,0,0,0,0}),"unsupported scanout");
     auto pitch=image.rowBytes(0);
     ensure(output.size()==pitch*image.levels[0].h,"scanout size");
-    if(image.rendered)download(image);
+    download(image,{x,y,0,w,h,1,0,0,0,0});
     for(unsigned j=0;j<h;++j){
         size_t at=(y+j)*pitch+x*4;
         auto* dst=output.data()+at;
