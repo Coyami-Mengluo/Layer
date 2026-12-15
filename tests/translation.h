@@ -622,6 +622,18 @@ struct TranslationTest {
                        le64(target+8)==3,"valid host range at page end");
         }
     }
+    void armConditions(){
+        u32 old=sim.ps;
+        for(unsigned f=0;f<16;++f){
+            sim.ps=(f<<28)|0x3c5;
+            const bool n=f&8,z=f&4,c=f&2,v=f&1;
+            const bool values[]={z,!z,c,!c,n,!n,v,!v,c&&!z,!c||z,n==v,n!=v,
+                                !z&&n==v,z||n!=v,true,true};
+            for(unsigned cc=0;cc<16;++cc)
+                check(sim.cond(cc)==values[cc],"A64 NZCV predicate");
+        }
+        sim.ps=old;
+    }
     void nativeLoops(){
         // Validate every Jcc independently with the checker's A64 engine.
         // MOV leaves every arithmetic flag alone. A zero-credit entry must
@@ -926,6 +938,7 @@ struct TranslationTest {
         armFaults();
         crossPage();
         ranges();
+        armConditions();
         nativeLoops();
         loop();
         pageChain();

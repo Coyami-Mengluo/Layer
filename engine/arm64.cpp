@@ -27,36 +27,26 @@ void Arm64::flags(u64 a, u64 b, u64 result, bool wide) {
 }
 
 bool Arm64::cond(unsigned c) const {
-    bool n = ps & N, z = ps & Z, carry = ps & C, v = ps & V, valid;
-    switch (c >> 1) {
-        case 0:
-            valid = z;
-            break;
-        case 1:
-            valid = carry;
-            break;
-        case 2:
-            valid = n;
-            break;
-        case 3:
-            valid = v;
-            break;
-        case 4:
-            valid = carry && !z;
-            break;
-        case 5:
-            valid = n == v;
-            break;
-        case 6:
-            valid = n == v && !z;
-            break;
-        default:
-            return true;
-    }
-    return valid != bool(c & 1);
+    // Four status bits, sixteen predicates. Resolve the ordinary/inverse
+    // pairs at compile time, including both unconditional encodings.
+    static constexpr auto predicates=[]{
+        std::array<u16,16> rows{};
+        for(unsigned i=0;i<16;++i){
+            bool n=i&8,z=i&4,carry=i&2,v=i&1;
+            const bool pairs[]={z,carry,n,v,carry && !z,n==v,n==v && !z};
+            rows[i]=0xc000;
+            for(unsigned j=0;j<7;++j)
+                rows[i]|=1u<<(2*j+!pairs[j]);
+        }
+        return rows;
+    }();
+    return (predicates[ps>>28]>>c)&1;
 }
 
-void Arm64::step(u32 i) {
+// The production loop and the single-instruction checker share one decoder.
+// Keep its common integer operations in the fetch loop. Device access, FP,
+// vector and system operations remain separate helpers.
+[[gnu::always_inline]] inline void Arm64::execute(u32 i) {
     unsigned d = i & 31, n = (i >> 5) & 31, rm = (i >> 16) & 31, ra = (i >> 10) & 31,
              cls = (i >> 25) & 15;
     bool wide = i >> 31, sub = i & (1u << 30), update = i & (1u << 29);
@@ -291,6 +281,8 @@ void Arm64::step(u32 i) {
     unsupported("instruction");
 }
 
+void Arm64::step(u32 i) { execute(i); }
+
 void Arm64::run(unsigned budget) {
     m.idleTicks = 0;
     m.halted = false;
@@ -320,7 +312,7 @@ void Arm64::run(unsigned budget) {
                              (unsigned long long)m.steps, (unsigned long long)here, last,
                              (unsigned long long)x[0], (unsigned long long)x[1],
                              (unsigned long long)x[2], ps);
-            step(last);
+            execute(last);
         }
     } catch (const Error& e) {
         m.error = e.what();

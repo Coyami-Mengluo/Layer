@@ -113,6 +113,7 @@ class Arm64 {
     void system(u32 i);
     void memory(u32 i);
     void vector(u32 i);
+    void execute(u32 i);
     void step(u32 i);
 
     bool el1() const { return ps & 4; }
