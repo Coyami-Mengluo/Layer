@@ -11,6 +11,8 @@ from pathlib import Path
 
 PACKAGES = {
     "release": "dev.layer.vm",
+    "phone-base": "dev.layer.vm.perfa",
+    "phone-tuned": "dev.layer.vm.perftuned",
     "baseline": "dev.layer.vm.mobilebase",
     "optimized": "dev.layer.vm.mobiletest",
 }
@@ -21,8 +23,20 @@ def surface_pattern(variant):
     component = re.escape(PACKAGES[variant] + "/dev.layer.vm.ConsoleActivity")
     return re.compile(
         rf"SurfaceView(?:\[[^\]'\r\n]*\])? - {component}#\d+"
-        rf"|SurfaceView\[{component}\](?:\(BLAST\))?#\d+"
+        rf"|(?:[0-9a-fA-F]+ )?SurfaceView\[{component}\](?:\(BLAST\))?#\d+"
     )
+
+
+def surface_names(lines, pattern):
+    # Android 17's --list wraps the real name in compositor state. --latency
+    # accepts the inner name, including the optional hex SurfaceView ID only.
+    wrapper = re.compile(r"RequestedLayerState\{([^{}\r\n]+?#\d+)(?: [a-zA-Z]+=-?\d+)*\}")
+    for line in lines:
+        value = line.strip()
+        m = wrapper.fullmatch(value)
+        name = m.group(1) if m else value
+        if pattern.fullmatch(name):
+            yield name
 
 
 def parse(lines):
@@ -72,7 +86,7 @@ def main():
         return parse(sf("--latency '"+layer+"'"))
 
     pattern = surface_pattern(args.variant)
-    surfaces = [x.strip() for x in sf("--list") if pattern.fullmatch(x.strip())]
+    surfaces = list(surface_names(sf("--list"), pattern))
     latest,layer=max(((max(sample(s),default=0),s) for s in surfaces),default=(0,None))
     if not latest:
         raise SystemExit(f"No {PACKAGES[args.variant]} SurfaceView times. Keep the animation visible and screen on.")
