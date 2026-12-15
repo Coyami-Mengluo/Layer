@@ -23,7 +23,7 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 | 多架构测试 ISO | x86、x86-64、ARM64 | 在同一份镜像中选择各自的 Alpine 内核和 initramfs，进入快速终端并检查 `uname -m` |
 | Ubuntu Minimal 24.04.5 云镜像 | x86-64、ARM64 | 自动匹配独立的启动分区和根分区。两种架构都到达登录提示，并在维护终端核对了版本和架构 |
 | Ubuntu Desktop 22.04.5 原版 ISO | x86-64 | 电脑端进入 GNOME X11，验证日历、应用列表、计算器和选牌。3D 仍有卡顿和偶发点击无响应，[手机原生引擎已到 GNOME，候选有一次未识别出牌面](docs/PHONE.md)，并非 APK 显示帧率测试 |
-| Ubuntu Desktop 22.04.5 系统盘 | x86-64 | 在 Android 手机上从独立 ext4 根卷启动 GNOME X11，用虚拟触屏打开和关闭日历。首次启动和桌面响应仍慢 |
+| Ubuntu Desktop 22.04.5 系统盘 | x86-64 | 在 Android 手机上从独立 ext4 根卷启动 GNOME X11，用虚拟触屏打开和关闭日历。首次启动和桌面响应仍慢，[查看实测](docs/UBUNTU-PHONE.md) |
 | OpenHarmony 7.0 社区 x86_64_virt phone 包 | x86-64 | 电脑端用双核和 VirtIO 2D 进入桌面，打开设置和关于设备。仅适用于该虚拟设备的整套包 |
 | CirrOS 0.6.3 QCOW2 | x86-64、ARM64 | 从压缩磁盘冷启动两次，复用根文件系统并到达登录提示。ARM64 有一条来宾进程异常，见[测试说明](docs/BUILD.md) |
 | Debian 13 netboot mini.iso | x86-64、ARM64 | 文本安装器的语言选择页，未验证完整安装 |
