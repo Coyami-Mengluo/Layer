@@ -1040,6 +1040,17 @@ void checkInstalled() {
 }
 
 void checkLong() {
+    for(auto path:{"desktop.qcow2","other.qcow2","oversized.qcow2"}){
+        Image base(path);
+        auto menu=scan(base);
+        auto parsed=menu.select();
+        bool desktop=std::string_view(path)=="desktop.qcow2";
+        require(parsed.diskLinux() && !parsed.casper && parsed.rootPartition==0 &&
+                parsed.ubuntuDesktop==desktop && parsed.initrd.bytes==1024,
+                "installed desktop metadata must not break generic disk boot");
+        require((menu.description().find("|ubuntu-installed|0|1|")!=std::string::npos)==desktop,
+                "installed desktop boot menu");
+    }
     for (auto path : {"mbr.img", "ext.img", "disk.qcow2"}) {
         Image base(path);
         Boot parsed = inspect(base);

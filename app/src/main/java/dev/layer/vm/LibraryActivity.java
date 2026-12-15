@@ -963,7 +963,8 @@ public final class LibraryActivity extends Ui {
                 return;
             caption(panel,
                     item.harmony()? "OpenHarmony · 实验"
-                    : item.desktop()           ? "Ubuntu Desktop · 实验"
+                    : item.installedDesktop()  ? "Ubuntu Desktop · 硬盘"
+                    : item.liveDesktop()       ? "Ubuntu Desktop · 实验"
                             : item.android() ? "Android-x86 启动参数"
                                              : "内核参数");
             String[] modes = item.harmony()?new String[]{"正常启动","启动日志","自定义"}

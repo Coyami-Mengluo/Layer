@@ -431,17 +431,18 @@ public final class ConsoleTest {
         int up = Integer.MIN_VALUE;
         stream.offer(press);
         stream.offer(up);
-        require(stream.poll(0, 0, 65534) == press && stream.poll(210000, 44, 2) == GuestInput.EMPTY
-                        && stream.poll(210000, 45, 1) == GuestInput.EMPTY
-                        && stream.poll(210000, 45, 2) == up, "fast release after a complete report wraps");
+        require(stream.poll(0, 0, 65534) == press && stream.poll(477271, 33, 2) == GuestInput.EMPTY
+                        && stream.poll(477272, 34, 1) == GuestInput.EMPTY
+                        && stream.poll(477272, 34, 2) == up, "fast release after a complete report wraps");
         stream.offer(press);
         stream.offer(up);
         require(stream.poll(0, 0, 1) == press && stream.poll(110000, 70, 5) == GuestInput.EMPTY
-                        && stream.poll(120000, 145, 5) == up, "cap the recycled press on slow guests");
+                        && stream.poll(225000, 145, 5) == GuestInput.EMPTY
+                        && stream.poll(477272, 215, 5) == up, "a recycled press still reaches Xorg");
         stream.offer(press);
         stream.offer(up);
-        require(stream.poll(0, 0, 7) == press && stream.poll(210000, 60, 6) == GuestInput.EMPTY
-                        && stream.poll(240000, 70, -1) == GuestInput.EMPTY
+        require(stream.poll(0, 0, 7) == press && stream.poll(510000, 35, 6) == GuestInput.EMPTY
+                        && stream.poll(620000, 44, -1) == GuestInput.EMPTY
                         && stream.poll() == up, "ignore unavailable or implausible queue indices");
         require(stream.offer(press) && stream.offer(up) && stream.offer(30), "batched quick tap");
         require(stream.poll(100, 50) == press && stream.poll(100, 50) == GuestInput.EMPTY

@@ -52,7 +52,11 @@ final class BootOptions {
         }
 
         boolean desktop() {
-            return liveDesktop() || type.equals("ubuntu-installed");
+            return liveDesktop() || installedDesktop();
+        }
+
+        boolean installedDesktop() {
+            return type.equals("ubuntu-installed");
         }
 
         boolean liveDesktop() {
@@ -94,7 +98,8 @@ final class BootOptions {
             if (!linux())
                 return method();
             return (harmony() ? "OpenHarmony"
-                          : desktop() ? "Ubuntu Desktop"
+                          : installedDesktop() ? "Ubuntu Desktop · 硬盘"
+                          : liveDesktop() ? "Ubuntu Desktop"
                                    : live()                ? "Linux Live"
                                    : android()             ? "Android-x86"
                                    : type.equals("android-boot") ? "Android Boot（仅内核与 ramdisk）"

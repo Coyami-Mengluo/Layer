@@ -25,11 +25,10 @@ final class GuestInput {
             lastTicks = ticks;
             progressMs = ms;
         }
-        if (pressIndex >= 0 && index >= 0 && posted >= 4 && posted <= 64 && count == 1) {
-            long host = ms - pressMs;
-            return elapsed < SECOND / 40 && host < 145 && ms - progressMs < 45
-                    && (host < 45 || elapsed < SECOND * 9 / 1000);
-        }
+        // Xorg can still coalesce a press after kernel recycling. Never
+        // shorten the guest's 25 ms window solely on the strength of an IRQ.
+        if (pressIndex >= 0 && index >= 0 && posted >= 4 && posted <= 64 && elapsed >= SECOND / 40)
+            return false;
         if (elapsed >= SECOND / 25)
             return false;
         if (ms - pressMs < 55)

@@ -233,7 +233,7 @@ def uki(kernel, initrd, machine=0x8664):
     return data
 
 
-def linux_disk(kernel, table="gpt", extents=True, mounts=None):
+def linux_disk(kernel, table="gpt", extents=True, mounts=None, desktop_release=None):
     """Minimal ext metadata exercised by the reader. This is not a mountable OS."""
     import binascii
 
@@ -289,20 +289,33 @@ def linux_disk(kernel, table="gpt", extents=True, mounts=None):
     inode(12, 0x81A4, len(kernel), [(17, 1), (32, (tail + block - 1) // block)])
     vol[17 * block : 18 * block] = kernel[:block]
     vol[32 * block : 32 * block + tail] = kernel[block:]
+
+    def directory(where, items):
+        at = where * block
+        vol[at : at + block] = bytes(block)
+        for i, (num, name, kind) in enumerate(items):
+            width = (where + 1) * block - at if i + 1 == len(items) else 32
+            struct.pack_into("<IHBB", vol, at, num, width, len(name), kind)
+            vol[at + 8 : at + 8 + len(name)] = name
+            at += width
+
+    if desktop_release is not None:
+        directory(10, [(11, b"boot", 2), (13, b"usr", 2), (14, b"etc", 2)])
+        directory(12, [(12, b"vmlinuz-layer", 1), (18, b"initrd.img-layer", 1)])
+        for n in (13, 14, 15):
+            inode(n, 0x41ED, block, [(n, 1)])
+        directory(13, [(13, b".", 2)])
+        directory(14, [(15, b"gdm3", 2), (16, b"lsb-release", 1)])
+        directory(15, [(17, b"custom.conf", 1)])
+        inode(16, 0x81A4, len(desktop_release), [(19, 5)])
+        vol[19 * block : 19 * block + len(desktop_release)] = desktop_release
+        inode(17, 0x81A4, 1, [(16, 1)])
+        inode(18, 0x81A4, 1024, [(18, 1)])
     if not table:
         return vol
     if mounts is not None:
         # A standalone /boot (partition 16) plus / (partition 1), like
         # Ubuntu Minimal. Two kernel inodes exercise numeric version ranking.
-        def directory(where, items):
-            at = where * block
-            vol[at : at + block] = bytes(block)
-            for i, (num, name, kind) in enumerate(items):
-                width = (where + 1) * block - at if i + 1 == len(items) else 32
-                struct.pack_into("<IHBB", vol, at, num, width, len(name), kind)
-                vol[at + 8 : at + 8 + len(name)] = name
-                at += width
-
         def identify(label, tag):
             vol[sb + 104 : sb + 120] = bytes([tag]) * 16
             vol[sb + 120 : sb + 136] = label.ljust(16, b"\0")

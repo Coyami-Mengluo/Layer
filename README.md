@@ -23,6 +23,7 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 | 多架构测试 ISO | x86、x86-64、ARM64 | 在同一份镜像中选择各自的 Alpine 内核和 initramfs，进入快速终端并检查 `uname -m` |
 | Ubuntu Minimal 24.04.5 云镜像 | x86-64、ARM64 | 自动匹配独立的启动分区和根分区。两种架构都到达登录提示，并在维护终端核对了版本和架构 |
 | Ubuntu Desktop 22.04.5 原版 ISO | x86-64 | 电脑端进入 GNOME X11，验证日历、应用列表、计算器和选牌。3D 仍有卡顿和偶发点击无响应，[手机原生引擎已到 GNOME，候选有一次未识别出牌面](docs/PHONE.md)，并非 APK 显示帧率测试 |
+| Ubuntu Desktop 22.04.5 系统盘 | x86-64 | 在 Android 手机上从独立 ext4 根卷启动 GNOME X11，用虚拟触屏打开和关闭日历。首次启动和桌面响应仍慢 |
 | OpenHarmony 7.0 社区 x86_64_virt phone 包 | x86-64 | 电脑端用双核和 VirtIO 2D 进入桌面，打开设置和关于设备。仅适用于该虚拟设备的整套包 |
 | CirrOS 0.6.3 QCOW2 | x86-64、ARM64 | 从压缩磁盘冷启动两次，复用根文件系统并到达登录提示。ARM64 有一条来宾进程异常，见[测试说明](docs/BUILD.md) |
 | Debian 13 netboot mini.iso | x86-64、ARM64 | 文本安装器的语言选择页，未验证完整安装 |
@@ -62,6 +63,8 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 **Ubuntu Desktop** 选择原版 amd64 ISO，保留 **试用系统**。新建时默认 2048 MiB、1024 × 768 和 VirtIO 2D。想缩短等待时间，可以在 **Snap 应用** 选 **暂不加载**，这次试用会缺少 Snap 应用。系统解压、挂载与服务初始化仍会耗时。电脑的 Windows 硬件加速测试仅供验证来宾兼容性，手机端仍需翻译指令。
 
 **OpenHarmony** 选择 [社区构建](https://github.com/harmony-contrib/ohos-qemu/releases/tag/v20261213) 中的 `x86_64_virt` 手机版 TAR 或 TAR.GZ。整包解压约 5.2 GB，另需空间存放写入和休眠数据。建议先试 2 核、2048 MiB 和 720 × 1280。只导入包中的某个 IMG 会缺少启动所需的其他卷。
+
+**装好的 Ubuntu** 可以直接导入独立 IMG 或 QCOW2。Layer 在同一 ext 根卷中找到 Ubuntu 版本信息、GDM 配置和匹配的 x86-64 内核、initrd 后，会显示「Ubuntu Desktop · 硬盘」。默认 2048 MiB、800 × 600，自动模式最多分配 2 核。支持 GLES 3.0 时预选 3D 实验。改动保存在虚拟机的差分盘，原镜像保持只读。3D 会话切到后台后可以返回，进程被系统回收时需要重新启动。
 
 ### 怎样选核心数
 

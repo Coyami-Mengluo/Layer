@@ -79,9 +79,7 @@ struct Session {
             int index=vm.touchIndex();
             u16 posted=u16(index-pressIndex);
             bool recycled=pressIndex>=0 && index>=0 && posted>=4 && posted<=64;
-            bool release=recycled ? ticks>=second/40 || dt>=0.145 || now()-progressTime>=0.045 ||
-                                    (dt>=0.045 && ticks>=second*9/1000)
-                                  : ticks>=second/25 || (dt>=0.055 && !extend);
+            bool release=(recycled && ticks>=second/40) || ticks>=second/25 || (dt>=0.055 && !extend);
             if(release){
                 vm.contact(x,y,false);
                 pressed=false;

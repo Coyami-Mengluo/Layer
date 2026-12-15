@@ -345,6 +345,12 @@ def fixtures(tmp):
     (tmp / "disk.qcow2").write_bytes(qcow2(linux_disk(kernel)))
     (tmp / "mbr.img").write_bytes(linux_disk(kernel, "mbr", False))
     (tmp / "ext.img").write_bytes(linux_disk(kernel, None))
+    for name, release in (
+        ("desktop", b"DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=22.04\n"),
+        ("other", b"DISTRIB_ID=UbuntuDerivative\n"),
+        ("oversized", b"DISTRIB_ID=Ubuntu\n" + bytes(4096)),
+    ):
+        (tmp / (name + ".qcow2")).write_bytes(qcow2(linux_disk(kernel, None, desktop_release=release)))
     invalid = {
         **harmony_fixture(tmp),
         "empty": b"",
