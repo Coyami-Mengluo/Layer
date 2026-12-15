@@ -123,6 +123,13 @@ static void graphics(const Bytes& bytes){
     ensure(!frame.empty(),"empty scene");
     p.submit(1,frame);gl.Finish();
     static unsigned checks=0,binds=0,status=0,textures=0,pointers=0;
+    static unsigned programs=0,units=0,fbos=0;
+    static auto program=gl.UseProgram;
+    static auto unit=gl.ActiveTexture;
+    static auto fbo=gl.BindFramebuffer;
+    gl.UseProgram=[](Id b){++programs;program(b);};
+    gl.ActiveTexture=[](Id b){++units;unit(b);};
+    gl.BindFramebuffer=[](Id t,Id b){++fbos;fbo(t,b);};
     static auto error=gl.GetError;
     static auto bind=gl.BindBuffer;
     static auto fb=gl.CheckFramebufferStatus;
@@ -138,6 +145,7 @@ static void graphics(const Bytes& bytes){
     ensure(p.stats.draws==101,"unexpected draw count");
     std::printf("100 warm indexed frames: checks=%u binds=%u fbStatus=%u textures=%u vertexAttrib=%u draws=100\n",
                 checks,binds,status,textures,pointers);
+    std::printf("programs=%u units=%u framebufferBinds=%u\n",programs,units,fbos);
     Bytes img(640*480*4);
     p.scan(1,img,0,0,640,480);
     u64 hash=14695981039346656037ULL;
@@ -149,9 +157,31 @@ static void graphics(const Bytes& bytes){
     auto& ctx=p.contexts.at(1);
     p.blit(ctx,copy,true);
     checks=binds=status=textures=pointers=0;
+    fbos=0;
     for(int n=0;n<100;++n)p.blit(ctx,copy,true);
     gl.Finish();
     std::printf("100 warm blits: checks=%u fbStatus=%u textures=%u\n",checks,status,textures);
+    auto before=p.stats.readbackBytes;
+    Bytes dst(img.size());
+    p.scan(9,dst,0,0,640,480);
+    std::printf("framebufferBinds=%u patchReadback=%llu\n",fbos,
+                (unsigned long long)(p.stats.readbackBytes-before));
+    for(unsigned y=0;y<480;++y)for(unsigned x=0;x<640;++x){
+        auto at=(y*640+x)*4;
+        for(unsigned ch=0;ch<4;++ch)
+            ensure(dst[at+ch]==(x<32 && y<24?img[at+ch]:0),"patch scanout");
+    }
+    std::array<double,9> times{};
+    for(auto& t:times){
+        auto start=std::chrono::steady_clock::now();
+        for(int i=0;i<30;++i){
+            p.blit(ctx,copy,true);
+            p.scan(9,dst,0,0,640,480);
+        }
+        t=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/30;
+    }
+    std::sort(times.begin(),times.end());
+    std::printf("32x24 blit + 640x480 scan median=%.1f us (%.1f-%.1f)\n",times[4],times.front(),times.back());
 }
 
 int main(){

@@ -30,6 +30,17 @@ struct ImageData {
     u32 target=0, format=0, flags=0, bpp=0;
     bool changed=false;
     u32 rendered=0; // GPU-dirty mip levels
+    // Half-open bounds. Only pixels written by GLES can be stale in pixels.
+    struct Rect {
+        u32 x=0,y=0,right=0,bottom=0;
+        bool empty() const {return x>=right || y>=bottom;}
+        bool contains(Rect r) const {
+            return x<=r.x && y<=r.y && right>=r.right && bottom>=r.bottom;
+        }
+    };
+    struct Damage {Rect pending,downloaded;};
+    std::array<Damage,13> damage{};
+    void renderedArea(unsigned level,Rect rect);
     std::vector<Level> levels;
     Bytes pixels;
     bool color()const;
@@ -108,6 +119,10 @@ struct Pipeline {
     // These describe the private EGL context, not a guest batch. A buffer
     // binding and the buffer captured by a vertex pointer are distinct.
     Id attachedColor=0,attachedDepth=0,readColor=0;
+    bool drawBound=false,readBound=false;
+    Id activeProgram=0;
+    unsigned activeUnit=16;
+    std::array<Id,16> boundTextures{};
     u32 drawLevel=0,readLevel=0;
     std::optional<Id> arrayBinding=0,indexBinding=0;
     struct AttributeBinding {
@@ -143,7 +158,10 @@ struct Pipeline {
     ImageData& find(u32 id);
     ImageData& access(const Context& ctx,u32 id);
     void inlineWrite(ImageData&,const Upload&,std::span<const u8> src);
-    void texture(ImageData&);
+    void bindImage(unsigned unit,Id texture);
+    void texture(ImageData&,unsigned unit=15);
+    void useProgram(Id program);
+    void deleteProgram(Id program);
     void storage(ImageData&);
     void bind(Id target,Id object);
     void bindBuffer(ImageData& data,Id target);

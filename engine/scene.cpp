@@ -147,10 +147,12 @@ bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
         if(!gl.extent(width,height))return;
         p.storage(image);
         gl.BindFramebuffer(0x8ca9,0);
+        p.drawBound=false;
         p.attachRead(image.texture,0);
         gl.Disable(0x0c11);
         gl.BlitFramebuffer(x,y,x+w,y+h,0,0,width,height,0x4000,0x2600);
-        sent=gl.GetError()==0 && gl.swap();
+        p.check("direct presentation");
+        sent=gl.swap();
     }) && sent;
 }
 bool Scene::submit(u32 id,std::span<const u8> packet){

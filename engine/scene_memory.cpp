@@ -27,6 +27,22 @@ size_t rowStride(const Upload& r,size_t width){
 
 bool ImageData::color()const{return target && (format==1 || format==2 || format==67 || format==134);}
 bool ImageData::depth()const{return target && (format==16 || format==19 || format==21);}
+void ImageData::renderedArea(unsigned level,Rect rect){
+    const auto& l=levels[level];
+    rect.right=std::min(rect.right,l.w);
+    rect.bottom=std::min(rect.bottom,l.h);
+    if(rect.empty())return;
+    auto& d=damage[level];
+    const u32 bit=1u<<level;
+    if(!(rendered&bit))d.pending=rect;
+    else if(!d.pending.empty()){
+        auto& a=d.pending;
+        a={std::min(a.x,rect.x),std::min(a.y,rect.y),
+           std::max(a.right,rect.right),std::max(a.bottom,rect.bottom)};
+    }
+    d.downloaded={};
+    rendered|=bit;
+}
 void ImageData::dirty(size_t offset,size_t length){
     if(!length)return;
     if(!target){
@@ -73,6 +89,10 @@ void Pipeline::check(View step){
     if(code){
         // Never reuse speculative GL state after a failed group of calls.
         attachedColor=readColor=0;
+        drawBound=readBound=false;
+        activeProgram=0;
+        activeUnit=boundTextures.size();
+        boundTextures.fill(0);
         arrayBinding.reset();indexBinding.reset();
         attributes.fill({});
         throw Error(std::string(step)+" GL "+std::to_string(code));
@@ -126,6 +146,7 @@ void Pipeline::freeStorage(ImageData& image){
     if(image.texture){
         if(image.texture==attachedColor || image.texture==attachedDepth)attachedColor=0;
         if(image.texture==readColor)readColor=0;
+        for(auto& bound:boundTextures)if(bound==image.texture)bound=0;
         gl.DeleteTextures(1,&image.texture);
     }
     if(image.buffer){
@@ -283,8 +304,7 @@ void Pipeline::edited(ImageData& image,const Upload& r){
         data=scratch.data();
         strided=false;
     }
-    gl.ActiveTexture(0x84cf);
-    gl.BindTexture(texture2d,image.texture);
+    bindImage(15,image.texture);
     constexpr Id unpackRowLength=0x0cf2;
     if(strided)gl.PixelStorei(unpackRowLength,int(w));
     gl.TexSubImage2D(texture2d,r.level,r.x,r.y,r.width,r.height,
@@ -294,6 +314,7 @@ void Pipeline::edited(ImageData& image,const Upload& r){
     pendingGpu=true;
     stats.textureBytes+=bytes*r.height;
     stats.subImageBytes+=bytes*r.height;
+    image.damage[r.level].downloaded={};
     if(r.width==w && r.height==h)image.rendered&=~(1u<<r.level);
 }
 
@@ -301,14 +322,28 @@ void Pipeline::edited(ImageData& image,const Upload& r){
 // a texture unit. Only allocate/upload here on first use or replacement.
 void Pipeline::storage(ImageData& image){
     if(image.texture && !image.changed)return;
-    gl.ActiveTexture(0x84cf);
     texture(image);
 }
 
-void Pipeline::texture(ImageData& image){
+void Pipeline::useProgram(Id program){
+    if(activeProgram!=program || trace)gl.UseProgram(program);
+    activeProgram=program;
+}
+void Pipeline::deleteProgram(Id program){
+    if(activeProgram==program)activeProgram=0;
+    gl.DeleteProgram(program);
+}
+void Pipeline::bindImage(unsigned unit,Id name){
+    ensure(unit<boundTextures.size() && name,"texture binding");
+    if(activeUnit!=unit || trace)gl.ActiveTexture(0x84c0+unit);
+    activeUnit=unit;
+    if(boundTextures[unit]!=name || trace)gl.BindTexture(texture2d,name);
+    boundTextures[unit]=name;
+}
+void Pipeline::texture(ImageData& image,unsigned unit){
     ensure(image.target!=0,"expected texture");
     if(!image.texture)gl.GenTextures(1,&image.texture);
-    gl.BindTexture(texture2d,image.texture);
+    bindImage(unit,image.texture);
     if(!image.changed)return;
     gl.TexParameteri(texture2d,0x2800,0x2600);
     gl.TexParameteri(texture2d,0x2801,0x2600);
@@ -346,19 +381,31 @@ void Pipeline::download(ImageData& image,const Upload& r){
     if(!(image.rendered&bit))return;
     ensure(image.color() && image.texture,"unreadable attachment");
     auto [w,h,offset]=image.levels[r.level];
+    auto& d=image.damage[r.level];
+    // An unknown damage extent (e.g. an external render) means the full mip.
+    auto area=d.pending.empty()?ImageData::Rect{0,0,w,h}:d.pending;
+    ImageData::Rect crop{std::max(r.x,area.x),std::max(r.y,area.y),
+                         std::min(r.x+r.width,area.right),std::min(r.y+r.height,area.bottom)};
+    if(crop.empty() || d.downloaded.contains(crop))return;
     attachRead(image.texture,r.level);
-    size_t bytes=size_t(r.width)*4;
-    auto* to=image.pixels.data()+offset+(size_t(r.y)*w+r.x)*4;
-    bool contiguous=image.format==67 && (w==r.width || r.height==1);
-    if(!contiguous)scratch.resize(bytes*r.height);
-    gl.ReadPixels(r.x,r.y,r.width,r.height,rgba,byte,contiguous?to:scratch.data());
+    u32 width=crop.right-crop.x,height=crop.bottom-crop.y;
+    size_t bytes=size_t(width)*4;
+    auto* to=image.pixels.data()+offset+(size_t(crop.y)*w+crop.x)*4;
+    bool direct=image.format==67;
+    bool strided=direct && width!=w && height>1;
+    constexpr Id packRowLength=0x0d02;
+    if(!direct)scratch.resize(bytes*height);
+    if(strided)gl.PixelStorei(packRowLength,int(w));
+    gl.ReadPixels(crop.x,crop.y,width,height,rgba,byte,direct?to:scratch.data());
+    if(strided)gl.PixelStorei(packRowLength,0);
     check("read pixels");
-    if(!contiguous)
-        for(unsigned y=0;y<r.height;++y)
-            swizzle(to+y*image.rowBytes(r.level),scratch.data()+y*bytes,r.width,image.format);
-    if(r.width==w && r.height==h)image.rendered&=~bit;
+    if(!direct)
+        for(unsigned y=0;y<height;++y)
+            swizzle(to+y*image.rowBytes(r.level),scratch.data()+y*bytes,width,image.format);
+    if(crop.contains(area))image.rendered&=~bit;
+    d.downloaded=crop;
     ++stats.readbacks;
-    stats.readbackBytes+=bytes*r.height;
+    stats.readbackBytes+=bytes*height;
 }
 
 void Pipeline::scan(u32 id,Bytes& output,u32 x,u32 y,u32 w,u32 h){

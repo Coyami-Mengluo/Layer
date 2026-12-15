@@ -26,7 +26,7 @@ Object& Batch::lookup(unsigned type,u32 id){
 }
 
 void Pipeline::discard(Batch& b){
-    for(auto& [_,program]:b.programs)gl.DeleteProgram(program.id);
+    for(auto& [_,program]:b.programs)deleteProgram(program.id);
     for(auto& [key,obj]:b.objects){
         if(obj.native)gl.DeleteShader(obj.native);
         if((key>>32)==4)--shaderCount;
@@ -40,7 +40,7 @@ void Pipeline::remove(Batch& b,u32 type,u32 id){
     if(type==4){
         for(auto i=b.programs.begin();i!=b.programs.end();){
             if((i->first>>32)==id || u32(i->first)==id){
-                gl.DeleteProgram(i->second.id);
+                deleteProgram(i->second.id);
                 i=b.programs.erase(i);
                 --programCount;
             }else ++i;

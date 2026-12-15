@@ -105,6 +105,29 @@ inline void checkGraphicsCaches(Pipeline& p){
         bool patch=i>=64 || (i/16<2 && i%16<8);
         ensure(dst.pixels[i]==(patch?0x90:0x23),"blit/readback attachment level");
     }
+    // Move a patch into the middle of a strided RGBA target.
+    copy[2]=1;copy[3]=2;
+    p.blit(ctx,copy,true);
+    auto readBefore=p.stats.readbackBytes;
+    p.download(dst,{0,0,0,4,2,1,0,0,0,0});
+    ensure(p.stats.readbackBytes==readBefore && dst.rendered==1,"unrelated crop read back pixels");
+    p.download(dst,{1,2,0,1,2,1,0,0,0,0});
+    p.download(dst,{1,3,0,1,1,1,0,0,0,0});
+    ensure(p.stats.readbackBytes==readBefore+8 && dst.rendered==1,"repeated crop");
+    copy[6]=0;
+    p.blit(ctx,copy,true);
+    p.download(dst,{1,2,0,1,2,1,0,0,0,0});
+    ensure(p.stats.readbackBytes==readBefore+16 && dst.pixels[36]==0x23,"stale readback");
+    copy[6]=1;
+    p.blit(ctx,copy,true);
+    p.download(dst,{0,0,0,4,4,1,0,0,0,0});
+    ensure(p.stats.readbackBytes==readBefore+32 && !dst.rendered && dst.pixels[36]==0x90 &&
+           dst.pixels[56]==0x90 && dst.pixels[48]==0x23 && dst.pixels[60]==0x23,"cropped blit");
+    dst.renderedArea(0,{3,3,9,9});
+    dst.renderedArea(0,{2,2,3,3});
+    dst.renderedArea(0,{6,6,9,9});
+    p.download(dst,{0,0,0,4,4,1,0,0,0,0});
+    ensure(p.stats.readbackBytes==readBefore+48 && !dst.rendered,"clipped damage union");
     p.release(1);p.release(2);
     ensure(!p.attachedColor && !p.readColor,"stale texture attachment");
 
@@ -182,6 +205,8 @@ inline void checkGraphicsTransfers(){
     auto& gl=p.gl;
     auto attach=[&](ImageData& image,int level){
         gl.BindFramebuffer(0x8d40,p.frame);
+        p.readBound=false;
+        p.attachedColor=0;
         gl.FramebufferTexture2D(0x8d40,0x8ce0,0x0de1,image.texture,level);
         ensure(gl.CheckFramebufferStatus(0x8d40)==0x8cd5,"test framebuffer");
     };
