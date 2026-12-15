@@ -71,7 +71,8 @@ python -B tests/android_bench.py --base bed9259 --candidate HEAD --serial SERIAL
 ```
 
 - `--build-only` 仅编译，不连接设备。`--base`、`--candidate` 接受本地提交散列或 `HEAD`，不读取未提交的引擎改动。测试框架和校验负载相同。
-- 不指定 ISO 时只测 1/2/4/8 个虚拟 CPU，检查每组校验值。提供上述原版镜像时先核对 SHA-256，再测到来宾 shell 的启动时间。默认是 `rdinit=/bin/sh` 快启，`--full` 另测 Live 登录。它们都不是 GNOME 桌面。
+- 默认不指定 ISO 时只测 1/2/4/8 个虚拟 CPU，检查每组校验值。提供上述原版镜像时先核对 SHA-256，再测到来宾 shell 的启动时间。默认是 `rdinit=/bin/sh` 快启，`--full` 另测 Live 登录。它们都不是 GNOME 桌面。
+- 只想快速复测手机 CPU、ARM64 解释器、图形和磁盘时，执行 `python -B tests/android_bench.py --serial SERIAL --base bed9259 --candidate HEAD --order abba --probes`。无需镜像或应用安装；需要手机支持 EGL/GLES。CPU 分组包括从核休眠的合成负载，不代表所有核心同时运行。ARM 缺页只计异常交付，不包含内核处理。图形探针核对各轮 100 次热绘制后的像素摘要，排队成本只测空请求，不是帧率。磁盘只使用合成介质，每轮重新复制、核对 SHA-256 并创建独立差分。`--probes` 也可与两个 ISO 选项一起使用。
 - 结果、测试程序摘要和各轮原始输出留在 `build/phone-时间戳/`。每次在手机新建独立随机目录，结束时只清理本次写入的文件。不绑定核心、不改调度策略；电池温度达到 40°C 时不再开始下一项。可用 `--adb`、`--port` 指定已有的 ADB 工具和服务器。
 - 测试包 `dev.layer.vm.perfa` 与 `dev.layer.vm.perftuned` 可用 `tests/android_frames.py --variant phone-base` 和 `--variant phone-tuned` 分开采集，其他参数同上。`--ready` 仅报告缓冲就绪时间，**不是屏幕实际显示帧率**，不能弥补缺失的呈现时间戳。
 

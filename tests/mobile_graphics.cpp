@@ -1,4 +1,5 @@
-// Host-only probe. Run in the checkout root on Linux with EGL/GLES 3:
+// On an authorized ARM64 phone: tests/android_bench.py --serial SERIAL --probes
+// Or run in the checkout root on Linux with EGL/GLES 3:
 //   c++ -std=c++20 -O2 -pthread -Iengine engine/{gles,gpu,gpu_pci,shader,scene,scene_draw,scene_memory,scene_commands}.cpp tests/mobile_graphics.cpp -ldl -o build/gfx-probe
 //   python3 -Bc 'from guest.tiles import scene; import sys; sys.stdout.buffer.write(scene())' | EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 build/gfx-probe
 // The unchanged probe also builds against the 0.8.2 engine. Compare like
