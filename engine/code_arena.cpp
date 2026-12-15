@@ -8,21 +8,33 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace layer {
-bool CodeArena::protect(unsigned offset,bool write) {
+bool CodeArena::protect(unsigned offset,unsigned length,bool write) {
 #ifdef _WIN32
     DWORD old;
-    return VirtualProtect(memory+offset,unit,write?PAGE_READWRITE:PAGE_EXECUTE_READ,&old)!=0;
+    return VirtualProtect(memory+offset,length,write?PAGE_READWRITE:PAGE_EXECUTE_READ,&old)!=0;
 #else
-    return mprotect(memory+offset,unit,PROT_READ|(write?PROT_WRITE:PROT_EXEC))==0;
+    return mprotect(memory+offset,length,PROT_READ|(write?PROT_WRITE:PROT_EXEC))==0;
 #endif
 }
 
 u64 CodeArena::publish(const u8* bytes,unsigned length){
     if(!length || length>unit || closed>UINT64_MAX-2*unit)return UINT64_MAX;
     if(!memory){
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        auto page=info.dwPageSize;
+#else
+        auto page=sysconf(_SC_PAGESIZE);
+#endif
+        // If a mapping cannot be protected in independently aligned units,
+        // leave execution to the interpreter.
+        if(page<=0 || u64(page)>unit || unit%page)return UINT64_MAX;
+        granularity=unsigned(page);
 #ifdef _WIN32
         memory=static_cast<u8*>(VirtualAlloc(nullptr,size,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
         if(!memory)return UINT64_MAX;
@@ -32,10 +44,17 @@ u64 CodeArena::publish(const u8* bytes,unsigned length){
         memory=static_cast<u8*>(base);
 #endif
     }
-    if(next+length>closed+unit && !seal())return UINT64_MAX;
-    if(next==closed && closed>=size){
+    // Never split the source bytes and native entry across retirement
+    // units. A hot entry can force sealing a mostly empty unit; retain the
+    // unused host pages within it for subsequent, independent entries.
+    const u64 end=(closed|u64(unit-1))+1;
+    if(next+length>end){
+        if(!seal())return UINT64_MAX;
+        next=closed=end;
+    }
+    if(next==closed && !(closed&(unit-1)) && closed>=size){
         oldest=closed-size+unit;
-        if(!protect(index(closed),true))return UINT64_MAX;
+        if(!protect(index(closed),unit,true))return UINT64_MAX;
     }
     auto start=next;
     std::memcpy(memory+index(start),bytes,length);
@@ -45,7 +64,8 @@ u64 CodeArena::publish(const u8* bytes,unsigned length){
 
 bool CodeArena::seal(){
     if(next==closed)return true;
-    if(!protect(index(closed),false))return false;
+    const u64 end=(next+granularity-1)&~u64(granularity-1);
+    if(!protect(index(closed),unsigned(end-closed),false))return false;
     auto* dst=memory+index(closed);
     unsigned length=unsigned(next-closed);
 #ifdef _WIN32
@@ -53,8 +73,7 @@ bool CodeArena::seal(){
 #else
     __builtin___clear_cache(reinterpret_cast<char*>(dst),reinterpret_cast<char*>(dst+length));
 #endif
-    closed+=unit;
-    next=closed;
+    next=closed=end;
     return true;
 }
 

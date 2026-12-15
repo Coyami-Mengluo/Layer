@@ -901,6 +901,27 @@ struct TranslationTest {
         check(g.decode(36) && (arm(g,init,2)&65535)==0x902 && le64(file+AX*8)==7,
               "guard lost jump displacement or register prefix");
     }
+    void arenaPages(){
+        // Metadata and bytes only: no synthetic test bytes are executed.
+        CodeArena arena;
+        std::array<u8,16384> sample{};
+        auto first=arena.publish(sample.data(),80);
+        check(first!=UINT64_MAX && !arena.ready(first) && arena.seal() && arena.ready(first),
+              "JIT first seal");
+        u64 last=first;
+        const unsigned lengths[]={71,3973,4097,15377,16384,4096,121,8112};
+        for(unsigned i=0;i<4096 && !arena.expired(first);++i){
+            auto n=lengths[i%std::size(lengths)];
+            sample[0]=u8(i);sample[n-1]=u8(~i);
+            auto at=arena.publish(sample.data(),n);
+            check(at!=UINT64_MAX && at>last && (at&16383)+n<=16384 &&
+                  !arena.ready(at) && arena.seal() && arena.ready(at) && arena.ready(at+n-1) &&
+                  !std::memcmp(arena.entry(at),sample.data(),n),"JIT seal or re-entry");
+            last=at;
+        }
+        check(arena.expired(first) && !arena.ready(first) && arena.ready(last),
+              "JIT unit did not retire on wrap");
+    }
     void pageChain(){
         auto machine=std::make_unique<Machine>(4);
         machine->translateBlocks=true;
@@ -1015,6 +1036,7 @@ struct TranslationTest {
         nativeLoops();
         loop();
         forwardJumps();
+        arenaPages();
         pageChain();
         orderedValidation();
         m2->translateBlocks=true;

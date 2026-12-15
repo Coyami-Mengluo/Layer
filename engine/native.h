@@ -49,10 +49,12 @@ class CodeArena {
     static constexpr unsigned size=16u<<20,unit=16384;
     u8* memory=nullptr;
     // Monotonic offsets distinguish old machine code from a newer block
-    // using the same physical slot. Only the page being reused is retired.
+    // using the same physical slot. A 16 KiB unit is recycled as a
+    // whole, but may be sealed progressively on smaller host pages.
     u64 next=0,closed=0,oldest=0;
+    unsigned granularity=unit;
     static unsigned index(u64 at){return unsigned(at)&(size-1);}
-    bool protect(unsigned offset,bool write);
+    bool protect(unsigned offset,unsigned length,bool write);
   public:
     CodeArena()=default;
     CodeArena(const CodeArena&)=delete;
