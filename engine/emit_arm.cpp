@@ -844,13 +844,19 @@ struct A64 {
             op(p.nodes[i],i);
         }
         spill();
+        unsigned cc=0;
+        if(p.condition && p.condition<17){
+            cc=condition(p.nodes[p.count-1],producer);
+            cset(u,cc);
+            // BFI W13,W8,#15,#1: explicitly replace, never rely on the
+            // state of a reserved guest flag. Neither op modifies NZCV.
+            emit(0x33110000|(u<<5)|status);
+        }
         if(repeat){
             // Keep the arithmetic status in W13. The loop overwrites host
             // NZCV, never the guest flags. Reload live-ins at the next head.
-            if(p.condition!=17){
-                unsigned cc=condition(p.nodes[p.count-1],producer);
+            if(p.condition!=17)
                 emit(0x54000000|(5u<<5)|(cc^1)); // B.!cc finish
-            }
             emit(0x71000000|(p.count<<10)|(credit<<5)|credit); // SUBS
             emit(0x54000003|(3u<<5)); // B.LO finish
             emit(0x11000400|(repeats<<5)|repeats);

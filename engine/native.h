@@ -86,8 +86,8 @@ class BlockCache {
     // or host branch destinations are ever exposed to the guest.
     struct Chain {
         struct Link {u16 offset;const Entry* entry;};
-        std::array<Link,16> links;
-        unsigned valid=0;
+        std::array<Link,64> links;
+        u64 valid=0;
     };
     const Entry* lookup(LongCpu&,unsigned budget,Chain*);
     unsigned execute(LongCpu&,unsigned budget,Chain*);

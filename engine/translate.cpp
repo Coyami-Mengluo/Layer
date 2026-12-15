@@ -339,15 +339,16 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
     const Entry* found=nullptr;
     if(chain){
         const unsigned offset=c.ip&4095;
-        const unsigned pos=(offset^(offset>>4)^(offset>>8))&15;
+        // Fold the complete page offset onto one 64-bit validity mask.
+        const unsigned pos=(offset^(offset>>6))&63;
         auto& link=chain->links[pos];
-        if((chain->valid&(1u<<pos)) && link.offset==offset){
+        if((chain->valid&(1ULL<<pos)) && link.offset==offset){
             found=link.entry;
             if(found->count>budget)return 0;
             ++stats.linked;
         }else if((found=lookup(c,budget,chain))){
             link={u16(offset),found};
-            chain->valid|=1u<<pos;
+            chain->valid|=1ULL<<pos;
         }
     }else found=lookup(c,budget,nullptr);
     if(!found)return 0;
@@ -385,8 +386,13 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
         }
         if(branch || done!=e.count || condition!=18){
             c.ip+=u8(result>>8);
-            if(!branch && done==e.count && condition && (condition==17 || c.test(condition-1)))
-                c.ip+=i64(e.jump);
+            if(!branch && done==e.count && condition){
+#if defined(__aarch64__)
+                if(condition==17 || (result&Translator::a64Jump))c.ip+=i64(e.jump);
+#else
+                if(condition==17 || c.test(condition-1))c.ip+=i64(e.jump);
+#endif
+            }
         }
         c.entering=branch || done==e.count;
         if(c.ip!=start || !c.entering || budget-total<e.count)break;

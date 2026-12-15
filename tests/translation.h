@@ -635,8 +635,11 @@ struct TranslationTest {
                 Registers initial{};
                 initial.flags=(mask&1?CF:0)|(mask&2?ZF:0)|(mask&4?SF:0)|
                               (mask&8?OF:0)|(mask&16?PF:0)|(mask&32?AF:0)|2;
+                if(mask&32)initial.flags|=1u<<15; // reserved, not a branch hint
                 reference.flags=initial.flags;
                 auto r=arm(p,initial,0,false,7);
+                check(bool(r&Translator::a64Jump)==reference.test(cc),
+                      "A64 terminal condition marker");
                 check((r&127)==2 && ((r>>16)&mathFlags)==(initial.flags&mathFlags) &&
                       (sim.x[0]>>32)==(reference.test(cc)?3u:0u),"native Jcc budget or flags");
             }

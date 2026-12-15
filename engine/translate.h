@@ -4,7 +4,7 @@
 namespace layer {
 // The decoder and both native backends agree on this small straight-line IR.
 // A generated entry returns the retired count in bits 0:7, the byte length
-// in 8:15 and the arithmetic flags in 16:31. A64 may return the number of
+// in 8:15 and the arithmetic flags in 16:27. A64 may return the number of
 // additional, fully retired self-edges in 32:63. The caller supplies an
 // instruction budget after accounting for the first block.
 class Translator {
@@ -47,6 +47,9 @@ class Translator {
     // A taken forward branch can leave a trace early. Its count uses bit
     // 7 to distinguish a completed branch from a memory guard side exit.
     static constexpr unsigned taken=128;
+    // Only meaningful on a completed terminal Jcc. Generated A64 code
+    // resolves the condition while the host NZCV can still be live.
+    static constexpr u32 a64Jump=1u<<31;
     struct Plan {
         std::array<Node,limit> nodes{};
         std::array<u8,maxBytes+16> source{};
