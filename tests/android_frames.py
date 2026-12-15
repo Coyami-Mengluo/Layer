@@ -4,6 +4,7 @@ import argparse
 import csv
 import math
 import re
+import shlex
 import statistics
 import subprocess
 import time
@@ -70,6 +71,12 @@ def describe(times, *, ready_times=False):
             f"{sum(dt>25 for dt in intervals)} over 25 ms")
 
 
+def sustained(frames, elapsed):
+    # A single stale stamp from before the display woke up must not inflate
+    # the active span. Use only the samples collected during this run.
+    return len(frames)>1 and .9*elapsed*1e9 <= max(frames)-min(frames) <= 1.1*elapsed*1e9
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb",default="adb")
@@ -93,7 +100,9 @@ def main():
         return parse(sf("--latency '"+layer+"'"), ready_times=args.ready)
 
     pattern = surface_pattern(args.variant)
-    surfaces = list(surface_names(sf("--list"), pattern))
+    # Filter at source: no unrelated package names in the capture.
+    package = shlex.quote(PACKAGES[args.variant] + "/")
+    surfaces = list(surface_names(sf("--list | grep -F " + package + " || true"), pattern))
     latest,layer=max(((max(sample(s),default=0),s) for s in surfaces),default=(0,None))
     if not latest:
         raise SystemExit(f"No {PACKAGES[args.variant]} SurfaceView times. Keep the animation visible and screen on.")
@@ -116,9 +125,9 @@ def main():
             writer.writerows(frames[t] for t in sorted(frames))
     if len(frames)<2:
         raise SystemExit("No continuous animation")
+    if not sustained(frames, elapsed):
+        raise SystemExit("Insufficient active time or stale display timestamps")
     print(describe(frames, ready_times=args.ready))
-    if previous-first<.9*elapsed*1e9:
-        raise SystemExit("Insufficient active time for a sustained measurement")
 
 
 if __name__=="__main__":

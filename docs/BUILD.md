@@ -62,6 +62,19 @@ python -B tests/android_frames.py --serial SERIAL --seconds 32 --csv build/frame
 
 CPU 时间、来宾绘制次数与屏幕呈现帧数分别统计。此演示的帧率不能预测 Ubuntu 或其他桌面的性能。
 
+### 在授权 Android ARM64 手机上对比两个本地提交
+
+这组测试和下方主机端的 `tests/check.py` 独立。仅在显式指定 `--serial` 后使用 ADB；电脑交叉编译并收集数据，**实际 CPU、存储与来宾执行都在手机上**。不需要安装 APK，也不会使用正式 Layer 的私有目录或用户虚拟机。测试需要 Android NDK r29、Python、Git 以及能通过 USB 调试执行 shell 程序的设备。部分设备策略禁止执行临时目录中的本机程序，此时停止，不改变系统设置。
+
+```sh
+python -B tests/android_bench.py --base bed9259 --candidate HEAD --serial SERIAL --order abba --x86_64 alpine-virt-3.24.4-x86_64.iso --aarch64 alpine-virt-3.24.4-aarch64.iso
+```
+
+- `--build-only` 仅编译，不连接设备。`--base`、`--candidate` 接受本地提交散列或 `HEAD`，不读取未提交的引擎改动。测试框架和校验负载相同。
+- 不指定 ISO 时只测 1/2/4/8 个虚拟 CPU，检查每组校验值。提供上述原版镜像时先核对 SHA-256，再测到来宾 shell 的启动时间。默认是 `rdinit=/bin/sh` 快启，`--full` 另测 Live 登录。它们都不是 GNOME 桌面。
+- 结果、测试程序摘要和各轮原始输出留在 `build/phone-时间戳/`。每次在手机新建独立随机目录，结束时只清理本次写入的文件。不绑定核心、不改调度策略；电池温度达到 40°C 时不再开始下一项。可用 `--adb`、`--port` 指定已有的 ADB 工具和服务器。
+- 测试包 `dev.layer.vm.perfa` 与 `dev.layer.vm.perftuned` 可用 `tests/android_frames.py --variant phone-base` 和 `--variant phone-tuned` 分开采集，其他参数同上。`--ready` 仅报告缓冲就绪时间，**不是屏幕实际显示帧率**，不能弥补缺失的呈现时间戳。
+
 ### 使用真实镜像
 
 自行从下表取得镜像并核对摘要，测试脚本不会下载系统、安装驱动或访问手机。以下选项可以单独使用。`--full` 对 Alpine 和 Ubuntu Minimal 执行完整启动，检查是否到达登录提示。省略时检查终端输出。

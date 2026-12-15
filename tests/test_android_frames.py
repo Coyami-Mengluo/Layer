@@ -1,6 +1,6 @@
 """Offline checks for package selection and Android presentation timestamps."""
 import unittest
-from android_frames import PACKAGES, describe, parse, surface_pattern, surface_names
+from android_frames import PACKAGES, describe, parse, surface_pattern, surface_names, sustained
 
 
 class FrameTest(unittest.TestCase):
@@ -33,6 +33,12 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(sorted(ready), [15, 10000015, 20000015])
         self.assertIn("100.00 buffers/s (ready only, NOT display FPS)",
                       describe(ready, ready_times=True))
+
+    def test_sustained_span_excludes_stale_data(self):
+        self.assertTrue(sustained([1000, 16_666_667, 31_980_000_000], 32))
+        self.assertFalse(sustained([12, 32_000_000_000_000], 32))
+        self.assertFalse(sustained([31_900_000_000, 32_000_000_000], 32))
+        self.assertFalse(sustained([1], 32))
 
     def test_deduplicate_and_reject_pending(self):
         frames = parse(["16666666", "1 0 3", "0 9223372036854775807 0", "bad 1 2", "1 10 9",
