@@ -1,6 +1,6 @@
 """Offline integration check for self-contained boot.img and Android-x86 paired media.
 
-Only the exact published ISO bytes below are accepted. Images are never downloaded
+Only the exact published ISOs and AOSP kernels below are accepted. Images are never downloaded
 or altered: the test generates fresh containers in a temporary working directory.
 """
 import argparse
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from check import BUILD, EXE, digest, guest_test
+from check import BUILD, EXE, build, digest, guest_test
 from formats import android_boot, install_iso
 
 # SHA-256 and byte extents (kernel, initramfs) of exact Alpine 3.24.4 virt releases.
@@ -90,7 +90,7 @@ def alpine(path, tmp, runner, arch, aosp=None):
         raise RuntimeError("Source Alpine ISO changed")
 
 
-def android(path, tmp, runner):
+def android(path, tmp, runner, touch=False):
     if digest(path) != ANDROID:
         raise ValueError("Expected Android-x86_64 9.0-r2")
     with path.open("rb") as src:
@@ -109,6 +109,13 @@ def android(path, tmp, runner):
     if not any(row.endswith(b"|4|2|android|-1|1|/boot.img") for row in rows):
         raise RuntimeError("Android-x86 boot.img entry missing")
     guest_test(runner, layout, "android9", False, tmp)
+    if touch:
+        probe = tmp / ("android-touch" + EXE)
+        build("tests/android_touch.cpp", probe)
+        original = digest(layout)
+        subprocess.run([probe, layout], check=True, timeout=220)
+        if digest(layout) != original:
+            raise RuntimeError("Read-only guest media changed during input test")
     if digest(path) != ANDROID:
         raise RuntimeError("Source Android ISO changed")
 
@@ -119,9 +126,12 @@ if __name__ == "__main__":
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine-arm64", type=Path)
     parser.add_argument("--android9", type=Path)
+    parser.add_argument("--touch", action="store_true", help="Also verify the Android guest's getevent stream")
     parser.add_argument("--aosp-x64", type=Path, help="Additional AOSP 6.6 x86_64 kernel probe")
     parser.add_argument("--aosp-arm64", type=Path, help="Additional AOSP 6.6 ARM64 kernel probe")
     args = parser.parse_args()
+    if args.touch and not args.android9:
+        parser.error("--touch requires --android9")
     if not any(vars(args).values()):
         parser.error("Provide an Alpine and/or Android-x86 image")
     if (args.aosp_x64 and not args.alpine64) or (args.aosp_arm64 and not args.alpine_arm64):
@@ -137,4 +147,4 @@ if __name__ == "__main__":
             if path:
                 alpine(path, tmp, runner, arch, aosp)
         if args.android9:
-            android(args.android9, tmp, runner)
+            android(args.android9, tmp, runner, args.touch)

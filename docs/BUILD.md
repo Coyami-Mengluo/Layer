@@ -123,9 +123,11 @@ ISO 9660 根目录没有普通 Linux 内核时，还可用以下**虚拟机测�
 ```powershell
 python -B tests/check.py --runner-only
 python -B tests/boot_media.py --alpine32 alpine-virt-3.24.4-x86.iso --alpine64 alpine-virt-3.24.4-x86_64.iso --alpine-arm64 alpine-virt-3.24.4-aarch64.iso
-python -B tests/boot_media.py --android9 android-x86_64-9.0-r2.iso
+python -B tests/boot_media.py --android9 android-x86_64-9.0-r2.iso --touch
 python -B tests/efi_probe.py --alpine64 alpine-virt-3.24.4-x86_64.iso
 ```
+
+`--touch` 需要宿主 C++ 编译器。仅在 Android-x86 调试终端加载来宾镜像自带的 `virtio_input`，查找直接触屏的实际 event 编号，再从 `getevent` 核对按下、两轴坐标、同步、松开、同步共六项。没有主机鼠标事件、ADB 或物理手机操作；这不是触摸延迟或手机端帧率测试。
 
 可选：在上述 Alpine 用例中添加同架构的 [AOSP 模拟器内核](https://android.googlesource.com/platform/prebuilts/qemu-kernel/+/3ae16d4c8fd9be345caf1d88281578d10e721892/)。脚本仅接受固定 SHA-256，加载的用户空间仍是 Alpine 测试内存盘，用 `uname -a` 和回显检查内核与串口双向通信。这不等于启动了 Android 15 的框架、图形界面或厂商 ROM。
 
