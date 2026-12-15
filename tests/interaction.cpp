@@ -41,7 +41,7 @@ struct Session {
     bool pressed = false;
     int x = 0, y = 0;
     u64 down = 0;
-    double downTime = 0;
+    double downTime = 0, hostHold = -1, guestHold = -1;
     std::string serial;
     int login = 0;
     unsigned misses = 0;
@@ -67,9 +67,16 @@ struct Session {
            || vm.steps>220000*million || now()>5400)
             throw std::runtime_error("Guest stopped or exceeded test budget");
         // Use the same short-tap bounds as GuestInput on Android.
-        if(pressed && (vm.ticks-down>=second/25 || now()-downTime>=0.055)) {
-            vm.contact(x,y,false);
-            pressed=false;
+        if(pressed){
+            auto ticks=vm.ticks-down;
+            double dt=now()-downTime;
+            bool extend=ticks>=second/1000 && ticks<second/40 && dt<0.220;
+            if(ticks>=second/25 || (dt>=0.055 && !extend)){
+                vm.contact(x,y,false);
+                pressed=false;
+                hostHold=dt*1000;
+                guestHold=double(ticks)*1000/second;
+            }
         }
         if(vm.steps>=progress) {
             std::cerr<<"progress steps="<<vm.steps<<" time="<<now()<<" frames="<<vm.gpu().frameCount()
@@ -117,6 +124,7 @@ struct Session {
         auto begin=now();
         down=vm.ticks;
         downTime=begin;
+        hostHold=guestHold=-1;
         vm.contact(x=a,y=b,true);
         pressed=true;
         while(vm.ticks-down<second*15 && vm.steps-steps<6000*million) {
@@ -124,13 +132,15 @@ struct Session {
             if(!vm.display.dirty() || !changed(view())) continue;
             double elapsed=now()-begin;
             std::cout<<name<<" n="<<index<<" ms="<<elapsed*1000<<" steps="<<vm.steps-steps
-                     <<" frames="<<vm.gpu().frameCount()-frames<<std::endl;
+                     <<" frames="<<vm.gpu().frameCount()-frames<<" hold_ms="<<hostHold
+                     <<" guest_hold_ms="<<guestHold<<std::endl;
             if(index==1) snapshot(name);
             settle(second*2/5,0,0);
             return true;
         }
         std::cerr<<"MISS action="<<name<<" n="<<index<<" ms="<<(now()-begin)*1000
-                 <<" steps="<<vm.steps-steps<<" frames="<<vm.gpu().frameCount()-frames<<"\n";
+                 <<" steps="<<vm.steps-steps<<" frames="<<vm.gpu().frameCount()-frames
+                 <<" hold_ms="<<hostHold<<" guest_hold_ms="<<guestHold<<"\n";
         if(!misses++)snapshot("timeout");
         return false;
     }

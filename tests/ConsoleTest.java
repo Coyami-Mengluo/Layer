@@ -419,6 +419,23 @@ public final class ConsoleTest {
         require(stream.poll(0, 100) == press && stream.poll(1, 154) == GuestInput.EMPTY
                         && stream.poll(1, 155) == up, "stalled guest release deadline");
         stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(1000, 100) == press && stream.poll(220000, 155) == GuestInput.EMPTY
+                        && stream.poll(478272, 198) == up, "slow desktop guest sees 25 ms");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 200) == press && stream.poll(200000, 419) == GuestInput.EMPTY
+                        && stream.poll(201000, 420) == up, "slow guest release bounded");
+        stream.offer(press);
+        stream.offer(up);
+        stream.offer(30);
+        require(stream.poll(0, 100) == press && stream.poll(200000, 155) == up
+                        && stream.poll(200000, 155) == 30, "a queued key cancels the extension");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 100) == press && stream.poll(200000, 155) == GuestInput.EMPTY
+                        && stream.poll() == up, "save drains a deferred release");
+        stream.offer(press);
         stream.offer(press | 15);
         stream.offer(up | 15);
         require(stream.poll(100, 200) == press && stream.poll(100, 200) == (press | 15)

@@ -9,6 +9,18 @@ final class GuestInput {
     private volatile int count;
     private boolean delivered, tap;
     private long pressTicks, pressMs;
+    private static final long SECOND = 19_090_912L;
+
+    // Slow desktop guests may see only a few virtual milliseconds in a
+    // 55 ms host slice. Give an isolated tap a chance to span an input
+    // cycle. Never extend a queue of keys, a second tap or a stalled VM.
+    private static boolean hold(long ticks, long ms, boolean queued) {
+        if (ticks >= SECOND / 25)
+            return false;
+        if (ms < 55)
+            return true;
+        return !queued && ms < 220 && ticks >= SECOND / 1000 && ticks < SECOND / 40;
+    }
 
     int remainingCapacity() {
         return events.length - count;
@@ -65,8 +77,8 @@ final class GuestInput {
                     pressTicks = ticks;
                     pressMs = ms;
                 } else {
-                    if (tap && ticks >= pressTicks && ticks - pressTicks < 19_090_912L / 25
-                            && ms >= pressMs && ms - pressMs < 55 && (value & Touch.RELATIVE) == 0)
+                    if (tap && ticks >= pressTicks && ms >= pressMs && (value & Touch.RELATIVE) == 0
+                            && hold(ticks - pressTicks, ms - pressMs, count > 1))
                         return EMPTY;
                     tap = false;
                 }
