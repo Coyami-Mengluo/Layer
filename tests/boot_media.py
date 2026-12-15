@@ -23,6 +23,43 @@ ALPINE = {
 ANDROID = "f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e"
 
 
+# AOSP platform/prebuilts/qemu-kernel @ 3ae16d4c8fd9be345caf1d88281578d10e721892
+AOSP = {
+    "x86_64": "3f366c20522314f8ccbef89210eabec3491d18997799882e1f0d4d8134e8b937",
+    "aarch64": "b950027375a82427604eba65f41de7188737e444b01cb625c61056ffd14cf427",
+}
+
+
+def android_kernel(path, arch, ramdisk, tmp, runner):
+    """Use the matching Alpine shell only as an ABI probe, not Android userspace."""
+    if digest(path) != AOSP[arch]:
+        raise ValueError(f"Expected AOSP Android 15 kernel 6.6.66 for {arch}")
+    kernel = path.read_bytes()
+    if arch == "aarch64":
+        image = tmp / "android15-arm64.iso"
+        image.write_bytes(install_iso({
+            "boot.img": android_boot(kernel, b""),
+            "init_boot.img": android_boot(b"", ramdisk),
+        }))
+        console = b"ttyAMA0 at MMIO"
+    else:
+        image = tmp / "android15-x86_64.img"
+        image.write_bytes(android_boot(kernel, ramdisk))
+        console = b"ttyS0 at I/O 0x3f8"
+    result = subprocess.run(
+        [runner, image, "--ram", "768", "--cmd", "rdinit=/bin/sh", "--steps", "3500000000",
+         "--upon", "~ #", "--keys", "/bin/busybox uname -a\r/bin/busybox echo Layer'AOSP'OK\r",
+         "--expect", "LayerAOSPOK"],
+        capture_output=True, timeout=300)
+    uname = next((line for line in result.stdout.splitlines() if line.startswith(b"Linux (none)")), b"")
+    if (result.returncode or b"6.6.66-android15-" not in uname or arch.encode() not in uname or
+            console not in result.stdout or b"LayerAOSPOK" not in result.stdout):
+        raise RuntimeError(f"{image.name}: {result.stderr[-480:]!r} {result.stdout[-480:]!r}")
+    if digest(path) != AOSP[arch]:
+        raise RuntimeError("Source Android kernel changed")
+    print("AOSP kernel + Alpine test ramdisk: serial input and output OK.", uname.decode())
+
+
 def member(src, start, size):
     src.seek(start)
     payload = src.read(size)
@@ -31,7 +68,7 @@ def member(src, start, size):
     return payload
 
 
-def alpine(path, tmp, runner, arch):
+def alpine(path, tmp, runner, arch, aosp=None):
     sha, k, rd, version = ALPINE[arch]
     if digest(path) != sha:
         raise ValueError(f"Expected Alpine 3.24.4 virt {arch}")
@@ -47,6 +84,8 @@ def alpine(path, tmp, runner, arch):
             "init_boot.img": android_boot(b"", ramdisk),
         }))
         guest_test(runner, pair, arch, False, tmp)
+    if aosp:
+        android_kernel(aosp, arch, ramdisk, tmp, runner)
     if digest(path) != sha:
         raise RuntimeError("Source Alpine ISO changed")
 
@@ -80,16 +119,22 @@ if __name__ == "__main__":
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine-arm64", type=Path)
     parser.add_argument("--android9", type=Path)
+    parser.add_argument("--aosp-x64", type=Path, help="Additional AOSP 6.6 x86_64 kernel probe")
+    parser.add_argument("--aosp-arm64", type=Path, help="Additional AOSP 6.6 ARM64 kernel probe")
     args = parser.parse_args()
     if not any(vars(args).values()):
         parser.error("Provide an Alpine and/or Android-x86 image")
+    if (args.aosp_x64 and not args.alpine64) or (args.aosp_arm64 and not args.alpine_arm64):
+        parser.error("Each AOSP kernel needs an Alpine test ramdisk of the same architecture")
     runner = BUILD / ("layer-run" + EXE)
     if not runner.exists():
         parser.error("Run python -B tests/check.py --runner-only first")
     with tempfile.TemporaryDirectory(dir=BUILD) as scratch:
         tmp = Path(scratch)
-        for path, arch in ((args.alpine64, "x86_64"), (args.alpine_arm64, "aarch64"), (args.alpine32, "i686")):
+        for path, arch, aosp in ((args.alpine64, "x86_64", args.aosp_x64),
+                                 (args.alpine_arm64, "aarch64", args.aosp_arm64),
+                                 (args.alpine32, "i686", None)):
             if path:
-                alpine(path, tmp, runner, arch)
+                alpine(path, tmp, runner, arch, aosp)
         if args.android9:
             android(args.android9, tmp, runner)

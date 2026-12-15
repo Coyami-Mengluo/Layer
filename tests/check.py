@@ -275,6 +275,15 @@ def fixtures(tmp):
     for version, page, payload in [(0, 2048, kernel), (1, 8192, kernel), (3, 4096, arm), (4, 4096, kernel)]:
         (tmp / f"boot-v{version}.img").write_bytes(android_boot(payload, b"rd123", version, page))
     (tmp / "boot-kernel-gz.img").write_bytes(android_boot(compressed_arm, b"rd123"))
+    for name, pos, version in (
+        ("gki", 0x300, b"6.6.66-android15-8-test ignore_this=1"),
+        ("not-gki", 0x300, b"6.6.66-test (build-android15)"),
+        ("bad-version", 0x480, b"6.6.66-android15-8-test"),
+    ):
+        sample = bytearray(kernel)
+        struct.pack_into("<H", sample, 0x20E, pos - 0x200)
+        sample[pos:pos + len(version)] = version
+        (tmp / (name + ".img")).write_bytes(android_boot(sample, b"rd123"))
     (tmp / "boot-prefix.img").write_bytes(android_boot(kernel * 4, b"rd123")[:16384])
     pair = {"boot.img": android_boot(kernel, b"rd123"), "ramdisk.img": b"init", "system.sfs": b"hsqs" + bytes(92)}
     (tmp / "android-boot.iso").write_bytes(install_iso(pair))

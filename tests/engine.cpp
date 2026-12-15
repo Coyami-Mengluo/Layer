@@ -1339,6 +1339,20 @@ void checkBootMenu() {
                         : vm.halted && vm.serial == "LAYER64 OK",
                 "boot.img must execute guest code on the selected CPU");
     }
+    auto bootLine = [](const char* file, const std::string& args) {
+        Image img(file);
+        Disk disk(img);
+        Machine vm(64);
+        vm.boot(img, disk, inspect(img), nullptr, false, args);
+        return std::string(reinterpret_cast<const char*>(vm.ram.data() + 0x20000));
+    };
+    auto gki = bootLine("gki.img", "rdinit=/bin/sh");
+    require(gki.find("8250.nr_uarts=1 ") != std::string::npos &&
+                    gki.find("ignore_this") == std::string::npos && gki.ends_with("rdinit=/bin/sh") &&
+                    bootLine("gki.img", "8250.nr_uarts=0").find("8250.nr_uarts=1") == std::string::npos &&
+                    bootLine("not-gki.img", "").find("nr_uarts") == std::string::npos &&
+                    bootLine("bad-version.img", "").find("nr_uarts") == std::string::npos,
+            "x86-64 GKI gets a serial console unless explicitly overridden");
     Image combo("android-boot.iso"), normal("android-normal.iso");
     Image missing("android-missing.iso"), mismatch("android-mismatch.iso");
     auto selected = inspect(combo);
