@@ -1347,6 +1347,63 @@ void checkBootMenu() {
     bad([&] { cd.select(Boot::I386, "cd-1"); }, "BIOS is not a kernel");
     Image badCatalog("bad-catalog.iso");
     require(scan(badCatalog).entries.size() == 2, "malformed BIOS fallback leaves Linux entries");
+    for (auto path : {"boot-v0.img", "boot-v1.img", "boot-v3.img", "boot-v4.img", "boot-kernel-gz.img"}) {
+        Image img(path);
+        Disk disk(img);
+        auto b = inspect(img);
+        require(b.kind == Boot::Kernel && b.format == "boot.img" && !b.androidX86 &&
+                    b.id.starts_with("android-boot-v") && b.defaultArgs(false).empty() &&
+                    scan(img).description().find("|android-boot|-1|1|") != std::string::npos &&
+                    packageIssue(path).empty() && b.initrd.bytes == 5 &&
+                    img.read(b.initrd.start, b.initrd.bytes) == Bytes({'r', 'd', '1', '2', '3'}),
+                "boot.img routes the inner kernel and its own aligned ramdisk");
+        Machine vm(64);
+        vm.boot(img, disk, b);
+        if (b.arm64)
+            vm.type("exit\r");
+        vm.run(50000);
+        require(b.arm64 ? vm.stopped && vm.error.empty() && vm.serial.find("EL1  /  64 MiB") != std::string::npos
+                        : vm.halted && vm.serial == "LAYER64 OK",
+                "boot.img must execute guest code on the selected CPU");
+    }
+    auto bootLine = [](const char* file, const std::string& args) {
+        Image img(file);
+        Disk disk(img);
+        Machine vm(64);
+        vm.boot(img, disk, inspect(img), nullptr, false, args);
+        return std::string(reinterpret_cast<const char*>(vm.ram.data() + 0x20000));
+    };
+    auto gki = bootLine("gki.img", "rdinit=/bin/sh");
+    require(gki.find("8250.nr_uarts=1 ") != std::string::npos &&
+                    gki.find("ignore_this") == std::string::npos && gki.ends_with("rdinit=/bin/sh") &&
+                    bootLine("gki.img", "8250.nr_uarts=0").find("8250.nr_uarts=1") == std::string::npos &&
+                    bootLine("not-gki.img", "").find("nr_uarts") == std::string::npos &&
+                    bootLine("bad-version.img", "").find("nr_uarts") == std::string::npos,
+            "x86-64 GKI gets a serial console unless explicitly overridden");
+    Image combo("android-boot.iso"), normal("android-normal.iso");
+    Image missing("android-missing.iso"), mismatch("android-mismatch.iso");
+    auto selected = inspect(combo);
+    require(selected.format == "ISO" && selected.androidX86 && selected.longKernel &&
+                    selected.title == "/boot.img" && selected.initrd.bytes == 5 &&
+                    combo.read(selected.initrd.start, 5) == Bytes({'r', 'd', '1', '2', '3'}) &&
+                    selected.defaultArgs(false).find("DEBUG=1") != std::string::npos &&
+                    inspect(normal).title == "/kernel" && inspect(normal).initrd.bytes == 3 &&
+                    !inspect(missing).bootable() && !inspect(mismatch).bootable(),
+            "Android-x86 boot.img fallback requires a matching architecture and system media");
+    Image split("split-boot.iso"), splitAndroid("split-android.iso");
+    auto pair = inspect(split);
+    require(pair.arm64 && pair.androidBoot && !pair.androidX86 && pair.initrd.bytes == 5 &&
+                    split.read(pair.initrd.start, 5) == Bytes({'r', 'd', '1', '2', '3'}) &&
+                    inspect(splitAndroid).androidX86 && inspect(splitAndroid).initrd.bytes == 5,
+            "boot v4 + init_boot v4 route the matching kernel and generic ramdisk");
+    for (auto path : {"split-mixed.iso", "split-wrong.iso", "split-vendor.iso", "split-empty.iso",
+                      "split-cut.iso", "split-signed.iso", "split-android-x86.iso"}) {
+        Image badPair(path);
+        require(!inspect(badPair).bootable(), "unsupported or malformed split Android media");
+    }
+    Image prefix("boot-prefix.img");
+    require(packageIssue("boot-prefix.img").empty() && !inspect(prefix).bootable(),
+            "defer size validation during import, reject truncated boot.img on full scan");
     Image udf("udf.iso");
     require(!inspect(udf).bootable() && packageIssue(udf).find("Windows") != std::string::npos &&
                     packageIssue("udf.iso") == packageIssue(udf) && packageIssue("other-udf.iso").empty(),
@@ -1415,6 +1472,26 @@ void checkDual() {
         require(!b.bootable(), "incompatible media rejected");
         return b.detail;
     };
+    for (std::string file : {"linux.efi", "linux-no-rd.efi", "linux-arm.efi"}) {
+        Image img(file);
+        auto b = inspect(img);
+        const bool noRd = file == "linux-no-rd.efi";
+        require(b.format == "UKI" && b.kind == Boot::Kernel && b.longKernel &&
+                        b.arm64 == (file == "linux-arm.efi") &&
+                        b.defaultArgs(false).empty() && b.initrd.bytes == (noRd ? 0u : 5u) &&
+                        (noRd || img.read(b.initrd.start, 5) == Bytes({'r', 'd', '1', '2', '3'})) &&
+                        scan(img).description().find("|uki|-1|") != std::string::npos,
+                "unsigned UKI maps exact raw Linux and initrd extents");
+        Disk disk(img);
+        Machine vm(64);
+        vm.boot(img, disk, b);
+        if (b.arm64)
+            vm.type("exit\r");
+        vm.run(50000);
+        require(b.arm64 ? vm.stopped && vm.error.empty() && vm.serial.find("EL1  /  64 MiB") != std::string::npos
+                        : vm.halted && vm.serial == "LAYER64 OK",
+                "UKI executes inner kernel, not the PE entry point");
+    }
     auto win = reason("win.iso");
     require(win.find("Windows") != std::string::npos && win.find("x86-64") != std::string::npos,
             "Windows boot media");

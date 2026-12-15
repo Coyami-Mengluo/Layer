@@ -17,7 +17,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from formats import compressed, eltorito, install_iso, linux_disk, pe_header, qcow2
+from formats import android_boot, compressed, eltorito, install_iso, linux_disk, pe_header, qcow2, uki
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"guest"))
@@ -81,6 +81,15 @@ def direct_kernel(temp, tool, bits, fixture=None):
         "-o",
         payload,
     )
+    binary = payload.read_bytes()
+    if fixture == "3D":
+        from tiles import scene
+
+        binary += scene()
+    write_direct(temp, label, bits, binary)
+
+
+def write_direct(temp, label, bits, binary):
     data = bytearray(8192)
     data[0x1F1] = 1
     data[510:512] = b"\x55\xaa"
@@ -91,11 +100,6 @@ def direct_kernel(temp, tool, bits, fixture=None):
     data[0x211] = 1
     data[0x236] = int(bits == 64)
     begin = 1024 + (512 if bits == 64 else 0)
-    binary = payload.read_bytes()
-    if fixture == "3D":
-        from tiles import scene
-
-        binary += scene()
     data[begin : begin + len(binary)] = binary
     (temp / f"direct{label}.bin").write_bytes(data)
 
@@ -268,6 +272,37 @@ def fixtures(tmp):
     direct_kernel(tmp,tool,64,"3D")
     kernel = (tmp / "direct64.bin").read_bytes()
     boot_fixtures(tmp, cd, kernel)
+    for version, page, payload in [(0, 2048, kernel), (1, 8192, kernel), (3, 4096, arm), (4, 4096, kernel)]:
+        (tmp / f"boot-v{version}.img").write_bytes(android_boot(payload, b"rd123", version, page))
+    (tmp / "boot-kernel-gz.img").write_bytes(android_boot(compressed_arm, b"rd123"))
+    for name, pos, version in (
+        ("gki", 0x300, b"6.6.66-android15-8-test ignore_this=1"),
+        ("not-gki", 0x300, b"6.6.66-test (build-android15)"),
+        ("bad-version", 0x480, b"6.6.66-android15-8-test"),
+    ):
+        sample = bytearray(kernel)
+        struct.pack_into("<H", sample, 0x20E, pos - 0x200)
+        sample[pos:pos + len(version)] = version
+        (tmp / (name + ".img")).write_bytes(android_boot(sample, b"rd123"))
+    (tmp / "boot-prefix.img").write_bytes(android_boot(kernel * 4, b"rd123")[:16384])
+    pair = {"boot.img": android_boot(kernel, b"rd123"), "ramdisk.img": b"init", "system.sfs": b"hsqs" + bytes(92)}
+    (tmp / "android-boot.iso").write_bytes(install_iso(pair))
+    (tmp / "android-normal.iso").write_bytes(install_iso({**pair, "kernel": kernel, "initrd.img": b"old"}))
+    (tmp / "android-missing.iso").write_bytes(install_iso({"boot.img": pair["boot.img"]}))
+    (tmp / "android-mismatch.iso").write_bytes(install_iso({**pair, "boot.img": android_boot(arm, b"rd123")}))
+    split = {"boot.img": android_boot(arm, b""), "init_boot.img": android_boot(b"", b"rd123")}
+    for name, files in {
+        "split-boot": split,
+        "split-mixed": {**split, "boot.img": android_boot(arm, b"duplicate")},
+        "split-wrong": {**split, "init_boot.img": android_boot(b"", b"rd123", 3)},
+        "split-vendor": {**split, "vendor_boot.img": b"VNDRBOOT" + bytes(4088)},
+        "split-empty": {**split, "init_boot.img": android_boot(b"", b"")},
+        "split-cut": {**split, "init_boot.img": split["init_boot.img"][:-1]},
+        "split-signed": {**split, "init_boot.img": split["init_boot.img"] + b"AVBf"},
+        "split-android": {**pair, **split, "boot.img": android_boot(kernel, b"")},
+        "split-android-x86": {**pair, **split},
+    }.items():
+        (tmp / (name + ".iso")).write_bytes(install_iso(files))
     small = (tmp / "direct32.bin").read_bytes()
     files = {
         "VMLINUZ_32": small,
@@ -321,6 +356,55 @@ def fixtures(tmp):
         "archive": b"PK\x03\x04" + lab[4:],
         "truncated": v3[:513],
     }
+    (tmp / "linux.efi").write_bytes(uki(kernel, b"rd123"))
+    (tmp / "linux-arm.efi").write_bytes(uki(compressed_arm, b"rd123", 0xAA64))
+    (tmp / "linux-no-rd.efi").write_bytes(uki(kernel, b""))
+    invalid["uki-machine"] = uki(arm, b"rd123")
+    invalid["uki-cut"] = uki(kernel, b"rd123")[:-1]
+    invalid["uki-bad-linux"] = uki(bytes(8192), b"rd123")
+    opt = 128 + 24
+    sec = opt + 240
+    for tag, at, fmt, value in (
+        ("not-efi", opt + 68, "H", 3),
+        ("opt", opt, "H", 0x10B),
+        ("headers", opt + 60, "I", 64),
+        ("count", 128 + 6, "H", 0xffff),
+        ("cert", opt + 112 + 4 * 8, "I", 0x1000),
+        ("short", opt + 108, "I", 2),
+        ("offset", sec + 40 + 20, "I", 0xfffffffe),
+        ("too-large", sec + 40 + 8, "I", 0xffffffff),
+        ("dupe", sec + 80, "8s", b".linux"),
+        ("alias", sec + 80 + 20, "I", 1536),
+        ("extra", sec + 80, "8s", b".profile"),
+        ("board", sec + 80, "8s", b".dtb"),
+    ):
+        sample = uki(kernel, b"rd123")
+        struct.pack_into("<" + fmt, sample, at, value)
+        invalid["uki-" + tag] = sample
+    for tag, version, at, value in (
+        ("boot-page", 0, 36, 6000),
+        ("boot-stage", 0, 24, 13),
+        ("boot-dtbo", 1, 1632, 10),
+        ("boot-offset", 1, 1636, 4096),
+        ("boot-legacy-size", 1, 1644, 0),
+        ("boot-dtb", 1, 40, 2),
+        ("boot-reserved", 3, 24, 11),
+        ("boot-missing", 4, 8, 0),
+        ("boot-no-ramdisk", 4, 12, 0),
+        ("boot-oversize", 4, 8, 0xFFFFFFFF),
+        ("boot-oversize-rd", 4, 12, 0xFFFFFFFF),
+        ("boot-size", 4, 20, 1580),
+        ("boot-version", 4, 40, 5),
+        ("boot-signature", 4, 1580, 4096),
+    ):
+        blob = android_boot(kernel, b"rd123", version)
+        struct.pack_into("<I", blob, at, value)
+        invalid[tag] = blob
+    valid = android_boot(kernel, b"rd123")
+    invalid["boot-cut"] = valid[:-1]
+    invalid["boot-tail"] = valid + b"extra"
+    invalid["boot-not-linux"] = android_boot(bytes(8192), b"rd123")
+    invalid["boot-vendor"] = b"VNDRBOOT" + bytes(4088)
     for tag, offset, fmt, value in (
         ("old", 4, ">I", 1),
         ("backing", 8, ">Q", 120),

@@ -97,6 +97,8 @@ final class BootOptions {
                           : desktop() ? "Ubuntu Desktop"
                                    : live()                ? "Linux Live"
                                    : android()             ? "Android-x86"
+                                   : type.equals("android-boot") ? "Android Boot（仅内核与 ramdisk）"
+                                   : type.equals("uki")          ? "Linux UKI（内核直启）"
                                    : type.equals("debian") ? "Debian 安装器"
                                    : type.equals("alpine") ? "Alpine"
                                                            : "Linux")

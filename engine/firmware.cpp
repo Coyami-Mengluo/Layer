@@ -1,5 +1,6 @@
 #include "partition.h"
 #include "vm.h"
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 
@@ -620,6 +621,22 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
     else
         cmd += "acpi=off pci=conf1 ";
     cmd += "clocksource=tsc tsc=reliable no_timer_check random.trust_cpu=off ";
+    // Android x86-64 GKI builds may set CONFIG_SERIAL_8250_RUNTIME_UARTS=0.
+    // Without a runtime port, early printks appear but PID 1 only sees ttynull.
+    // Inspect the bounded release field, never copy image text into arguments.
+    const u32 version = 0x200u + le16(h.data() + 0x20e);
+    if (b.longKernel && version >= 0x220 && version < setup &&
+        extra.find("8250.nr_uarts=") == std::string::npos &&
+        extra.find("8250_core.nr_uarts=") == std::string::npos) {
+        Bytes value(std::min(96u, setup - version));
+        readRegion(image, b.linuxImage, version, value.data(), value.size());
+        auto end = std::find_if(value.begin(), value.end(), [](u8 c) { return c <= ' '; });
+        std::string release(value.begin(), end);
+        auto tag = release.find("-android");
+        if (tag != std::string::npos && tag > 0 && release.find_first_not_of("0123456789.") == tag &&
+            tag + 8 < release.size() && release[tag + 8] >= '0' && release[tag + 8] <= '9')
+            cmd += "8250.nr_uarts=1 ";
+    }
     if (display.active() && !b.openHarmony) {
         const char* output = b.alpine ? "console=tty1 " : "console=tty0 ";
         cmd = screenFirst ? cmd + output : output + cmd;
@@ -710,8 +727,9 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
             bootLinux(disk,b,base,nullptr);
             return;
         }
-        blocks.attach((b.format == "bzImage" || b.format == "Image") ? nullptr : &disk, destination,
-                      b.diskLinux() && disk.writable());
+        const bool direct = b.format == "bzImage" || b.format == "Image" ||
+                            b.format == "boot.img" || b.format == "UKI";
+        blocks.attach(direct ? nullptr : &disk, destination, b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
             Boot now = b;
             if (!findDiskLinux(disk, now))

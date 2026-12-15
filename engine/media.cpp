@@ -437,6 +437,38 @@ bool kernelImage(Image& img, Region r, Boot& b) {
     return true;
 }
 
+// AOSP boot v4 may separate its generic ramdisk into init_boot.img.
+// Never guess a ramdisk from filenames outside this exact two-part layout.
+bool bootImage(Image& img, Region file, Boot& b, const Record* init = nullptr) {
+    auto parse = [&](Region r, Boot& boot, AndroidPart part) {
+        return androidBootLayout(img.read(r.start, std::min(r.bytes, 2048u)), r.bytes, boot, part);
+    };
+    b.kind = Boot::Unsupported;
+    b.detail = parse(file, b, init ? AndroidPart::Kernel : AndroidPart::Complete);
+    if (!b.detail.empty())
+        return false;
+    b.linuxImage.start += file.start;
+    if (init) {
+        Boot rd;
+        b.detail = parse(init->data, rd, AndroidPart::Init);
+        if (!b.detail.empty())
+            return false;
+        b.initrd = {init->data.start + rd.initrd.start, rd.initrd.bytes};
+        b.id += "-split";
+        b.title = "/boot.img + /init_boot.img";
+    } else
+        b.initrd.start += file.start;
+    if (!kernelImage(img, b.linuxImage, b)) {
+        b.detail = "Android boot.img 内核不兼容，需要 bzImage 或 ARM64 Image / Image.gz";
+        return false;
+    }
+    if (b.kind != Boot::Kernel)
+        return false;
+    b.androidBoot = true;
+    b.detail = "Android Boot · " + b.detail + "（仅内核与 ramdisk）";
+    return true;
+}
+
 // Match the installer layout and the kernel's version string. Do not
 // interpret command lines or arbitrary text from any boot loader config.
 bool debianSetup(Image& img, const Record& file, const std::vector<Record>& entries) {
@@ -609,6 +641,33 @@ void findLinux(Image& img, Region root, const std::vector<Record>& entries, cons
         if (menu.entries.size() == BootMenu::maxKernels)
             break;
     }
+    // Explicit virtual-device layouts only, never a phone firmware bundle.
+    // Keep the original ISO as /dev/vda for the Android-x86 guest.
+    if (menu.entries.empty()) {
+        const auto* file = findEntry(entries, "boot.img");
+        const auto* init = findEntry(entries, "init_boot.img");
+        const auto* squash = findEntry(entries, "system.sfs");
+        const auto* ext = findEntry(entries, "system.img");
+        const bool pair = init && entries.size() == 2;
+        const bool android = file && entries.size() == (init ? 4u : 3u) &&
+                             findEntry(entries, "ramdisk.img") &&
+                             ((squash && squash->data.bytes >= 96 &&
+                               le32(img.read(squash->data.start, 4).data()) == 0x73717368) ||
+                              (ext && ext->data.bytes >= 2048 &&
+                               le16(img.read(ext->data.start + 1080, 2).data()) == 0xef53));
+        Boot candidate = b;
+        if (file && (pair || android) && bootImage(img, file->data, candidate, init) &&
+            (!android || !candidate.arm64)) {
+            if (android) {
+                candidate.id = "iso-android-" + std::to_string(file->data.start);
+                if (!init)
+                    candidate.title = "/boot.img";
+                candidate.detail = candidate.longKernel ? "Android-x86 · x86-64" : "Android-x86 · x86";
+                candidate.androidX86 = true;
+            }
+            menu.entries.push_back(std::move(candidate));
+        }
+    }
     // Keep the historical architecture preference. Within an architecture
     // prefer an identified kernel/initrd pair, then preserve directory order.
     auto rank = [](const Boot& boot) {
@@ -643,6 +702,67 @@ const char* peName(unsigned machine) {
         default:
             return "";
     }
+}
+
+// A UKI may carry a Linux boot-protocol image and an initrd inside a PE.
+// This is *not* a UEFI implementation: never execute its stub, commands or
+// add-ons. Leave signed, multi-profile and board-specific images to firmware.
+// https://uapi-group.org/specifications/specs/unified_kernel_image/
+void efiKernel(Image& img, u32 offset, unsigned machine, Boot& b) {
+    if ((machine != 0x8664 && machine != 0xaa64) || img.size() > 512u << 20 ||
+        u64(offset) + 264 > img.size())
+        return;
+    auto pe = img.read(offset, 264);
+    const auto* opt = pe.data() + 24;
+    if (le16(pe.data() + 20) != 240 || le16(opt) != 0x20b || le16(opt + 68) != 10)
+        return;
+    b.detail = std::string("UEFI 应用 · ") + peName(machine) + "，需要 UEFI 固件服务";
+    const u32 count = le16(pe.data() + 6), headers = le32(opt + 60);
+    const u32 dirs = le32(opt + 108);
+    if (count == 0 || count > 96 || headers > img.size() || u64(offset) + 264 + count * 40 > headers ||
+        dirs < 5 || dirs > 16 || le64(opt + 112 + 4 * 8))
+        return;
+    auto table = img.read(u64(offset) + 264, count * 40);
+    std::vector<Region> used;
+    Region kernel, rd;
+    for (u32 i = 0; i < count; i++) {
+        auto* row = table.data() + i * 40;
+        std::string name(reinterpret_cast<const char*>(row), 8);
+        while (!name.empty() && !name.back())
+            name.pop_back();
+        if (name == ".profile" || name == ".pcrsig" || name == ".pcrpkey" || name == ".dtb" ||
+            name == ".dtbauto" || name == ".ucode" || name == ".efifw" || name == ".hwids")
+            return;
+        const u32 length = le32(row + 8), raw = le32(row + 16), pos = le32(row + 20);
+        if (raw) {
+            if (pos < headers || u64(pos) + raw > img.size() ||
+                std::any_of(used.begin(), used.end(), [&](Region r) {
+                    return pos < r.start + r.bytes && r.start < u64(pos) + raw;
+                }))
+                return;
+            used.emplace_back(pos, raw);
+        }
+        if (name != ".linux" && name != ".initrd")
+            continue;
+        Region& part = name == ".linux" ? kernel : rd;
+        if (part.bytes || !length || length > raw || length > 256u << 20)
+            return;
+        part = {pos, length};
+    }
+    if (!kernel.bytes)
+        return;
+    Boot candidate = b;
+    if (!kernelImage(img, kernel, candidate) || candidate.kind != Boot::Kernel ||
+        !candidate.longKernel || candidate.arm64 != (machine == 0xaa64)) {
+        b.detail = "Linux UKI 的内核格式或架构不匹配";
+        return;
+    }
+    candidate.initrd = rd;
+    candidate.format = "UKI";
+    candidate.id = "uki";
+    candidate.title = rd.bytes ? ".linux + .initrd" : ".linux";
+    candidate.detail += " · UKI 内核直启（不执行 EFI 引导程序）";
+    b = std::move(candidate);
 }
 
 std::string efiArchitecture(Image& img, const std::vector<Record>& entries) {
@@ -787,6 +907,16 @@ Boot detect(Image& img, BootMenu& menu) {
     Boot b;
     b.bytes = img.size();
     b.format = img.qcow() ? "QCOW2" : "IMG";
+    auto h = img.read(0, 512);
+    if (same(h.data(), "ANDROID!")) {
+        b.format = "boot.img";
+        if (img.size() > UINT32_MAX) {
+            b.kind = Boot::Unsupported;
+            b.detail = "Android boot.img 超过大小限制";
+        } else
+            bootImage(img, {0, u32(img.size())}, b);
+        return b;
+    }
     if (auto issue = packageIssue(img); !issue.empty()) {
         b.kind = Boot::Unsupported;
         b.detail = issue;
@@ -799,7 +929,6 @@ Boot detect(Image& img, BootMenu& menu) {
         }
         return b;
     }
-    auto h = img.read(0, 512);
     if (!img.qcow() && same(h.data()+257,"ustar") && openHarmonyTar(img,b)) {
         if (!kernelImage(img,b.linuxImage,b) || b.kind!=Boot::Kernel || !b.longKernel || b.arm64)
             throw Error("OpenHarmony 缺少 x86-64 Linux 内核");
@@ -837,6 +966,7 @@ Boot detect(Image& img, BootMenu& menu) {
             b.kind = Boot::Unsupported;
             b.format = "PE";
             b.detail = std::string("PE · ") + peName(machine) + "，请选择启动镜像";
+            efiKernel(img, le32(h.data() + 0x3c), machine, b);
             return b;
         }
     }
@@ -937,6 +1067,8 @@ std::string BootMenu::description() const {
             if (ch < 32 || ch > 126 || ch == '|')
                 ch = '_';
         std::string type = e.androidX86                         ? "android"
+                           : e.androidBoot                      ? "android-boot"
+                           : e.format == "UKI"                  ? "uki"
                            : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
                            : e.ubuntuDesktop && e.diskLinux()   ? "ubuntu-installed"

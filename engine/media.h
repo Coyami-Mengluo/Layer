@@ -156,7 +156,7 @@ struct Boot {
 
     unsigned choices = 0, debianTargets = 0, androidTargets = 0;
     bool longKernel = false, alpine = false, debianInstaller = false, androidX86 = false;
-    bool arm64 = false, compressedArm = false;
+    bool arm64 = false, compressedArm = false, androidBoot = false;
     int rootPartition = -1;
     bool separateBoot = false, casper = false, ubuntuDesktop = false;
     bool openHarmony = false;
@@ -194,6 +194,10 @@ struct BootMenu {
 
 BootMenu scan(Image& img);
 bool openHarmonyTar(Image& img,Boot& boot);
+enum class AndroidPart { Complete, Kernel, Init };
+// A zero size means a partial Android import; do not let that establish bootability.
+std::string androidBootLayout(const Bytes& header, u64 size, Boot& boot,
+                              AndroidPart part = AndroidPart::Complete);
 Boot inspect(Image& img, unsigned target = Boot::Auto, const std::string& id = {});
 // Reports only positive identifications. A short prefix never establishes
 // that a complete image is bootable.

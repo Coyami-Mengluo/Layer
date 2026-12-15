@@ -52,6 +52,16 @@ public final class ConsoleTest {
         require(draft.id().equals("mbr") && draft.args().isEmpty(), "BIOS has no Linux arguments");
         draft.setManual(false);
         require(draft.item == first && draft.root == -1 && draft.id().isEmpty(), "restore automatic");
+        BootOptions.Item boot = new BootOptions(
+                "roots\nandroid-boot-v4|4|4|android-boot|-1|1|boot.img v4 / kernel + ramdisk").selected("",-1);
+        require(boot.linux() && !boot.android() && boot.system().startsWith("Android Boot")
+                        && boot.arch == BootOptions.ARM && boot.initrd && boot.parameters(-1, false).isEmpty()
+                        && boot.parameters(-1, true).equals(BootOptions.SHELL),
+                "boot.img is direct kernel boot, not Android-x86 installer mode");
+        BootOptions.Item uki = new BootOptions("roots\nuki|4|2|uki|-1|1|.linux + .initrd").selected("", -1);
+        require(uki.linux() && uki.initrd && !uki.android() && uki.system().startsWith("Linux UKI")
+                        && uki.parameters(-1, false).isEmpty(),
+                "UKI is a direct kernel boot, not UEFI");
         BootOptions live = new BootOptions("roots\niso-10-20|4|2|ubuntu-desktop|-1|1|/casper/vmlinuz");
         BootOptions.Item desktop = live.selected("", -1);
         CpuPlan large=new CpuPlan(8,8192,false);

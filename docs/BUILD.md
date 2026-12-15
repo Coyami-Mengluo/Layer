@@ -123,6 +123,39 @@ Debian 的 `current` 地址随版本更新，使用新版本时请核对官网�
 
 CirrOS 0.6.3 的 ARM64 样本在运行初始化脚本时报告过一次 `Segmentation fault`，随后继续启动。来宾包含 uClibc 1.0.41，指令记录显示应用访问线程本地存储时出现无效地址。上游[后来修过 ARM64 的线程本地存储重定位](https://lists.busybox.net/pipermail/buildroot/2025-September/786843.html)。目前未独立证明两者有相同根因。保留原镜像，测试只验证启动和磁盘复用。
 
+### 通用引导介质
+
+按 [AOSP boot image header](https://source.android.com/docs/core/architecture/bootloader/boot-image-header) 读取无签名、自含内核与 ramdisk 的 v0、v1、v3、v4 `boot.img`。支持 Layer 已能直接启动的 x86 bzImage 和 ARM64 Image / Image.gz。引导器只用虚拟板参数，不执行包内命令行、二级引导器或设备树。拒绝 v2、带签名或附加分区数据、依赖设备树的布局；不能代替厂商的启动链。无需也不应改动真机。
+
+ISO 9660 根目录没有普通 Linux 内核时，还可用以下**虚拟机测试布局**（不是 Android 标准 ISO 格式）：
+
+- 仅有 `boot.img`（v4 仅内核）和 `init_boot.img`（v4 仅 ramdisk），按 [AOSP 通用启动分区](https://source.android.com/docs/core/architecture/partitions/generic-boot)的分拆方式加载。两份文件的来源、内核和 ramdisk 必须由制作者配套。
+- `boot.img`（自含或上述两文件）另加 Android-x86 的 `ramdisk.img` 和 `system.sfs` 或 `system.img`，保持 ISO 在 `/dev/vda`。这不是手机固件导入器；`vendor_boot`、设备驱动和 Android 框架均不会自动补全。
+
+先构建桌面验证程序。以下脚本只接受上表指定的原版 ISO 摘要；所有参数均可单独选用。测试保持原始内容不变，在临时目录按字节切片重新封装；Android 用例额外需要约 1 GiB。测试用 Alpine 验证各架构的快速终端，ARM64 还验证 v4 分拆路径。Android-x86 验证的是调试终端、版本、VESA 和分辨率，不是 Android 13 或厂商桌面。
+
+```powershell
+python -B tests/check.py --runner-only
+python -B tests/boot_media.py --alpine32 alpine-virt-3.24.4-x86.iso --alpine64 alpine-virt-3.24.4-x86_64.iso --alpine-arm64 alpine-virt-3.24.4-aarch64.iso
+python -B tests/boot_media.py --android9 android-x86_64-9.0-r2.iso --touch
+python -B tests/efi_probe.py --alpine64 alpine-virt-3.24.4-x86_64.iso
+```
+
+`--touch` 需要宿主 C++ 编译器。仅在 Android-x86 调试终端加载来宾镜像自带的 `virtio_input`，查找直接触屏的实际 event 编号，再从 `getevent` 核对按下、两轴坐标、同步、松开、同步共六项。没有主机鼠标事件、ADB 或物理手机操作；这不是触摸延迟或手机端帧率测试。
+
+可选：在上述 Alpine 用例中添加同架构的 [AOSP 模拟器内核](https://android.googlesource.com/platform/prebuilts/qemu-kernel/+/3ae16d4c8fd9be345caf1d88281578d10e721892/)。脚本仅接受固定 SHA-256，加载的用户空间仍是 Alpine 测试内存盘，用 `uname -a` 和回显检查内核与串口双向通信。这不等于启动了 Android 15 的框架、图形界面或厂商 ROM。
+
+```powershell
+python -B tests/boot_media.py --alpine64 alpine-virt-3.24.4-x86_64.iso --aosp-x64 x86_64/6.6/kernel-6.6
+python -B tests/boot_media.py --alpine-arm64 alpine-virt-3.24.4-aarch64.iso --aosp-arm64 arm64/6.6/kernel-6.6-gz
+```
+
+[AOSP x86-64 GKI](https://android.googlesource.com/kernel/common/+/refs/heads/android15-6.6/arch/x86/configs/gki_defconfig) 的串口运行时数量默认为 0。Layer 在识别到 x86-64 内核版本中的 `-android<数字>` 标记时默认加 `8250.nr_uarts=1`，显式指定串口数量优先。否则可能看到早期启动日志，却无法与 shell 交互。
+
+单独运行 `tests/efi_probe.py` 时，脚本用 NDK 从仓库源码构建 x64 [PE32+ EFI 应用](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)，先核对应用和光盘在原生入口均被拒绝，再在专用测试来宾中加载同一份 PE。分别用解释器和 JIT 核对 x64 入口、[系统表](https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html) CRC、OutputString 串口输出和返回值，并拒绝普通控制台 EXE。测试来宾不提供完整 UEFI、ACPI、磁盘或运行时服务，不参与 APK 构建，也不表示 Windows 已能启动。
+
+**Linux UKI 直启** 与上述 EFI 探针是独立路径。Layer 可以从部分未签名的 [Unified Kernel Image](https://uapi-group.org/specifications/specs/unified_kernel_image/) 读取 `.linux` 和可选的 `.initrd`，只接受架构与内核一致的 x86-64 / ARM64 PE32+。不执行 PE 入口，不使用 `.cmdline`，需要时请在 Layer 手动填写参数。带证书、设备树、微码、测量签名或多启动配置的映像不支持此模式。上面的 `--alpine64` 会把原版 Alpine 内核和 initramfs 放入现场链接的 PE32+，验证 Linux 快速终端；不传则只执行基础 EFI 探针。
+
 ### 命令行调试
 
 ```sh

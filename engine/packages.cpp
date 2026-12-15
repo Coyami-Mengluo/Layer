@@ -51,8 +51,14 @@ template <class Source> std::string identify(Source& src, u64 size) {
     };
     auto head = read(0, 512);
     auto magic = view(head);
-    if (magic.starts_with("ANDROID!") || magic.starts_with("VNDRBOOT") || le32(head.data()) == 0xed26ff3a)
-        return "Android 分区镜像，需要完整虚拟机磁盘";
+    if (magic.starts_with("ANDROID!")) {
+        Boot probe;
+        return androidBootLayout(read(0, size_t(std::min<u64>(size, 2048))), 0, probe);
+    }
+    if (magic.starts_with("VNDRBOOT"))
+        return "Android vendor_boot 分区不含独立启动内核";
+    if (le32(head.data()) == 0xed26ff3a)
+        return "Android 稀疏分区镜像，需要完整虚拟机磁盘";
     if (magic.starts_with("CrAU") && (head[11] == 1 || head[11] == 2) &&
         std::all_of(head.begin() + 4, head.begin() + 11, [](u8 b) { return !b; }))
         return "Android OTA 更新数据，无法直接启动";
@@ -90,6 +96,55 @@ template <class Source> std::string identify(Source& src, u64 size) {
     return {};
 }
 } // namespace
+
+// Use Layer's virtual board, never a guest's
+// load addresses, device tree, bootloader, or embedded command line.
+// https://source.android.com/docs/core/architecture/bootloader/boot-image-header
+std::string androidBootLayout(const Bytes& h, u64 size, Boot& b, AndroidPart part) {
+    if (h.size() < 2048 || !view(h).starts_with("ANDROID!"))
+        return "Android boot.img 头部不完整";
+    const auto* p = h.data();
+    const u32 version = le32(p + 40);
+    if (version > 4)
+        return "Android boot.img 头版本不支持";
+    if (version == 2)
+        return "Android boot.img v2 需要设备专用 DTB，不支持直启";
+    const bool modern = version >= 3;
+    const u32 page = modern ? 4096 : le32(p + 36);
+    if (page < 2048 || page > 65536 || (page & (page - 1)))
+        return "Android boot.img 页大小无效";
+    if (modern) {
+        if (le32(p + 20) != (version == 3 ? 1580u : 1584u) ||
+            std::any_of(p + 24, p + 40, [](u8 v) { return v != 0; }))
+            return "Android boot.img 头部无效";
+        if (version == 4 && le32(p + 1580))
+            return "Android boot.img 含启动签名，不支持本虚拟板直启";
+    } else {
+        if (le32(p + 24))
+            return "Android boot.img 含二级引导程序，无法直接加载";
+        if (version == 1 && (le32(p + 1632) || le64(p + 1636) || le32(p + 1644) != 1648))
+            return "Android boot.img v1 头部无效或需要恢复设备树";
+    }
+    const u32 kernel = le32(p + 8), ramdisk = le32(p + (modern ? 12 : 16));
+    if (part == AndroidPart::Complete) {
+        if (version == 4 && bool(kernel) != bool(ramdisk))
+            return "Android v4 引导分区不完整，需要匹配的 boot.img 和 init_boot.img";
+        if (!kernel || !ramdisk)
+            return "Android 引导分区不完整，需要自含内核和 ramdisk 的 boot.img";
+    } else if (version != 4 || (part == AndroidPart::Kernel ? !kernel || ramdisk : kernel || !ramdisk))
+        return "Android v4 的 boot.img 与 init_boot.img 不配套";
+    if (kernel > 128u << 20 || ramdisk > 256u << 20)
+        return "Android boot.img 内核或 ramdisk 过大";
+    auto aligned = [page](u64 n) { return (n + page - 1) & ~(u64(page) - 1); };
+    const u64 rd = page + aligned(kernel);
+    if (size && size != rd + aligned(ramdisk))
+        return "Android boot.img 长度不符或含附加分区/签名数据";
+    b.linuxImage = {page, kernel};
+    b.initrd = {rd, ramdisk};
+    b.id = "android-boot-v" + std::to_string(version);
+    b.title = "boot.img v" + std::to_string(version) + " / kernel + ramdisk";
+    return {};
+}
 
 std::string packageIssue(const std::string& path) {
     File prefix(path);

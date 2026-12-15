@@ -551,7 +551,7 @@ public final class LibraryActivity extends Ui {
         caption(inner, "镜像支持");
         add(inner,
                 body("支持部分 Linux、Android-x86、OpenHarmony 虚拟设备包和 BIOS 启动盘。"
-                        + "暂不支持现代 Windows 和手机固件。"),
+                        + "通用 boot.img 仅加载内核与 ramdisk，不等于支持手机 ROM。暂不支持现代 Windows。"),
                 MATCH, WRAP);
         caption(inner, "关于");
         add(inner, label("Layer 0.8.3   ·   MIT", 16, 600, PAPER), MATCH, 32);
