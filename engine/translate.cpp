@@ -171,6 +171,16 @@ bool Translator::Plan::decode(unsigned available){
             node.branchMask=node.conditionMask();
             continue;
         }
+        // Trace across short, forward unconditional jumps. The skipped
+        // bytes remain part of the page-bounded source check but cannot
+        // fault, retire or alter the decoder state. Keep standalone jump
+        // stubs and concurrent dispatch at their original boundaries.
+        if(!shared && t.kind==Op::Jump && t.length==2 && count>1 &&
+           count<limit && t.value>0 && t.value<=32 &&
+           length+t.value+15<=available && length+t.value+12<=maxBytes){
+            length+=unsigned(t.value);
+            continue;
+        }
         if(t.kind==Op::Return || t.kind==Op::Indirect){
             condition=18;
             break;

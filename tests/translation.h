@@ -829,6 +829,34 @@ struct TranslationTest {
         }
         c.gate=nullptr;
     }
+    void forwardJumps(){
+        // Invalid instructions in the skipped regions must not execute.
+        const u8 bytes[]={0xff,0xc0,0xeb,4,0x0f,0x0b,0xcc,0xcc,0x83,0xc0,2,
+                          0xeb,3,0x0f,0x0b,0xcc,0xff,0xc9,0x75,0xec};
+        Translator::Plan p;
+        std::copy_n(bytes,sizeof(bytes),p.source.data());
+        check(p.decode(48) && p.count==6 && p.length==20 && p.jump==-20 &&
+              p.nodes[2].at==8 && p.nodes[4].at==16,"A64 short trace layout");
+        Registers init{};
+        init.q[AX]=2;init.q[CX]=4;
+        auto result=arm(p,init,0,false,18);
+        auto* file=m3->ram.data()+armFile;
+        check((result&65535)==(20u<<8|6) && (sim.x[0]>>32)==3 &&
+              le64(file+AX*8)==14 && !le64(file+CX*8),"A64 jump trace retirement");
+        for(bool shared:{false,true}){
+            Translator::Plan limit;
+            limit.shared=shared;
+            std::copy_n(bytes,sizeof(bytes),limit.source.data());
+            check(limit.decode(shared?48:21) && limit.count==2 && limit.length==4 &&
+                  limit.condition==17 && limit.jump==4,"jump trace crossed page or SMP boundary");
+        }
+        Translator::Plan g;
+        const u8 store[]={0xb8,7,0,0,0,0xeb,2,0x0f,0x0b,0x89,0x06,0xeb,0};
+        std::copy_n(store,sizeof(store),g.source.data());
+        init.q[SI]=data;
+        check(g.decode(36) && (arm(g,init,2)&65535)==0x902 && le64(file+AX*8)==7,
+              "guard lost jump displacement or register prefix");
+    }
     void pageChain(){
         auto machine=std::make_unique<Machine>(4);
         machine->translateBlocks=true;
@@ -941,6 +969,7 @@ struct TranslationTest {
         armConditions();
         nativeLoops();
         loop();
+        forwardJumps();
         pageChain();
         orderedValidation();
         m2->translateBlocks=true;
