@@ -4,7 +4,9 @@
 namespace layer {
 // The decoder and both native backends agree on this small straight-line IR.
 // A generated entry returns the retired count in bits 0:7, the byte length
-// in 8:15 and the arithmetic flags in 16:31. Branches stay inside the VM.
+// in 8:15 and the arithmetic flags in 16:31. A64 may return the number of
+// additional, fully retired self-edges in 32:63. The caller supplies an
+// instruction budget after accounting for the first block.
 class Translator {
   public:
     using Op=LongCpu::Cached;

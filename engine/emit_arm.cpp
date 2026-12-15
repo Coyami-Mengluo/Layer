@@ -18,6 +18,9 @@ struct A64 {
     std::array<PackedRead,2*Translator::limit> reads{};
     unsigned nRead=0;
     bool shared=false,packedRead=false;
+    // Two private AAPCS64 temporaries only for exclusive native backedges.
+    static constexpr unsigned credit=16, repeats=17;
+    bool repeat=false;
     enum class Nzcv {None, Add, Sub, IncDec};
     Nzcv previous=Nzcv::None;
 
@@ -183,6 +186,7 @@ struct A64 {
     void finish(unsigned count,unsigned offset){
         literal(tmp,(offset<<8)|count);
         binary(0x2a000000,0,tmp,status,16);
+        if(repeat)binary(0xaa000000,0,0,repeats,32); // ORR X0,X0,X17,LSL #32
         emit(0xd65f03c0); // RET
     }
     void address(const Node& node,unsigned i) {
@@ -821,9 +825,37 @@ struct A64 {
     void generate(const Translator::Plan& p){
         shared=p.shared;
         emit(0xd503245f); // BTI c
+        // No other core is running and every store rejects this code
+        // page, including virtual aliases. All memory and forward-branch
+        // exits still return the exact prefix, even on a later iteration.
+        repeat=!shared && p.count>=2 && p.jump==-i32(p.length) &&
+               (p.nodes[p.count-1].insn.kind==Op::Cond ||
+                p.nodes[p.count-1].insn.kind==Op::Jump);
+        if(repeat){
+            freeRegs&=~((1u<<credit)|(1u<<repeats));
+            binary(0x2a000000,credit,zr,3); // W3: remaining instruction credit
+            literal(repeats,0);
+        }
         load(status,file,offsetof(Registers,flags),4);
-        for(unsigned i=0;i<p.count && out.good;++i)op(p.nodes[i],i);
+        unsigned head=out.used;
+        Nzcv producer=Nzcv::None;
+        for(unsigned i=0;i<p.count && out.good;++i){
+            producer=previous;
+            op(p.nodes[i],i);
+        }
         spill();
+        if(repeat){
+            // Keep the arithmetic status in W13. The loop overwrites host
+            // NZCV, never the guest flags. Reload live-ins at the next head.
+            if(p.condition!=17){
+                unsigned cc=condition(p.nodes[p.count-1],producer);
+                emit(0x54000000|(5u<<5)|(cc^1)); // B.!cc finish
+            }
+            emit(0x71000000|(p.count<<10)|(credit<<5)|credit); // SUBS
+            emit(0x54000003|(3u<<5)); // B.LO finish
+            emit(0x11000400|(repeats<<5)|repeats);
+            emit(0x14000000|(((head-out.used)>>2)&0x03ffffff));
+        }
         finish(p.count,p.length);
         unsigned last=~0u,target=0;
         for(unsigned i=0;i<nExit && out.good;++i){

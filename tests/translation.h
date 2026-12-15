@@ -21,7 +21,7 @@ struct TranslationTest {
         if(!ok)throw std::runtime_error(what);
     }
 
-    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false){
+    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false,unsigned credit=0){
         Translator::Buffer binary;
         check(Translator::a64(p,binary),"AArch64 generation");
         auto ram=m3->ram.data();
@@ -36,6 +36,7 @@ struct TranslationTest {
         sim.x[0]=Arm64::base+armFile;
         sim.x[1]=Arm64::base+armTable;
         sim.x[2]=2;
+        sim.x[3]=credit;
         sim.x[30]=0;
         sim.pc=Arm64::base+armCode;
         for(unsigned i=0;sim.pc && i<2400;++i){
@@ -621,6 +622,41 @@ struct TranslationTest {
                        le64(target+8)==3,"valid host range at page end");
         }
     }
+    void nativeLoops(){
+        // Validate every Jcc independently with the checker's A64 engine.
+        // MOV leaves every arithmetic flag alone. A zero-credit entry must
+        // always run once, every other budget is in guest instructions.
+        for(unsigned cc=0;cc<16;++cc){
+            Translator::Plan p;
+            const u8 bytes[]={0x89,0xd8,u8(0x70+cc),0xfc};
+            std::copy_n(bytes,sizeof(bytes),p.source.data());
+            check(p.decode(32) && p.count==2,"A64 Jcc self-loop plan");
+            for(unsigned mask=0;mask<64;++mask){
+                Registers initial{};
+                initial.flags=(mask&1?CF:0)|(mask&2?ZF:0)|(mask&4?SF:0)|
+                              (mask&8?OF:0)|(mask&16?PF:0)|(mask&32?AF:0)|2;
+                reference.flags=initial.flags;
+                auto r=arm(p,initial,0,false,7);
+                check((r&127)==2 && ((r>>16)&mathFlags)==(initial.flags&mathFlags) &&
+                      (sim.x[0]>>32)==(reference.test(cc)?3u:0u),"native Jcc budget or flags");
+            }
+        }
+        Translator::Plan p;
+        const u8 seq[]={0x48,0x89,0x06,0x48,0x83,0xc6,8,0x48,0xff,0xc9,0x75,0xf4};
+        std::copy_n(seq,sizeof(seq),p.source.data());
+        check(p.decode(48) && p.count==4,"A64 memory loop plan");
+        Registers state{};
+        state.q[SI]=data+4096-24;state.q[CX]=7;state.q[AX]=0x1234;
+        state.flags=CF|OF|ZF|SF;
+        auto r=arm(p,state,0,false,24);
+        auto* file=m3->ram.data()+armFile;
+        check((sim.x[0]>>32)==3 && (r&127)==0 && !(r>>16&(ZF|SF|OF)) &&
+              le64(file+SI*8)==data+4096 && le64(file+CX*8)==4,
+              "A64 loop guard after three completed iterations");
+        p.shared=true;
+        check((arm(p,state,0,false,24)&127)==4 && (sim.x[0]>>32)==0,
+              "concurrent loop skipped source or bus check");
+    }
     void loop(){
         auto machine=std::make_unique<Machine>(4);
         machine->translateBlocks=true;
@@ -887,6 +923,7 @@ struct TranslationTest {
         armFaults();
         crossPage();
         ranges();
+        nativeLoops();
         loop();
         pageChain();
         orderedValidation();

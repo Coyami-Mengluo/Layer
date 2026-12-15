@@ -144,9 +144,15 @@ bool orderedSuffix(const u8* input,const u8* expected,unsigned length){
 #if defined(__clang__)
 __attribute__((no_sanitize("function")))
 #endif
-u32 enter(const u8* target,Registers* file,const FastPage* pages,u64 token){
+u64 enter(const u8* target,Registers* file,const FastPage* pages,u64 token,unsigned credit){
+#if defined(__aarch64__)
+    using Function=u64(*)(Registers*,const FastPage*,u64,unsigned);
+    return reinterpret_cast<Function>(const_cast<u8*>(target))(file,pages,token,credit);
+#else
+    (void)credit;
     using Function=u32(*)(Registers*,const FastPage*,u64);
     return reinterpret_cast<Function>(const_cast<u8*>(target))(file,pages,token);
+#endif
 }
 } // namespace
 
@@ -361,18 +367,22 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
     const auto token=c.stamp|unsigned(bool(c.cs&3));
     unsigned total=0;
     do{
-        const u32 result=enter(address,&c,c.fast.data(),token);
+        const u64 result=enter(address,&c,c.fast.data(),token,budget-total-e.count);
         const unsigned done=result&127;
         const bool branch=result&Translator::taken;
-        ++stats.entries;
-        stats.instructions+=done;
+        const unsigned repeats=unsigned(result>>32);
+        const unsigned retired=done+repeats*e.count;
+        stats.entries+=1+repeats;
+        stats.instructions+=retired;
         if(!branch && done!=e.count)++stats.misses;
+        total+=retired;
+        // A guard can stop at instruction zero of the next iteration.
+        // Registers and flags from completed iterations are still visible.
+        if(retired)c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
         if(!done){
             c.entering=false;
             break;
         }
-        total+=done;
-        c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
         if(branch || done!=e.count || condition!=18){
             c.ip+=u8(result>>8);
             if(!branch && done==e.count && condition && (condition==17 || c.test(condition-1)))
