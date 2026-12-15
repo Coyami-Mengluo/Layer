@@ -843,7 +843,7 @@ struct TranslationTest {
         put64(ram+0x3008,pde);
         native.reset();
     }
-    void orderedValidation(){
+    void sourceValidation(bool shared){
         auto vm=std::make_unique<Machine>(4);
         vm->translateBlocks=true;
         LongCpu c{*vm,guest,0};
@@ -851,22 +851,26 @@ struct TranslationTest {
         c.codeTag=guest&~4095;
         c.code=vm->ram.data()+c.codeTag;
         std::atomic<u32> gate{1};
-        c.gate=&gate;
+        c.gate=shared?&gate:nullptr;
         for(unsigned offset=0;offset<8;++offset){
             u32 start=guest+offset;
             auto* p=vm->ram.data()+start;
-            for(unsigned length=9;length<=24;++length){
-                // Unique first eight bytes, then NOPs and a terminal branch.
-                p[0]=0xb8;put32(p+1,length*8+offset);
-                std::fill(p+5,p+length+8,0x90);
+            for(unsigned length=9;length<=80;length+=length<40?1:8){
+                // Span several whole and partial chunks at every alignment.
+                // Repeated five-byte MOVs keep the plan below the node limit.
+                unsigned moves=(length-2)/5;
+                std::fill(p,p+length+8,0x90);
+                for(unsigned i=0;i<moves;++i){
+                    p[5*i]=0xb8;put32(p+5*i+1,length*8+offset);
+                }
                 p[length-2]=0xeb;p[length-1]=0;
                 auto run=[&](){c.ip=start;return c.blocks->execute(c,24);};
                 for(unsigned k=8;k<length;++k){
                     for(unsigned i=0;i<160 && !run();++i){}
                     p[length]^=0xff;
-                    check(run()==length-5 && c.ip==start+length,"validated past the source span");
+                    check(run()==length-4*moves-1 && c.ip==start+length,"validated past the source span");
                     p[k]^=1;
-                    check(!run() && c.ip==start,"missed changed ordered source byte");
+                    check(!run() && c.ip==start,"missed changed source byte");
                     p[k]^=1;
                 }
             }
@@ -1038,7 +1042,7 @@ struct TranslationTest {
         forwardJumps();
         arenaPages();
         pageChain();
-        orderedValidation();
+        sourceValidation(false);sourceValidation(true);
         m2->translateBlocks=true;
         native.enableTranslation();
         native.codeTag=guest&~4095;

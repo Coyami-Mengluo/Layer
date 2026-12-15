@@ -123,6 +123,16 @@ void groupAccesses(Translator::Plan& p){
     }
 }
 
+// A variable-length libc call is costly on very short traces. Use
+// fixed-size chunks on ordinary RAM after checking the first eight
+// bytes. The last chunk can overlap, but never crosses the checked span.
+bool privateSuffix(const u8* input,const u8* expected,unsigned length){
+    if(length<=16)return le64(input+length-8)==le64(expected+length-8);
+    for(unsigned i=8;i+16<length;i+=16)
+        if(std::memcmp(input+i,expected+i,16))return false;
+    return !std::memcmp(input+length-16,expected+length-16,16);
+}
+
 // The first eight bytes have been checked. Walk aligned RAM words
 // instead of rebuilding every unaligned word from two acquire loads.
 // The first word can overlap the key; the final aligned word always
@@ -226,7 +236,8 @@ bool Translator::Plan::decode(unsigned available){
     return count>=2 || (count==1 && condition);
 }
 
-bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
+// Keep the large decoder and code generator out of a hot cache lookup.
+[[gnu::noinline]] bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
     Plan p;
     p.shared=c.gate!=nullptr;
     const u8 mode=p.shared?BlockCache::Entry::sharedBit:0;
@@ -338,14 +349,18 @@ const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* ch
     const auto* address=arena.entry(e.code);
     auto* expected=address-e.length;
     bool valid=e.length<=8 || (c.gate?orderedSuffix(input,expected,e.length):
-                               !std::memcmp(input+8,expected+8,e.length-8));
+                               privateSuffix(input,expected,e.length));
     if(!valid){
         e.code=0;e.heat=1;return 0;
     }
     return &e;
 }
 
-unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
+unsigned BlockCache::execute(LongCpu& c,unsigned budget){
+    return execute(c,budget,nullptr,c.stamp|unsigned(bool(c.cs&3)));
+}
+
+unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain,u64 token){
     const Entry* found=nullptr;
     if(chain){
         const unsigned offset=c.ip&4095;
@@ -375,7 +390,6 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
     }
     const auto* address=arena.entry(e.code);
     const u64 start=c.ip;
-    const auto token=c.stamp|unsigned(bool(c.cs&3));
     unsigned total=0;
     do{
         const u64 result=enter(address,&c,c.fast.data(),token,budget-total-e.count);
@@ -451,15 +465,26 @@ unsigned LongCpu::accelerate(unsigned budget){
     // Cache only within that proof: even a temporary jump to a second page
     // could write the first, so forget the entire chain on every page change.
     BlockCache::Chain chain;
+    const u64 token=stamp|unsigned(bool(cs&3));
+    auto* const cache=blocks.get();
+    auto* const activeGate=gate;
+    auto* const links=activeGate?nullptr:&chain;
     u64 page=ip>>12;
-    do{
-        if((ip>>12)!=page){chain.valid=0;page=ip>>12;}
-        unsigned n=blocks->execute(*this,budget,gate?nullptr:&chain);
+    for(;;){
+        unsigned n=cache->execute(*this,budget,links,token);
         if(!n){entering=false;break;}
         total+=n;
         budget-=n;
-    }while(budget>=Translator::limit && entering && !unavailable &&
-        (!gate || gate->load(std::memory_order_relaxed)<busRequest) && selectCodePage());
+        if(budget<Translator::limit || !entering || unavailable ||
+           (activeGate && activeGate->load(std::memory_order_relaxed)>=busRequest))break;
+        // The CPL, generation and mode are fixed for this uninterrupted
+        // run. Only a page transition requires another execute TLB probe.
+        if((ip>>12)!=page){
+            chain.valid=0;
+            if(!selectCodePage())break;
+            page=ip>>12;
+        }
+    }
     return total;
 }
 

@@ -92,9 +92,9 @@ class BlockCache {
         u64 valid=0;
     };
     const Entry* lookup(LongCpu&,unsigned budget,Chain*);
-    unsigned execute(LongCpu&,unsigned budget,Chain*);
+    unsigned execute(LongCpu&,unsigned budget,Chain*,u64 token);
   public:
     TranslationStats stats;
-    unsigned execute(LongCpu& c,unsigned budget){return execute(c,budget,nullptr);}
+    unsigned execute(LongCpu&,unsigned budget);
 };
 } // namespace layer
