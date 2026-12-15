@@ -494,6 +494,10 @@ struct TranslationTest {
             }
         }
         auto armRet=arm(plan,initial);
+        if(!(armRet&Translator::taken) && expectedCount==plan.count &&
+           plan.condition && plan.condition<17)
+            check(bool(armRet&Translator::a64Jump)==reference.test(plan.condition-1),
+                  "A64 terminal Jcc on a full trace");
         auto message=[&](const char* host){
             return std::string(host)+" translation mismatch at case "+std::to_string(trial);
         };
@@ -633,6 +637,46 @@ struct TranslationTest {
                 check(sim.cond(cc)==values[cc],"A64 NZCV predicate");
         }
         sim.ps=old;
+    }
+    void terminalConditions(){
+        // Include carry-in, borrow polarity, overflow and INC/DEC (which
+        // preserve CF). Check the native predicate against the x86 ALU,
+        // including short operand widths with left-aligned host NZCV.
+        for(unsigned width:{1u,2u,4u,8u}){
+            const u64 top=1ULL<<(width*8-1);
+            const u64 values[]={0,1,top-1,top,top+1,top*2-1};
+            for(unsigned fn=0;fn<10;++fn){
+                if(width<4 && (fn==2 || fn==3))continue;
+                if(width<4 && fn>=8)continue; // FE and 66 FF use the interpreter
+                for(unsigned cc=0;cc<16;++cc){
+                    Translator::Plan plan;
+                    unsigned n=0;
+                    if(width==8)plan.source[n++]=0x48;
+                    if(width==2)plan.source[n++]=0x66;
+                    plan.source[n++]=u8(fn<8 ? (fn<<3)|(width!=1) : 0xff);
+                    plan.source[n++]=u8(fn<8 ? 0xd8 : fn==8 ? 0xc0 : 0xc8);
+                    plan.source[n++]=u8(0x70+cc);
+                    plan.source[n++]=0x80;
+                    check(plan.decode(32) && plan.count==2 && plan.condition==cc+1,
+                          "A64 terminal ALU plan width="+std::to_string(width)+" fn="+std::to_string(fn));
+                    for(unsigned j=0;j<6;++j){
+                        Registers init{};
+                        init.q[AX]=values[j];
+                        init.q[BX]=values[(j+2)%6];
+                        init.flags=0x8202|(j&1);
+                        reference.flags=init.flags;
+                        reference.alu(fn<8 ? fn : fn==8 ? 0 : 5,init.q[AX],fn<8 ? init.q[BX] : 1,width);
+                        if(fn>=8)reference.flags=(reference.flags&~u64(CF))|(init.flags&CF);
+                        auto r=arm(plan,init);
+                        check(bool(r&Translator::a64Jump)==reference.test(cc) &&
+                              !(((r>>16)^reference.flags)&mathFlags),
+                              "A64 terminal ALU flags or predicate width="+std::to_string(width)+
+                              " fn="+std::to_string(fn)+" cc="+std::to_string(cc)+
+                              " case="+std::to_string(j));
+                    }
+                }
+            }
+        }
     }
     void nativeLoops(){
         // Validate every Jcc independently with the checker's A64 engine.
@@ -967,6 +1011,7 @@ struct TranslationTest {
         crossPage();
         ranges();
         armConditions();
+        terminalConditions();
         nativeLoops();
         loop();
         forwardJumps();
