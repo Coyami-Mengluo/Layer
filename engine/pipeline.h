@@ -2,7 +2,7 @@
 #include "scene.h"
 #include "gles.h"
 #include <map>
-#include <set>
+#include <optional>
 #include <string_view>
 
 namespace layer::gfx {
@@ -66,7 +66,15 @@ struct Program {
     int view,vertex,fragment;
 };
 struct Batch {
-    std::map<u64,Object> objects;
+    Batch()=default;
+    Batch(const Batch&)=delete;
+    Batch& operator=(const Batch&)=delete;
+    // Arbitrary 32-bit guest handles must not size a vector or turn hash
+    // collisions into linear scans. Keep a small cache of stable map nodes.
+    using Objects=std::map<u64,Object>;
+    Objects objects;
+    std::array<Objects::value_type*,32> recent{};
+    auto& cached(unsigned type,u32 id){return recent[(id+type*7)%recent.size()];}
     std::array<u32,11> state{};
     std::array<Layout,16> vertices{};
     Layout indices;
@@ -80,7 +88,9 @@ struct Batch {
     Object& lookup(unsigned type,u32 id);
 };
 struct Context {
-    std::set<u32> resources;
+    // Pipeline::images nodes are stable; release removes every reference
+    // before erasing the node. Access needs only one lookup, not two.
+    std::map<u32,ImageData*> resources;
     std::map<u32,Batch> sessions;
     u32 active=0;
 };
@@ -95,7 +105,18 @@ struct Pipeline {
     size_t resident=0;
     size_t allocated=0;
     Id frame=0,readFrame=0,stream=0;
-    Id attachedColor=0,attachedDepth=0;
+    // These describe the private EGL context, not a guest batch. A buffer
+    // binding and the buffer captured by a vertex pointer are distinct.
+    Id attachedColor=0,attachedDepth=0,readColor=0;
+    u32 drawLevel=0,readLevel=0;
+    std::optional<Id> arrayBinding=0,indexBinding=0;
+    struct AttributeBinding {
+        Id buffer=0,type=0;
+        unsigned components=0,stride=0;
+        uintptr_t offset=0;
+        bool operator==(const AttributeBinding&)const=default;
+    };
+    std::array<AttributeBinding,16> attributes{};
     unsigned enabledAttributes=0;
     bool pendingGpu=false;
     std::vector<u32> snapshot;
@@ -123,11 +144,16 @@ struct Pipeline {
     ImageData& access(const Context& ctx,u32 id);
     void inlineWrite(ImageData&,const Upload&,std::span<const u8> src);
     void texture(ImageData&);
+    void storage(ImageData&);
+    void bind(Id target,Id object);
     void bindBuffer(ImageData& data,Id target);
+    void freeBuffer(Id object);
     void freeStorage(ImageData& image);
     void edited(ImageData&,const Upload&);
     void download(ImageData&,const Upload&);
     void check(View step);
+    void attachDraw(Id color,u32 level,Id depth);
+    void attachRead(Id color,u32 level);
     void target(Context& ctx,Batch& b);
     void clear(Context& ctx,Batch& b,Words p);
     void draw(Context& ctx,Batch& b,Words p);

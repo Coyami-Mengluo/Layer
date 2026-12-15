@@ -699,9 +699,13 @@ bool LongCpu::cached() {
             putreg(a,n,alu(5,0,reg(a,n),n));
             break;
         case Cached::XmmLoad:
+            if (!t.big && t.alignedMove() && (addr() & 15))
+                throw Fault{13, 0};
             xmm[a] = t.big ? xmm[b] : vread({-1, addr()});
             break;
         case Cached::XmmStore:
+            if (!t.big && t.alignedMove() && (addr() & 15))
+                throw Fault{13, 0};
             if (t.big)
                 xmm[b] = xmm[a];
             else
@@ -1541,8 +1545,9 @@ void LongCpu::run(unsigned budget) {
         u64 savedFlags = flags, savedSp = q[SP];
         start = ip;
         try {
-            if ((bus.steps & 63) == 0 || bus.halted)
+            if ((bus.steps & 63) == 0 || bus.halted || bus.ticks>=bus.nextTick)
                 bus.clocks();
+            const bool shadow=inhibit!=0;
             if (inhibit)
                 --inhibit;
             else if ((flags & IF) && (bus.master.pending || bus.slave.pending)) {
@@ -1563,15 +1568,19 @@ void LongCpu::run(unsigned budget) {
                 bus.ticks += 1024;
                 return;
             }
-            if(fastBlocks && entering && !inhibit){
+            if(fastBlocks && entering && !shadow){
                 if(userTickMask && !tickMask && (cs&3)==3)tickMask=userTickMask;
                 unsigned left=std::min(budget-i,64u-unsigned(bus.steps&63));
-                // A translated block may cross a polling boundary only if
-                // the clock and every input device would have been idle.
-                if(left<24 && left<budget-i && bus.ticks+left<bus.nextTick &&
+                // During pure RAM execution no new input can be queued.
+                // Bound the batch by the next PIT deadline in guest ticks,
+                // accounting for the partial tick already in progress.
+                if(left<budget-i && bus.nextTick>bus.ticks &&
                     !bus.slave.pending && bus.rawKeys.empty() && bus.comIn.empty() &&
                     !bus.pointer.pending() && !(bus.cmos[11]&64))
-                    left=std::min(budget-i,64u);
+                    left=std::min(budget-i,32768u);
+                if(bus.nextTick>bus.ticks && bus.nextTick-bus.ticks<=left)
+                    left=std::min(left,unsigned((bus.nextTick-bus.ticks)*(tickMask+1)
+                                                -(bus.steps&tickMask)));
                 unsigned done=accelerate(left);
                 if(done){
                     bus.ticks+=((bus.steps&tickMask)+done)/(tickMask+1);

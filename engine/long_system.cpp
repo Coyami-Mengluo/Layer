@@ -438,6 +438,12 @@ void LongCpu::vwrite(Arg o, const Xmm& v, int n) {
         for (int i = 0; i < n; i++)
             xmm[o.k].b[i] = v.b[i];
     } else {
+        // Neither the first half of a vector nor a device write may be
+        // visible if the second page faults. Check in guest address order.
+        if (n == 16 && (o.addr & 4095) > 4080) {
+            (void)translate(o.addr, true);
+            (void)translate((o.addr & ~4095ULL) + 4096, true);
+        }
         store(o.addr, std::min(8, n), v.get<u64>());
         if (n == 16)
             store(o.addr + 8, 8, v.get<u64>(1));

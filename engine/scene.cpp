@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <exception>
 #include <condition_variable>
-#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -35,6 +34,7 @@ struct Scene::Owner {
     bool running=false,quit=false,ok=false;
     std::string renderer,message;
     Statistics stats;
+    Pipeline* active=nullptr; // Only accessed on the EGL thread.
     std::thread worker;
 
     Owner():worker([this]{work();}){
@@ -54,9 +54,22 @@ struct Scene::Owner {
         wake.notify_one();
         worker.join();
     }
+    bool execute(Request& request){
+        try{
+            request(*active);
+            return true;
+        }catch(const std::exception& e){
+            ++active->stats.errors;
+            message=e.what();
+            if(active->trace && active->stats.errors<150)
+                std::fprintf(stderr,"Layer 3D: %s\n",message.c_str());
+            return false;
+        }
+    }
     void work() noexcept{
         try{
             Pipeline pipeline;
+            active=&pipeline;
             std::unique_lock lock(mutex);
             renderer=pipeline.gl.name;
             running=true;
@@ -66,16 +79,8 @@ struct Scene::Owner {
                 if(quit)return;
                 auto* current=loan;
                 lock.unlock();
-                try {
-                    (*current)(pipeline);
-                    ok=true;
-                }catch(const std::exception& e){
-                    ok=false;
-                    ++pipeline.stats.errors;
-                    message=e.what();
-                    if(pipeline.trace && pipeline.stats.errors<150)
-                        std::fprintf(stderr,"Layer 3D: %s\n",message.c_str());
-                }
+                ++pipeline.stats.handoffs;
+                ok=execute(*current);
                 lock.lock();
                 stats=pipeline.stats;
                 loan=nullptr;
@@ -88,6 +93,9 @@ struct Scene::Owner {
         }
     }
     bool call(Request job){
+        // A control-queue drain is already running on the only EGL owner.
+        // Do not enqueue a request to ourselves or overwrite the outer loan.
+        if(std::this_thread::get_id()==worker.get_id())return execute(job);
         std::unique_lock lock(mutex);
         if(exception)std::rethrow_exception(exception);
         loan=&job;
@@ -100,6 +108,15 @@ struct Scene::Owner {
 
 Scene::Scene():owner(std::make_unique<Owner>()){}
 Scene::~Scene()=default;
+void Scene::drain(const std::function<void()>& requests){
+    std::exception_ptr failed;
+    owner->call([&](Pipeline&){
+        // Queue processing errors, unlike per-request GL failures, belong
+        // to the bus caller. Preserve their original exception and type.
+        try{requests();}catch(...){failed=std::current_exception();}
+    });
+    if(failed)std::rethrow_exception(failed);
+}
 void Scene::reset(){owner->call([](Pipeline& p){p.reset();});}
 bool Scene::create(const u8* params){return owner->call([&](Pipeline& p){p.create(params);});}
 void Scene::release(u32 id){owner->call([&](Pipeline& p){p.release(id);});}
@@ -128,12 +145,9 @@ bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
         auto& gl=p.gl;
         int width=0,height=0;
         if(!gl.extent(width,height))return;
-        gl.ActiveTexture(0x84cf);
-        p.texture(image);
+        p.storage(image);
         gl.BindFramebuffer(0x8ca9,0);
-        gl.BindFramebuffer(0x8ca8,p.readFrame);
-        gl.FramebufferTexture2D(0x8ca8,0x8ce0,0x0de1,image.texture,0);
-        if(gl.CheckFramebufferStatus(0x8ca8)!=0x8cd5)return;
+        p.attachRead(image.texture,0);
         gl.Disable(0x0c11);
         gl.BlitFramebuffer(x,y,x+w,y+h,0,0,width,height,0x4000,0x2600);
         sent=gl.GetError()==0 && gl.swap();

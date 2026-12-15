@@ -440,6 +440,8 @@ struct TranslationTest {
 
     void verify(unsigned trial){
         auto plan=workload(trial);
+        std::atomic<u32> gate{1};
+        native.gate=plan.shared?&gate:nullptr;
         for(unsigned i=0;i<16;++i)reference.q[i]=native.q[i]=random();
         bool atomic=trial>=14000 && trial<16000;
         native.q[SI]=reference.q[SI]=data+(plan.shared?0:trial%8);
@@ -522,6 +524,7 @@ struct TranslationTest {
             else put16(m2->ram.data()+guest,0x0b0f);
             check(!native.blocks->execute(native,Translator::limit),"stale translated code");
         }
+        native.gate=nullptr;
     }
     void crossPage() {
         // Jump to an already executable second page and back. A data TLB
@@ -643,15 +646,250 @@ struct TranslationTest {
               !c.entering && c.q[CX]==4,"guard on repeated entry");
         std::atomic<u32> gate{1};
         c.gate=&gate;
-        check(run(data,17,128)==4 && c.ip==guest,"concurrent loop needs revalidation");
+        for(unsigned i=0;i<160;++i)run(data,1,24);
+        check(run(data,17,128)==68 && c.ip==guest+sizeof(program),"ordered self-edge count");
+        gate.store(busRequest+1);
+        check(run(data,17,128)==4 && c.ip==guest,"ordered self-edge missed bus request");
+        gate.store(1);
+        machine->ram[guest+11]=0;
+        check(!run(data,17,128),"stale ordered self-edge displacement");
+        machine->ram[guest+11]=0xf4;
         c.gate=nullptr;
         machine->ram[guest+11]=0;
         check(!run(data,17,128),"stale loop displacement");
     }
+    void memoryModes(){
+        std::atomic<u32> gate{1};
+        auto run=[&](u64 address,bool concurrent){
+            native.gate=concurrent?&gate:nullptr;
+            native.ip=guest;
+            native.q[SI]=address;
+            native.q[AX]=0x5afe0123456789abULL;
+            native.xmm[0]={};
+            auto n=native.blocks->execute(native,24);
+            native.gate=nullptr;
+            return n;
+        };
+        for(unsigned k=0;k<4096;++k)
+            m2->ram[data+k]=m3->ram[data+k]=u8(k*31+(k>>8));
+        for(auto bytes:{Bytes{0x66,0x8b,0x06},Bytes{0x8b,0x06},Bytes{0x48,0x8b,0x06},
+                        Bytes{0xf3,0x0f,0x6f,0x06},Bytes{0x0f,0x10,0x06}}){
+            bytes.insert(bytes.end(),{0xeb,0});
+            Translator::Plan p;
+            p.shared=true;
+            std::copy(bytes.begin(),bytes.end(),p.source.begin());
+            check(p.decode(32) && p.count==2,"packed read decode");
+            auto n=p.nodes[0].insn.width;
+            std::memcpy(m2->ram.data()+guest,p.source.data(),16);
+            for(unsigned i=0;i<160;++i)run(data,true);
+            for(unsigned k=0;k<64;++k){
+                unsigned pos=k<32?k:4096-64+k;
+                Registers initial{};
+                initial.q[AX]=0x5afe0123456789abULL;
+                initial.q[SI]=data+pos;
+                auto count=arm(p,initial)&127;
+                auto host=run(data+pos,true);
+                if(pos+n>4096){
+                    check(!count && !host,"split read was not guarded");
+                    continue;
+                }
+                auto* source=m2->ram.data()+data+pos;
+                auto* file=m3->ram.data()+armFile;
+                auto valid=[&](u64 reg,const u8* vec){
+                    if(n==16)return !std::memcmp(vec,source,16);
+                    u64 scalar=n==2?initial.q[AX]:0;
+                    std::memcpy(&scalar,source,n);
+                    return reg==scalar;
+                };
+                check(count==2 && valid(le64(file),file+offsetof(Registers,xmm)),"A64 acquire split");
+#if defined(__aarch64__)
+                check(host==2,"A64 native packed read fell back");
+#else
+                check(host==2 || pos%std::min(8u,unsigned(n)),"aligned load fell back");
+#endif
+                if(host)check(valid(native.q[AX],native.xmm[0].b.data()),"native packed read");
+            }
+        }
+        // Never re-use an exclusive STR in a concurrent slice. Conversely,
+        // a parallel guard must not disable the hot exclusive path on wake.
+        const u8 store[]={0x89,0x06,0xeb,0};
+        std::memcpy(m2->ram.data()+guest,store,sizeof(store));
+        for(unsigned i=0;i<160;++i)run(data,false);
+        check(run(data+1,false)==2,"exclusive packed store");
+        for(unsigned i=0;i<160;++i)run(data,true);
+        check(run(data,true)==2,"concurrent aligned store");
+        put64(m2->ram.data()+data,0);
+        check(!run(data+1,true) && !le64(m2->ram.data()+data),"concurrent store used private code");
+        check(run(data+1,false)==2,"exclusive code lost after mode switch");
+        // A packed range must not bypass a stricter alignment guard.
+        Translator::Plan pair;
+        const u8 vec[]={0x0f,0x10,0x06,0x0f,0x28,0x4e,16,0xeb,0};
+        std::copy_n(vec,sizeof(vec),pair.source.data());
+        check(pair.decode(32) && !pair.nodes[1].continuation,"mixed SIMD alignment grouped");
+        Registers initial{};
+        initial.q[SI]=data+8;
+        for(bool shared:{false,true}){
+            pair.shared=shared;
+            check((arm(pair,initial)&127)==1,"aligned move requires #GP side exit");
+        }
+        // A page fault in the upper eight bytes must not leak the low half.
+        auto* ram=m2->ram.data();
+        const u64 pde=le64(ram+0x3008);
+        put64(ram+0x3008,0);
+        native.reset();
+        put64(ram+0x1ffff8,0x12345678);
+        try{
+            native.vwrite({-1,0x1ffff8},Xmm{});
+            check(false,"missing second-page vector fault");
+        }catch(const Fault& f){
+            check(f.number==14 && f.code==2 && native.cr2==0x200000 &&
+                  le64(ram+0x1ffff8)==0x12345678,"partial vector write on fault");
+        }
+        put64(ram+0x3008,pde);
+        native.reset();
+    }
+    void orderedValidation(){
+        auto vm=std::make_unique<Machine>(4);
+        vm->translateBlocks=true;
+        LongCpu c{*vm,guest,0};
+        c.enableTranslation();
+        c.codeTag=guest&~4095;
+        c.code=vm->ram.data()+c.codeTag;
+        std::atomic<u32> gate{1};
+        c.gate=&gate;
+        for(unsigned offset=0;offset<8;++offset){
+            u32 start=guest+offset;
+            auto* p=vm->ram.data()+start;
+            for(unsigned length=9;length<=24;++length){
+                // Unique first eight bytes, then NOPs and a terminal branch.
+                p[0]=0xb8;put32(p+1,length*8+offset);
+                std::fill(p+5,p+length+8,0x90);
+                p[length-2]=0xeb;p[length-1]=0;
+                auto run=[&](){c.ip=start;return c.blocks->execute(c,24);};
+                for(unsigned k=8;k<length;++k){
+                    for(unsigned i=0;i<160 && !run();++i){}
+                    p[length]^=0xff;
+                    check(run()==length-5 && c.ip==start+length,"validated past the source span");
+                    p[k]^=1;
+                    check(!run() && c.ip==start,"missed changed ordered source byte");
+                    p[k]^=1;
+                }
+            }
+        }
+        c.gate=nullptr;
+    }
+    void pageChain(){
+        auto machine=std::make_unique<Machine>(4);
+        machine->translateBlocks=true;
+        LongCpu cpu{*machine,guest,0};
+        cpu.enableTranslation();
+        (void)cpu.translate(guest,false,false,true);
+        check(cpu.selectCodePage(),"chain execute mapping");
+        auto* ram=machine->ram.data();
+        // Two hot entries with a displacement beyond the eight-byte key.
+        // e9 +4 ; ... ; inc rax / nops / e9 back
+        const u8 ops[]={0x48,0xff,0xc0,0xe9,4,0,0,0,0x90,0x90,0x90,0x90,
+                        0x48,0xff,0xc0,0x90,0x90,0xe9,0xea,0xff,0xff,0xff};
+        std::memcpy(ram+guest,ops,sizeof(ops));
+        for(unsigned i=0;i<320;++i){
+            cpu.ip=guest+(i%2)*12;
+            cpu.blocks->execute(cpu,24);
+        }
+        cpu.ip=guest;cpu.entering=true;cpu.q[AX]=0;
+        unsigned n=cpu.accelerate(1025);
+        check(n>=1001 && n<=1025 && cpu.translationStats().linked>250 &&
+              cpu.q[AX]==2*(n/6)+(n%6!=0),"exclusive linked count");
+        ram[guest+21]=0;
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)==2 && cpu.ip==guest+12,"chain persisted across source edit");
+        ram[guest+21]=0xff;
+        std::atomic<u32> gate{1};
+        cpu.gate=&gate;
+        for(unsigned i=0;i<320;++i){
+            cpu.ip=guest+(i%2)*12;
+            cpu.blocks->execute(cpu,24);
+        }
+        auto linked=cpu.translationStats().linked;
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)>=488 && cpu.translationStats().linked==linked,
+              "parallel execution reused exclusive links");
+        gate.store(busRequest+1);
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)==2 && cpu.ip==guest+12,"bus request ignored");
+        cpu.gate=nullptr;
+    }
+    void armFaults(){
+        auto vm=std::make_unique<Machine>(4);
+        auto a=std::make_unique<Arm64>(*vm);
+        auto* mem=vm->ram.data();
+        // T0SZ=39 starts at L2. Map the first 2 MiB, omit the second.
+        a->sctlr|=1;
+        a->tcr=39;
+        a->ttbr[0]=Arm64::base+0x1000;
+        a->vbar=0x40000;
+        put64(mem+0x1000,Arm64::base|0x401);
+        constexpr u64 addr=0x200000,pc=0x8000;
+        auto run=[&](u32 op,u64 target){
+            put32(mem+pc,op);
+            put64(mem+addr-8,0xcafe);
+            a->x[0]=11;a->x[1]=target;a->x[2]=13;
+            a->vec[0]={17,19};
+            a->exclusive=123;
+            a->pc=pc;a->ps=0x3c5;
+            a->run(1);
+            check(!vm->stopped,"unexpected ARM abort: "+vm->error);
+        };
+        auto fault=[&](bool write,unsigned code){
+            check(a->pc==a->vbar+0x200 && a->elr==pc && a->far==addr && a->spsr==0x3c5 &&
+                  a->esr==(0x96000000u|(write?64u:0u)|code) && a->exclusive==~0ULL,
+                  "ARM data abort state");
+            check(a->x[0]==11 && a->x[2]==13 && a->vec[0].lo==17 && a->vec[0].hi==19 &&
+                  le64(mem+addr-8)==0xcafe,"ARM fault partially committed");
+        };
+        for(u32 op:{0xf8408420u,0xf8008420u,0xc85ffc20u}){ // post-index LDR/STR, LDAXR
+            run(op,addr);
+            fault(op==0xf8008420u,6);
+            check(a->x[1]==addr,"post-index writeback on abort");
+        }
+        for(u32 op:{0xa8c10820u,0xa8810820u,0x3dc00020u,0x3d800020u}){ // LDP/STP, LDR/STR Q
+            run(op,addr-8);
+            fault(!(op&(1u<<22)),6);
+            check(a->x[1]==addr-8,"split writeback on abort");
+        }
+        a->pc=addr;a->run(1);
+        check(a->far==addr && a->elr==addr && a->esr==0x86000006 && a->pc==a->vbar+0x200,
+              "ARM instruction abort");
+        run(0xd5087801,addr); // AT S1E1R, X1 must only report PAR_EL1
+        check(a->par==13 && a->pc==pc+4 && a->esr==0x86000006 && a->elr==addr &&
+              a->exclusive==123,"ARM translation probe changed exception state");
+        put64(mem+0x1008,(Arm64::base+addr)|0x481); // read-only
+        run(0xf9000020,addr);
+        fault(true,14);
+        put64(mem+0x1008,(Arm64::base+addr)|0x401);
+        run(0xf9000020,addr);
+        check(a->pc==pc+4 && le64(mem+addr)==11,"ARM fault cached as translation");
+        put64(mem+addr,0x87654321fedcba98ULL);
+        run(0xf9400020,addr);
+        check(a->x[0]==0x87654321fedcba98ULL,"ARM cold scalar read");
+        run(0x39800020,addr); // LDRSB X0,[X1] hits the checked read entry
+        check(a->x[0]==u64(-104),"ARM signed scalar cache hit");
+        run(0xf8400820,addr); // LDTR X0,[X1] may not reuse EL1 permission
+        fault(false,14);
+        put64(mem+0x1008,0);
+        a->invalidate();
+        run(0xf9400020,addr);
+        fault(false,6);
+        run(0xf9000020,addr);
+        fault(true,6);
+        check(le64(mem+addr)==0x87654321fedcba98ULL,"ARM stale write entry");
+    }
     void tests(){
+        armFaults();
         crossPage();
         ranges();
         loop();
+        pageChain();
+        orderedValidation();
         m2->translateBlocks=true;
         native.enableTranslation();
         native.codeTag=guest&~4095;
@@ -675,6 +913,11 @@ struct TranslationTest {
         p.shared=false;
         initial.q[SI]=data+4093;
         check((arm(p,initial)&127)==1,"ARM64 page split exit");
+        memoryModes();
+        native.codeTag=guest&~4095;
+        native.code=m2->ram.data()+native.codeTag;
+        (void)native.ramPage(data,true);
+        std::memcpy(m2->ram.data()+guest,ops,sizeof(ops));
         for(unsigned addr:{data+4093u,guest+8u,0xb0000000u}){
             native.q[SI]=addr;native.q[AX]=0xffffffff;
             native.ip=guest;
@@ -686,7 +929,8 @@ struct TranslationTest {
             check(n==1 && native.ip==guest+3 && !native.q[AX] && (native.flags&ZF),
                 "host exit preserves the last completed flags");
         }
-        std::cout<<"44000 translated x86-64 blocks checked on host and simulated ARM64, exit guards OK\n";
+        std::cout<<"44000 translated x86-64 blocks checked on host and simulated ARM64, "
+                    "packed loads, mode switches and page chains OK\n";
     }
 
     static void run(){std::make_unique<TranslationTest>()->tests();}

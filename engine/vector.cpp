@@ -650,6 +650,9 @@ void SseOperation::execute(u8 op, u8 m, u8 imm8) {
     const int length = f3 ? 4 : f2 ? 8 : 16;
     const int bytes = mmx ? 8 : 16;
     int rounding = (mxcsr >> 13) & 3;
+    if (rm < 0 && (address & 15) &&
+        (op == 0x28 || op == 0x29 || (p66 && (op == 0x6f || op == 0x7f))))
+        throw Fault{13, 0};
     switch (op) {
         case 0x7c:   // HADDPS, HADDPD
         case 0x7d:   // HSUBPS, HSUBPD

@@ -33,10 +33,13 @@ struct FastPage {
     u8* host=nullptr;
 };
 static_assert(sizeof(FastPage)==16);
-constexpr unsigned fastPages=1024;
+// Each half covers a 16 MiB stride before direct-map aliasing. Total:
+// 128 KiB per vCPU, including the distinct write-permission entries.
+constexpr unsigned fastPages=4096;
 
 struct TranslationStats {
     u64 instructions=0,entries=0,compiled=0,misses=0;
+    u64 linked=0;
     bool unavailable=false;
 };
 
@@ -66,8 +69,9 @@ class CodeArena {
 // machine code or host pointers appear in a disk, image or hibernation file.
 class BlockCache {
     friend class Translator;
+    friend class LongCpu;
     struct Entry {
-        static constexpr u8 vectorBit=128;
+        static constexpr u8 vectorBit=128,sharedBit=64,conditionMask=31;
         static constexpr u8 direct=254,slow=255;
         u64 code=0;
         u64 key=0;
@@ -77,8 +81,18 @@ class BlockCache {
     static constexpr unsigned slots=65536;
     std::array<Entry,slots> blocks{};
     CodeArena arena;
+    // Only valid within one exclusive, uninterrupted code page. Valid bits
+    // are reset before publishing or changing pages; no persistent RAM tags
+    // or host branch destinations are ever exposed to the guest.
+    struct Chain {
+        struct Link {u16 offset;const Entry* entry;};
+        std::array<Link,16> links;
+        unsigned valid=0;
+    };
+    const Entry* lookup(LongCpu&,unsigned budget,Chain*);
+    unsigned execute(LongCpu&,unsigned budget,Chain*);
   public:
     TranslationStats stats;
-    unsigned execute(LongCpu&,unsigned budget);
+    unsigned execute(LongCpu& c,unsigned budget){return execute(c,budget,nullptr);}
 };
 } // namespace layer

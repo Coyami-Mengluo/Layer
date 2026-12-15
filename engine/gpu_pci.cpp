@@ -134,27 +134,35 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
     auto* used=ram.data()+q.used;
     unsigned count=u16(le16(available+2)-q.read);
     if(count>q.size)return invalid();
-    while(count--){
-        u16 head=le16(available+4+(q.read%q.size)*2);
-        u32 bytes=0;
-        if(!submit(which==1,q,head,ram,bytes))return invalid();
-        auto* dest=used+4+(q.written%q.size)*8;
-        put32(dest,head); put32(dest+4,bytes);
-        ++q.read;++q.written;
-        put16(used+2,q.written);
-        if(!(le16(available)&1))isr|=1;
-    }
+    auto drain=[&]{
+        Bytes packet;
+        while(count--){
+            u16 head=le16(available+4+(q.read%q.size)*2);
+            u32 bytes=0;
+            if(!submit(which==1,q,head,ram,bytes,packet))return invalid();
+            auto* dest=used+4+(q.written%q.size)*8;
+            put32(dest,head); put32(dest+4,bytes);
+            ++q.read;++q.written;
+            put16(used+2,q.written);
+            if(!(le16(available)&1))isr|=1;
+        }
+    };
+    // The bus is held throughout. Keep descriptor fetch, DMA, fence reply
+    // and used-ring publication in order, even when guest buffers alias.
+    // Only a multi-request VirGL control kick can amortize an EGL handoff.
+    if(!which && count>1 && scene && (accepted[0]&virgl))scene->drain(drain);
+    else drain();
 }
 
 // Snapshot the complete descriptor chain and input packet before responding.
 // Rings are untrusted. Re-read neither descriptor lengths nor destinations
 // after writing a response, even if the guest aliases ring memory.
-bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes){
+bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes,Bytes& packet){
     std::array<Segment,slots> dest;
     std::array<bool,slots> seen{};
     unsigned buffers=0;
     u64 room=0;
-    Bytes packet;
+    packet.clear();
     for(;;){
         if(head>=q.size || seen[head])return false;
         seen[head]=true;

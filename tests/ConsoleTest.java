@@ -176,8 +176,120 @@ public final class ConsoleTest {
         require(woke.get() && !guest.isAlive(), "pending events must interrupt idle");
     }
 
+    private static void pauseGate() throws InterruptedException {
+        Pacer.Gate gate = new Pacer.Gate();
+        var foreground = new java.util.concurrent.atomic.AtomicBoolean();
+        var paused = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var background = new java.util.concurrent.CountDownLatch(1);
+        var menu = new java.util.concurrent.CountDownLatch(1);
+        var ran = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread worker = new Thread(() -> {
+            try {
+                gate.await(() -> {
+                    if (!foreground.get()) {
+                        background.countDown();
+                        return true;
+                    }
+                    if (paused.get())
+                        menu.countDown();
+                    return paused.get();
+                });
+                // A resume before entering the monitor must not need a second signal.
+                gate.await(paused::get);
+                ran.set(true);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+        require(background.await(3, java.util.concurrent.TimeUnit.SECONDS), "background pause");
+        foreground.set(true);
+        gate.signal();
+        require(menu.await(3, java.util.concurrent.TimeUnit.SECONDS) && !ran.get(),
+                "resume while menu open must stay paused");
+        paused.set(false);
+        gate.signal();
+        worker.join(3000);
+        require(ran.get() && !worker.isAlive(), "resume without polling or a lost wake-up");
+    }
+
+    // Synthetic 25 MIPS host, no wall-clock sleeps or device FPS assumptions.
+    private static int videoCalls(boolean input) {
+        Pacer pacer = new Pacer(0);
+        int frames = 0, calls = 0, batch = 40000;
+        long end = 10_000_000_000L, lastFrame = 0;
+        for (long now = 0; now < end; ) {
+            int issued = pacer.budget(batch, now, input);
+            require(issued >= 40000 && issued <= (input ? 40000 : 100000), "graphics slice bounds");
+            long elapsed = issued * 40L;
+            now += elapsed;
+            ++calls;
+            batch = pacer.adapt(batch, issued, elapsed, true);
+            require(batch == 40000, "longer runs must not distort the interactive estimate");
+            if (now <= end && pacer.frame(now, true, false, false)) {
+                if (!input && frames > 8)
+                    require(Math.abs(now - lastFrame - 16_666_667L) < 50_000L,
+                            "stable runs should not leave a short tail on every frame");
+                lastFrame = now;
+                ++frames;
+            }
+        }
+        require(frames == 600, "batch size does not change the graphics clock");
+        return calls;
+    }
+
+    private static void videoPacing() {
+        int active = videoCalls(true), quiet = videoCalls(false);
+        require(active == 6250 && quiet < active / 2, "fewer quiet runs without slowing input");
+        System.out.println("Simulated 10 s at 25 MIPS, 600 frame checks due: " + active
+                + " interactive runs, " + quiet + " quiet runs");
+
+        Pacer p = new Pacer(0);
+        long t = 1_000_000_000L;
+        p.frame(t, true, false, false);
+        require(p.adapt(40000, 40000, 1_600_000L, true) == 40000, "stable video rate");
+        int extended = p.budget(40000, t, false);
+        require(extended > 40000 && extended <= 100000, "extend a steady run to at most 4 ms");
+        require(p.budget(40000, t + 14_000_000L, false) == 66667
+                        && p.budget(40000, t + 16_000_000L, false) == 40000,
+                "do not extend across the next frame deadline");
+        t += 17_000_000L;
+        p.frame(t, true, false, false);
+        require(p.budget(40000, t, true) == 40000, "pending input cancels a long slice immediately");
+        p.frame(t + 55_000_000L, true, false, false);
+        require(p.budget(40000, t + 55_000_000L, false) == 40000, "cover deferred tap release");
+        t += 100_000_000L;
+        p.frame(t, true, false, false);
+        require(p.budget(40000, t, false) == extended, "return to steady quiet work");
+        int slow = p.adapt(40000, 100000, 40_000_000L, true);
+        require(slow == 10000 && p.budget(slow, t, false) == slow, "back off on host stalls");
+        p.adapt(40000, 40000, 1_600_000L, true);
+        p.idle(t, t, 0, 1);
+        require(p.budget(40000, t, false) == 40000, "short slices on wake");
+        p.reset();
+        require(p.budget(40000, t, false) == 40000 && p.frame(t, true, false, false),
+                "foreground resume resets pacing and presents without catch-up");
+        p.adapt(40000, 40000, 1_600_000L, true);
+        require(p.budget(40000, t, false) == 40000, "no burst on resume");
+        t += 100_000_000L;
+        p.frame(t, true, false, false);
+        p.adapt(45000, 45000, 1_800_000L, true);
+        require(p.budget(45000, t, false) == extended, "use measured speed inside the stable band");
+        p.adapt(240000, 240000, 1_600_000L, true);
+        require(p.budget(240000, t + 666_667L, false) == 480000, "native budget ceiling");
+        p.adapt(1024, 1024, 1_600_000L, true);
+        require(p.budget(1024, t, false) == 1024, "do not extend slow host floor");
+        Pacer capped = new Pacer(16);
+        capped.frame(t, true, false, false);
+        capped.adapt(40000, 40000, 1_600_000L, true);
+        require(capped.budget(40000, t, false) == 40000, "explicit MIPS cap is paced separately");
+    }
+
     public static void main(String[] args) throws Exception {
         wakeOnInput();
+        pauseGate();
+        videoPacing();
         mediaCheck();
         bootOptions();
         harmony(Path.of(args[0]));
@@ -350,11 +462,11 @@ public final class ConsoleTest {
                         && video.frame(16_700_001L, true, false, false),
                 "reset and switch to graphics");
         require(video.frame(32_700_000L, true, true, false), "sleeping guest near a frame boundary");
-        require(cap.adapt(12000, 1, false) == 12000 && video.adapt(480000, 1, true) == 480000,
+        require(cap.adapt(12000, 12000, 1, false) == 12000 && video.adapt(480000, 480000, 1, true) == 480000,
                 "maximum JNI batch");
-        require(video.adapt(3000, 90_000_000L, true) == 1024
-                        && video.adapt(24000, 12_000_000L, true) == 6000
-                        && video.adapt(40000, 1_600_000L, true) == 40000,
+        require(video.adapt(3000, 3000, 90_000_000L, true) == 1024
+                        && video.adapt(24000, 24000, 12_000_000L, true) == 6000
+                        && video.adapt(40000, 40000, 1_600_000L, true) == 40000,
                 "input latency and minimum JNI batch");
         video.reset();
         long interval = 318176L * 1_000_000_000L / 19_090_912L;

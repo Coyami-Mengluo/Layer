@@ -74,11 +74,14 @@ class Image {
     u64 table(u64 at, bool data = false);
 
     struct Cluster {
-        u64 tag = 0;
+        u64 tag = UINT64_MAX;
         Bytes bytes;
     };
 
-    std::array<Cluster, 4> recent;
+    // One L1 page and 31 L2 pages, allocated only on demand. The prime
+    // number of L2 slots spreads even power-of-two cluster strides.
+    std::array<Cluster, 32> tables;
+    std::vector<Cluster> recent;
     unsigned next = 0;
     const Bytes& decompress(u64 descriptor);
     void header(const u8* h);

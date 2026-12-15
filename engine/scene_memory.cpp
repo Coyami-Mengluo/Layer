@@ -6,7 +6,7 @@
 
 namespace layer::gfx {
 namespace {
-constexpr Id texture2d=0x0de1,framebuffer=0x8d40,rgba=0x1908,rgba8=0x8058,byte=0x1401;
+constexpr Id texture2d=0x0de1,rgba=0x1908,rgba8=0x8058,byte=0x1401;
 bool blueFirst(u32 f){return f==1 || f==2;}
 bool opaque(u32 f){return f==2 || f==134;}
 void swizzle(u8* to,const u8* from,size_t count,u32 f){
@@ -70,7 +70,13 @@ void Pipeline::reset(){
 
 void Pipeline::check(View step){
     auto code=gl.GetError();
-    if(code)throw Error(std::string(step)+" GL "+std::to_string(code));
+    if(code){
+        // Never reuse speculative GL state after a failed group of calls.
+        attachedColor=readColor=0;
+        arrayBinding.reset();indexBinding.reset();
+        attributes.fill({});
+        throw Error(std::string(step)+" GL "+std::to_string(code));
+    }
 }
 ImageData& Pipeline::find(u32 id){
     auto i=images.find(id);
@@ -78,8 +84,9 @@ ImageData& Pipeline::find(u32 id){
     return i->second;
 }
 ImageData& Pipeline::access(const Context& ctx,u32 id){
-    if(!ctx.resources.contains(id))throw Error("unattached resource "+std::to_string(id));
-    return find(id);
+    auto entry=ctx.resources.find(id);
+    if(entry==ctx.resources.end())throw Error("unattached resource "+std::to_string(id));
+    return *entry->second;
 }
 void Pipeline::create(const u8* p){
     const u32 id=le32(p),w=le32(p+16),h=le32(p+20),last=le32(p+32);
@@ -118,12 +125,28 @@ void Pipeline::create(const u8* p){
 void Pipeline::freeStorage(ImageData& image){
     if(image.texture){
         if(image.texture==attachedColor || image.texture==attachedDepth)attachedColor=0;
+        if(image.texture==readColor)readColor=0;
         gl.DeleteTextures(1,&image.texture);
     }
     if(image.buffer){
-        gl.DeleteBuffers(1,&image.buffer);
+        freeBuffer(image.buffer);
         resident-=image.pixels.size();
     }
+}
+
+void Pipeline::freeBuffer(Id object){
+    if(arrayBinding==object)arrayBinding.reset();
+    if(indexBinding==object)indexBinding.reset();
+    for(auto& a:attributes)if(a.buffer==object)a={};
+    gl.DeleteBuffers(1,&object);
+}
+
+void Pipeline::bind(Id target,Id object){
+    auto& bound=target==0x8892?arrayBinding:indexBinding;
+    if(!trace && bound==object)return;
+    gl.BindBuffer(target,object);
+    check("bind buffer");
+    bound=object;
 }
 
 // Resource storage stays on the GPU until destruction. The host buffer is
@@ -136,20 +159,18 @@ void Pipeline::bindBuffer(ImageData& image,Id target){
         gl.GenBuffers(1,&object);
         ensure(object!=0,"GL buffer limit");
         try{
-            gl.BindBuffer(target,object);
-            check("bind new buffer");
+            bind(target,object);
             gl.BufferData(target,ptrdiff_t(image.pixels.size()),image.pixels.data(),0x88e8);
             check("allocate buffer");
         }catch(...){
-            gl.DeleteBuffers(1,&object);
+            freeBuffer(object);
             throw;
         }
         image.buffer=object;
         resident+=image.pixels.size();
         stats.bufferBytes+=image.pixels.size();
     }else{
-        gl.BindBuffer(target,image.buffer);
-        check("bind data buffer");
+        bind(target,image.buffer);
         if(!image.changed)return;
         auto from=image.dirtyBegin,to=image.dirtyEnd;
         ensure(from<to && to<=image.pixels.size(),"buffer update range");
@@ -165,8 +186,8 @@ void Pipeline::release(u32 id){
     if(entry==images.end())return;
     freeStorage(entry->second);
     allocated-=entry->second.pixels.size();
-    images.erase(entry);
     for(auto& [_,ctx]:contexts)ctx.resources.erase(id);
+    images.erase(entry);
 }
 
 void Pipeline::context(u32 id,bool create){
@@ -185,8 +206,9 @@ void Pipeline::context(u32 id,bool create){
 }
 void Pipeline::reference(u32 id,u32 resource,bool add){
     auto entry=contexts.find(id);
-    ensure(entry!=contexts.end() && images.contains(resource),"unknown context or resource");
-    if(add)entry->second.resources.insert(resource);
+    auto image=images.find(resource);
+    ensure(entry!=contexts.end() && image!=images.end(),"unknown context or resource");
+    if(add)entry->second.resources.try_emplace(resource,&image->second);
     else entry->second.resources.erase(resource);
 }
 
@@ -275,6 +297,14 @@ void Pipeline::edited(ImageData& image,const Upload& r){
     if(r.width==w && r.height==h)image.rendered&=~(1u<<r.level);
 }
 
+// Attaching an existing texture to an FBO does not require binding it to
+// a texture unit. Only allocate/upload here on first use or replacement.
+void Pipeline::storage(ImageData& image){
+    if(image.texture && !image.changed)return;
+    gl.ActiveTexture(0x84cf);
+    texture(image);
+}
+
 void Pipeline::texture(ImageData& image){
     ensure(image.target!=0,"expected texture");
     if(!image.texture)gl.GenTextures(1,&image.texture);
@@ -315,10 +345,8 @@ void Pipeline::download(ImageData& image,const Upload& r){
     const u32 bit=1u<<r.level;
     if(!(image.rendered&bit))return;
     ensure(image.color() && image.texture,"unreadable attachment");
-    gl.BindFramebuffer(framebuffer,readFrame);
     auto [w,h,offset]=image.levels[r.level];
-    gl.FramebufferTexture2D(framebuffer,0x8ce0,texture2d,image.texture,int(r.level));
-    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"read framebuffer");
+    attachRead(image.texture,r.level);
     size_t bytes=size_t(r.width)*4;
     auto* to=image.pixels.data()+offset+(size_t(r.y)*w+r.x)*4;
     bool contiguous=image.format==67 && (w==r.width || r.height==1);

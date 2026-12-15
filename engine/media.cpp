@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -18,6 +19,25 @@ namespace {
 #else
 #define layer_seek fseeko
 #define layer_tell ftello
+
+// Disk handles use positioned I/O exclusively. Checkpoint handles still use
+// their sequential FILE stream, including fflush before fsync.
+template <class Operation>
+bool transfer(u64 at, size_t n, Operation io) {
+    constexpr u64 limit = std::numeric_limits<off_t>::max();
+    if (at > limit || n > limit - at)
+        return false;
+    for (size_t done = 0; done < n;) {
+        size_t count = std::min<size_t>(n - done, std::numeric_limits<ssize_t>::max());
+        ssize_t step = io(done, count, off_t(at + done));
+        if (step < 0 && errno == EINTR)
+            continue;
+        if (step <= 0)
+            return false;
+        done += size_t(step);
+    }
+    return true;
+}
 #endif
 void checkRange(u64 length, u64 at, u64 n) {
     if (at > length || n > length - at)
@@ -45,14 +65,32 @@ File::File(const std::string& p, const char* mode) {
 
 void File::read(u64 at, void* dst, size_t n) const {
     checkRange(size, at, n);
-    if (layer_seek(f.get(), i64(at), SEEK_SET) || std::fread(dst, 1, n, f.get()) != n)
+#ifdef _WIN32
+    bool ok = !layer_seek(f.get(), i64(at), SEEK_SET) && std::fread(dst, 1, n, f.get()) == n;
+#else
+    int fd = fileno(f.get());
+    bool ok = transfer(at, n, [&](size_t done, size_t count, off_t offset) {
+        return pread(fd, static_cast<u8*>(dst) + done, count, offset);
+    });
+#endif
+    if (!ok)
         throw Error("磁盘读取失败");
 }
 
 void File::write(u64 at, const void* src, size_t n) {
-    if (at > size || n > UINT64_MAX - at || layer_seek(f.get(), i64(at), SEEK_SET) ||
-        std::fwrite(src, 1, n, f.get()) != n)
-        throw Error("写入失败，请检查可用空间");
+    constexpr auto failure = "写入失败，请检查可用空间";
+    if (at > size || n > UINT64_MAX - at)
+        throw Error(failure);
+#ifdef _WIN32
+    bool ok = !layer_seek(f.get(), i64(at), SEEK_SET) && std::fwrite(src, 1, n, f.get()) == n;
+#else
+    int fd = fileno(f.get());
+    bool ok = transfer(at, n, [&](size_t done, size_t count, off_t offset) {
+        return pwrite(fd, static_cast<const u8*>(src) + done, count, offset);
+    });
+#endif
+    if (!ok)
+        throw Error(failure);
     size = std::max(size, at + n);
 }
 
@@ -104,9 +142,20 @@ void Image::header(const u8* h) {
 }
 
 u64 Image::table(u64 at, bool data) {
-    u8 buf[8];
-    file.read(at, buf, 8);
-    u64 d = be64(buf);
+    // Only cache bytes from the immutable image, never a delta or target.
+    // Table entries are aligned to eight bytes and cannot straddle a page.
+    constexpr u64 page = 4096;
+    checkRange(file.size, at, 8);
+    const u64 start = at & ~(page - 1);
+    auto& slot = tables[data ? 1 + (start / page) % (tables.size() - 1) : 0];
+    if (slot.tag != start) {
+        slot.tag = UINT64_MAX; // A short read must not publish a partial page.
+        slot.bytes.resize(page);
+        file.read(start, slot.bytes.data(), size_t(std::min(page, file.size - start)));
+        slot.tag = start;
+    }
+    // Validate each descriptor in its original L1 or L2 context, even on hits.
+    u64 d = be64(slot.bytes.data() + (at - start));
     if (d & (1ULL << 62)) {
         if (!data || (d >> 63))
             throw Error("QCOW2 压缩表项无效");
@@ -118,6 +167,10 @@ u64 Image::table(u64 at, bool data) {
 }
 
 const Bytes& Image::decompress(u64 key) {
+    // 64 normal 64 KiB clusters cost 4 MiB. Even a 2 MiB cluster size
+    // cannot exceed the previous worst-case resident payload of 8 MiB.
+    if (recent.empty())
+        recent.resize(std::min(64u, (8u << 20) >> bits));
     for (const auto& c : recent)
         if (c.tag == key)
             return c.bytes;
@@ -260,7 +313,10 @@ void Disk::write(u64 at, const void* src, size_t n) {
     }
     if (raw) {
         raw->write(at, src, n);
+#ifdef _WIN32
+        // POSIX pwrite has already handed the bytes to the kernel.
         raw->flush();
+#endif
         return;
     }
     if (!delta)
@@ -288,7 +344,9 @@ void Disk::write(u64 at, const void* src, size_t n) {
         at += chunk;
         n -= chunk;
     }
+#ifdef _WIN32
     flush();
+#endif
 }
 
 void Disk::flush() {

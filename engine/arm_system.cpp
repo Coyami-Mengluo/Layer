@@ -256,25 +256,13 @@ void Arm64::system(u32 i) {
     if (op == sys(1, 3, 7, 4, 1)) {
         u64 address = get(r) & ~63ULL;
         for (unsigned j = 0; j < 64; j += 8)
-            store(address + j, 8, 0);
+            if (!store(address + j, 8, 0))
+                return;
     } else if (n == 8 && el1())
         invalidate();
     else if (n == 7 && k == 8 && el1()) {
-        auto savedPc = pc;
-        auto savedPsr = ps;
-        auto oldElr = elr, oldEsr = esr, oldFar = far, oldSpsr = spsr, oldExclusive = exclusive;
-        try {
-            par = translate(get(r), b & 1 ? Write : Read, b & 2) & pageMask;
-        } catch (const Trap&) {
-            par = 1 | ((esr & 63) << 1);
-            pc = savedPc;
-            ps = savedPsr;
-            elr = oldElr;
-            esr = oldEsr;
-            far = oldFar;
-            spsr = oldSpsr;
-            exclusive = oldExclusive;
-        }
+        auto status = probe(get(r), b & 1 ? Write : Read, b & 2);
+        par = status.fault ? 1 | (status.fault << 1) : status.address & pageMask;
     }
 }
 } // namespace layer

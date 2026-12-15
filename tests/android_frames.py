@@ -9,7 +9,20 @@ import subprocess
 import time
 from pathlib import Path
 
-SURFACE = re.compile(r"SurfaceView(?:\[[^\]]*\])? - dev\.layer\.vm/dev\.layer\.vm\.ConsoleActivity#\d+$|SurfaceView\[dev\.layer\.vm/dev\.layer\.vm\.ConsoleActivity\](?:\(BLAST\))?#\d+$")
+PACKAGES = {
+    "release": "dev.layer.vm",
+    "baseline": "dev.layer.vm.mobilebase",
+    "optimized": "dev.layer.vm.mobiletest",
+}
+
+
+def surface_pattern(variant):
+    # The application IDs differ, but the Java class and JNI namespace do not.
+    component = re.escape(PACKAGES[variant] + "/dev.layer.vm.ConsoleActivity")
+    return re.compile(
+        rf"SurfaceView(?:\[[^\]'\r\n]*\])? - {component}#\d+"
+        rf"|SurfaceView\[{component}\](?:\(BLAST\))?#\d+"
+    )
 
 
 def parse(lines):
@@ -42,6 +55,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb",default="adb")
     parser.add_argument("--serial",required=True)
+    parser.add_argument("--variant", choices=PACKAGES, default="release",
+                        help="Select one Layer package; never combine A/B frames")
     parser.add_argument("--port",type=int,default=5037)
     parser.add_argument("--seconds",type=int,default=30)
     parser.add_argument("--csv",type=Path)
@@ -56,10 +71,11 @@ def main():
     def sample(layer):
         return parse(sf("--latency '"+layer+"'"))
 
-    surfaces=[x.strip() for x in sf("--list") if SURFACE.fullmatch(x.strip()) and "'" not in x]
+    pattern = surface_pattern(args.variant)
+    surfaces = [x.strip() for x in sf("--list") if pattern.fullmatch(x.strip())]
     latest,layer=max(((max(sample(s),default=0),s) for s in surfaces),default=(0,None))
     if not latest:
-        raise SystemExit("No Layer SurfaceView presentation times. Keep the animation visible and screen on.")
+        raise SystemExit(f"No {PACKAGES[args.variant]} SurfaceView times. Keep the animation visible and screen on.")
     frames={}
     first=previous=latest
     begin=time.monotonic()

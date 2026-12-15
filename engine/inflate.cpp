@@ -1,6 +1,7 @@
 #include "media.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <span>
 
 namespace layer {
@@ -32,6 +33,13 @@ class Bits {
         pending >>= n;
         count -= n;
         return result;
+    }
+
+    void stored(u8* dst, size_t n) {
+        if (count || n > bytes.size() - pos)
+            invalid();
+        std::memcpy(dst, bytes.data() + pos, n);
+        pos += n;
     }
 
     void align() {
@@ -158,8 +166,8 @@ Bytes inflate(std::span<const u8> src, size_t size, Mode mode) {
                     invalid();
                 n = unsigned(size - filled);
             }
-            for (unsigned i = 0; i < n; i++)
-                dst[filled++] = u8(bits.take(8));
+            bits.stored(dst.data() + filled, n);
+            filled += n;
             if (mode == Mode::Prefix && filled == size)
                 return dst;
             continue;
@@ -197,9 +205,20 @@ Bytes inflate(std::span<const u8> src, size_t size, Mode mode) {
                     invalid();
                 length = unsigned(size - filled);
             }
-            for (unsigned i = 0; i < length; i++) {
-                dst[filled] = dst[filled - distance];
-                ++filled;
+            // A DEFLATE match can repeat bytes it is about to produce.
+            // Copy only the initialized prefix, doubling it until the
+            // match fits. Neither memcpy range ever overlaps the other.
+            if (distance == 1) {
+                std::memset(dst.data() + filled, dst[filled - 1], length);
+                filled += length;
+            } else {
+                while (length) {
+                    unsigned chunk = std::min(length, distance);
+                    std::memcpy(dst.data() + filled, dst.data() + filled - distance, chunk);
+                    filled += chunk;
+                    length -= chunk;
+                    distance += chunk;
+                }
             }
         }
     } while (!last);

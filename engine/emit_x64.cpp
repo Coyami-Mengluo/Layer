@@ -13,7 +13,7 @@ struct X64 {
     static constexpr int a=0,file=1,table=2,token=8,b=9,ptr=10,status=11;
     static constexpr int direct=-1;
     struct Exit {unsigned at,count,offset;};
-    std::array<Exit,3*Translator::limit> exits{};
+    std::array<Exit,4*Translator::limit> exits{};
     unsigned nExit=0;
     bool shared=false;
     bool nativeFlags=false;
@@ -99,16 +99,13 @@ struct X64 {
         if(!node.memory)return;
         if(!node.stack && t.segment)
             ins(0x03,8,ptr,file,t.segment==0x64?offsetof(Registers,fs):offsetof(Registers,gs));
-        // A single worker can read packed data directly if the entire
-        // operation lies inside the validated page. Preserve natural
-        // alignment for parallel accesses and grouped stack operations.
-        bool aligned=shared || node.stack || node.atomic;
-        if(t.width>1 && aligned){
-            ins(0xf7,4,0,ptr);word(t.width-1);
+        unsigned alignment=node.alignment(shared);
+        if(alignment>1){
+            ins(0xf7,4,0,ptr);word(alignment-1);
             bail(false,i,node.at);
         }
         copy(b,ptr,4);imm(4,b,4095,4);
-        if(node.extent || (t.width>1 && !aligned)){
+        if(node.extent || t.width>alignment){
             auto off=b;
             if(node.before){
                 copy(a,b,4);

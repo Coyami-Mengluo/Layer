@@ -14,7 +14,10 @@ struct A64 {
     struct Exit {unsigned at,count,offset,condition;};
     std::array<Exit,4*Translator::limit> exits{};
     unsigned nExit=0;
-    bool shared=false;
+    struct PackedRead {unsigned at,d,n;};
+    std::array<PackedRead,2*Translator::limit> reads{};
+    unsigned nRead=0;
+    bool shared=false,packedRead=false;
     enum class Nzcv {None, Add, Sub, IncDec};
     Nzcv previous=Nzcv::None;
 
@@ -119,9 +122,42 @@ struct A64 {
         emit(0x39000000|size(n)|((offset/n)<<10)|(file<<5)|d);
     }
     void readMem(unsigned d,unsigned n){
-        // LDAR/STLR need alignment on shared memory. A single CPU can use
-        // ordinary LDR/STR for packed data within a validated RAM page.
+        // Keep aligned LDAR on the hot path. Never issue a misaligned
+        // ordered access, even on CPUs which support ordinary unaligned LDR.
+        if(packedRead && n>1){
+            if(nRead>=reads.size()){out.good=false;return;}
+            emit(0xf240001f|((std::countr_zero(n)-1)<<10)|(ptr<<5)); // TST
+            reads[nRead++]={out.used,d,n};
+            emit(0); // B.NE to cold fixup
+        }
         emit((shared?0x08dffc00u:0x39400000u)|size(n)|(ptr<<5)|d);
+    }
+    // Match LongCpu::sharedRead using one or two aligned acquire loads.
+    // The whole operand was page-checked before the branch. Do not touch a
+    // second word if the first suffices (it could be on the next page).
+    // Only the destination and address-check scratch registers are changed.
+    void fixup(PackedRead e){
+        out.patch(e.at,0x54000001|(((out.used-e.at)/4)<<5));
+        emit(0x92000000|bitMask(~7ULL,64)|(ptr<<5)|tmp); // AND X7,X6,#-8
+        lsl(u,ptr,3); // LSRV/LSLV mask the shift to six bits
+        emit(0xc8dffc00|(tmp<<5)|e.d);
+        binary(0x9ac02400,e.d,e.d,u); // LSRV
+        unsigned skip=0;
+        if(e.n<8){
+            extract(v,ptr,0,3);
+            emit(0xf100001f|((8-e.n)<<10)|(v<<5));
+            skip=out.used;emit(0);
+        }
+        emit(0x91000000|(8<<10)|(tmp<<5)|tmp);
+        emit(0xc8dffc00|(tmp<<5)|v);
+        binary(0xcb000000,u,zr,u);
+        binary(0x9ac02000,v,v,u); // LSLV
+        binary(0xaa000000,e.d,e.d,v);
+        if(skip){
+            out.patch(skip,0x54000009|(((out.used-skip)/4)<<5)); // B.LS
+            extract(e.d,e.d,0,e.n*8);
+        }
+        emit(0x14000000|(((e.at+8-out.used)>>2)&0x03ffffff)); // resume after LDAR
     }
     void writeMem(unsigned d,unsigned n){emit((shared?0x089ffc00u:0x39000000u)|size(n)|(ptr<<5)|d);}
     void binary(u32 op,unsigned d,unsigned l,unsigned r,unsigned shift=0){
@@ -195,9 +231,9 @@ struct A64 {
             binary(0x8b000000,ptr,logical,tmp);
             logical=ptr;
         }
-        bool aligned=shared || node.stack || node.atomic;
-        if(t.width>1 && aligned){
-            unsigned bits=std::countr_zero(unsigned(t.width));
+        unsigned alignment=packedRead?1:node.alignment(shared);
+        if(alignment>1){
+            unsigned bits=std::countr_zero(alignment);
             emit(0xf240001f|((bits-1)<<10)|(logical<<5)); // TST address, #(width-1)
             bail(1,i,node.at);
         }
@@ -218,7 +254,7 @@ struct A64 {
             bail(0,i,node.at);
         }
         extract(ptr,logical,0,12);
-        if(node.extent || (t.width>1 && !aligned)){
+        if(node.extent || t.width>alignment){
             auto off=ptr;
             if(node.before){
                 emit(0xd1000000|(unsigned(node.before)<<10)|(ptr<<5)|tmp);
@@ -545,6 +581,7 @@ struct A64 {
     void op(const Node& node,unsigned i){
         auto& t=node.insn;
         unsigned n=t.width;
+        packedRead=shared && node.memory && !node.write && (n<16 || t.unalignedMove());
         auto producer=previous;
         previous=Nzcv::None;
         // A failed address guard or taken side branch exits here. Spill
@@ -794,6 +831,7 @@ struct A64 {
             if(e.count!=last){target=out.used;last=e.count;finish(e.count,e.offset);}
             out.patch(e.at,0x54000000|(((target-e.at)/4)<<5)|e.condition);
         }
+        for(unsigned i=0;i<nRead && out.good;++i)fixup(reads[i]);
     }
 };
 } // namespace layer

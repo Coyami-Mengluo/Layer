@@ -2,7 +2,12 @@ package dev.layer.vm;
 
 /** Instruction cap, accounted in the same units as Core.count(). No catch-up after a pause. */
 final class Pacer {
+    private static final long VIDEO_FRAME = 16_666_667L;
+    private static final long INTERACTIVE = 1_600_000L, QUIET = 4_000_000L;
+    private static final int MIN_BATCH = 1024, MAX_BATCH = 480000;
     private final int mips;
+    private long shortUntil;
+    private int steadyBatch;
     private long next;
     private long wake;
     private long lastFrame, dueFrame, period;
@@ -17,13 +22,14 @@ final class Pacer {
     }
 
     void reset() {
-        next = wake = lastFrame = dueFrame = period = 0;
+        next = wake = lastFrame = dueFrame = period = shortUntil = 0;
+        steadyBatch = 0;
     }
 
     // Avoid accumulating one batch of slippage on every presentation.
     // A late VM may drop a frame, but never queues stale frames to catch up.
     boolean frame(long now, boolean video, boolean sleeping, boolean last) {
-        long step = video ? 16_666_667L : 33_333_333L;
+        long step = video ? VIDEO_FRAME : 33_333_333L;
         if (!last && period == step && now < dueFrame
                 && !(sleeping && now - lastFrame >= step * 3 / 4))
             return false;
@@ -35,26 +41,50 @@ final class Pacer {
         return true;
     }
 
-    // Target a few milliseconds per call. This bounds input and display
-    // latency on slow hosts without flooding JNI on fast ones.
-    int adapt(int current, long elapsedNs, boolean video) {
+    // Only extend steady, uncapped graphics runs. Keep short slices across
+    // a burst of input (including a deferred tap release), and after a pause.
+    int budget(int current, long now, boolean input) {
+        if (input || period != VIDEO_FRAME)
+            shortUntil = now + 4 * VIDEO_FRAME;
+        if (steadyBatch == 0 || mips != 0 || current <= MIN_BATCH || now - shortUntil < 0)
+            return current;
+        long left = Math.min(VIDEO_FRAME, dueFrame - now);
+        if (left <= INTERACTIVE)
+            return current;
+        // Divide the estimated work evenly, instead of leaving a tiny tail
+        // that would take another full interactive slice before the frame check.
+        long work = (steadyBatch * left + INTERACTIVE - 1) / INTERACTIVE;
+        long cap = Math.min(MAX_BATCH, steadyBatch * QUIET / INTERACTIVE);
+        long slices = (work + cap - 1) / cap;
+        return (int) Math.max(current, (work + slices - 1) / slices);
+    }
+
+    // Keep estimating the short batch even when we issued a longer one.
+    // This lets the next input immediately cancel the extension.
+    int adapt(int current, int issued, long elapsedNs, boolean video) {
+        steadyBatch = 0;
         if (elapsedNs <= 0)
             return current;
-        int high = mips == 0 ? 480000 : Math.min(mips * 6000, 480000);
-        long target = video ? 1_600_000L : 3_200_000L;
-        long estimate = current * target / elapsedNs;
-        if (estimate > current * 3L / 4 && estimate < current * 5L / 4)
+        int high = mips == 0 ? MAX_BATCH : Math.min(mips * 6000, MAX_BATCH);
+        long target = video ? INTERACTIVE : 3_200_000L;
+        long estimate = issued * target / elapsedNs;
+        if (estimate > current * 3L / 4 && estimate < current * 5L / 4) {
+            if (video)
+                steadyBatch = (int) estimate;
             return current;
+        }
         long nextBatch = (3L * current + Math.min(4L * current, estimate)) / 4;
         if (elapsedNs > 4 * target)
             nextBatch = Math.max(current / 4, estimate);
-        return (int) Math.max(1024, Math.min(high, nextBatch));
+        return (int) Math.max(MIN_BATCH, Math.min(high, nextBatch));
     }
 
     // PIT time spent asleep does not count against the CPU cap. Keep the
     // next wake-up anchored to the clock, not to the end of a GPU upload.
     long idle(long start, long now, long ticks, int scale) {
         next = 0;
+        steadyBatch = 0;
+        shortUntil = now + 4 * VIDEO_FRAME;
         if (ticks <= 0) {
             wake = 0;
             return 12_000_000L;
@@ -79,6 +109,19 @@ final class Pacer {
             next = start;
         next += retired * 1000L / mips;
         return Math.max(0L, next - now);
+    }
+
+    // Lifecycle and menu changes wake a paused VM. Recheck the volatile
+    // flags under the same monitor so a signal before wait() is not lost.
+    static final class Gate {
+        synchronized void await(java.util.function.BooleanSupplier suspended) throws InterruptedException {
+            while (suspended.getAsBoolean())
+                wait();
+        }
+
+        synchronized void signal() {
+            notifyAll();
+        }
     }
 
     /** The counter can start at a saved instruction number on resume. */

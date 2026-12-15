@@ -90,29 +90,46 @@ void constants(Gl& gl,int slot,const Stage& stage,unsigned count){
 }
 } // namespace
 
+// Readback, direct presentation and blits share one read FBO. Mip levels
+// matter even when the texture name has not changed.
+void Pipeline::attachRead(Id color,u32 level){
+    constexpr Id read=0x8ca8;
+    gl.BindFramebuffer(read,readFrame);
+    if(!trace && readColor==color && readLevel==level)return;
+    readColor=0;
+    gl.FramebufferTexture2D(read,color0,tex2d,color,int(level));
+    ensure(gl.CheckFramebufferStatus(read)==0x8cd5,"read framebuffer");
+    check("read attachment");
+    readColor=color;
+    readLevel=level;
+}
+
+void Pipeline::attachDraw(Id color,u32 level,Id depthTexture){
+    gl.BindFramebuffer(framebuffer,frame);
+    if(!trace && attachedColor==color && attachedDepth==depthTexture && drawLevel==level)return;
+    attachedColor=0;
+    gl.FramebufferTexture2D(framebuffer,color0,tex2d,color,int(level));
+    gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,depthTexture,0);
+    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"draw framebuffer");
+    check("draw attachments");
+    attachedColor=color;
+    attachedDepth=depthTexture;
+    drawLevel=level;
+}
+
 void Pipeline::target(Context& ctx,Batch& b){
     auto& color=access(ctx,b.lookup(8,b.color).words[1]);
     ensure(color.color(),"color attachment");
-    gl.ActiveTexture(0x84cf);
-    texture(color);
-    gl.BindFramebuffer(framebuffer,frame);
+    storage(color);
     Id depthTexture=0;
     if(b.depth){
         auto& z=access(ctx,b.lookup(8,b.depth).words[1]);
         ensure(z.depth() && z.levels[0].w==color.levels[0].w && z.levels[0].h==color.levels[0].h,
                "depth attachment");
-        texture(z);
+        storage(z);
         depthTexture=z.texture;
     }
-    if(attachedColor!=color.texture || attachedDepth!=depthTexture){
-        attachedColor=0;
-        gl.FramebufferTexture2D(framebuffer,color0,tex2d,color.texture,0);
-        gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,depthTexture,0);
-        ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"draw framebuffer");
-        check("draw attachments");
-        attachedColor=color.texture;
-        attachedDepth=depthTexture;
-    }
+    attachDraw(color.texture,0,depthTexture);
     clip(gl,b);
     color.rendered|=1;
 }
@@ -333,26 +350,33 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
     constants(gl,program.fragment,b.stages[1],fs.constants);
     for(unsigned k=0;k<16;++k)if(fs.samplers&(1u<<k))bindTexture(ctx,b,k);
     if(buffered && indices)bindBuffer(*indices,indexBuffer);
-    else gl.BindBuffer(indexBuffer,0);
+    else bind(indexBuffer,0);
     if(!buffered){
-        gl.BindBuffer(arrayBuffer,stream);
-        check("stream buffer");
+        bind(arrayBuffer,stream);
         gl.BufferData(arrayBuffer,ptrdiff_t(vertices.size()*4),vertices.data(),0x88e0);
         stats.bufferBytes+=vertices.size()*4;
     }
-    ImageData* last=nullptr;
     while(enabledAttributes>attr)gl.DisableVertexAttribArray(--enabledAttributes);
     while(enabledAttributes<attr)gl.EnableVertexAttribArray(enabledAttributes++);
     for(unsigned i=0;i<attr;++i){
+        auto& current=attributes[i];
+        AttributeBinding next{stream,0x1406,4,attr*16,i*16};
         if(buffered){
             auto& v=inputs[i];
-            if(v.image!=last)bindBuffer(*v.image,arrayBuffer);
-            last=v.image;
             const Id type=v.width==4?0x1406:v.width==2?0x1402:0x1401;
             const uintptr_t offset=v.start+base*v.stride;
-            gl.VertexAttribPointer(i,int(v.components),type,v.width==1,int(v.stride),
-                                   reinterpret_cast<const void*>(offset));
-        }else gl.VertexAttribPointer(i,4,0x1406,0,int(attr*16),reinterpret_cast<const void*>(uintptr_t(i*16)));
+            next={v.image->buffer,type,v.components,v.stride,offset};
+            // A pointer captures its array buffer. Another attribute can
+            // bind a different buffer without changing this one.
+            if(!trace && next.buffer && !v.image->changed && current==next)continue;
+            bindBuffer(*v.image,arrayBuffer);
+            next.buffer=v.image->buffer;
+        }
+        if(trace || current!=next){
+            gl.VertexAttribPointer(i,int(next.components),next.type,next.type==0x1401,
+                                   int(next.stride),reinterpret_cast<const void*>(next.offset));
+            current=next;
+        }
     }
     check("draw state");
     if(buffered && indices){
@@ -391,17 +415,10 @@ void Pipeline::blit(Context& ctx,Words p,bool copy){
     auto a=box(src.levels[from],copy?7:15,copy?10:18);
     auto b=box(dst.levels[to],copy?2:6,copy?10:9);
     account(4u*std::abs(b[2]-b[0])*std::abs(b[3]-b[1]));
-    gl.ActiveTexture(0x84cf);
-    texture(src);texture(dst);
+    storage(src);storage(dst);
     gl.Disable(scissorTest);
-    gl.BindFramebuffer(framebuffer,frame);
-    attachedColor=0; // Blits can bind a different mip level of the same texture.
-    gl.FramebufferTexture2D(framebuffer,depthStencil,tex2d,0,0);
-    gl.FramebufferTexture2D(framebuffer,color0,tex2d,dst.texture,int(to));
-    ensure(gl.CheckFramebufferStatus(framebuffer)==0x8cd5,"blit target");
-    gl.BindFramebuffer(0x8ca8,readFrame);
-    gl.FramebufferTexture2D(0x8ca8,color0,tex2d,src.texture,int(from));
-    ensure(gl.CheckFramebufferStatus(0x8ca8)==0x8cd5,"blit source");
+    attachDraw(dst.texture,to,0);
+    attachRead(src.texture,from);
     gl.BlitFramebuffer(a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],rgba,!copy && (p[0]&256)?linear:nearest);
     check("blit");
     pendingGpu=true;

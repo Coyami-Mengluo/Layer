@@ -13,27 +13,55 @@ void Arm64::memory(u32 i) {
     auto checkPages = [&](u64 a, unsigned bytes) {
         if ((a & 4095) > 4096 - bytes) {
             const Access access = read ? Read : Write;
-            translate(a, access, user);
-            translate((a & pageMask) + 4096, access, user);
+            u64 ignored;
+            return translate(a, access, ignored, user) &&
+                   translate((a & pageMask) + 4096, access, ignored, user);
         }
+        return true;
     };
     auto part = [&](u64 a, unsigned index, unsigned size, bool signedLoad = false, bool wide = true) {
+        // Do not pay the cost of passing an out-parameter through the slow
+        // MMU path on every successful scalar access. Only a matching TLB
+        // entry with these exact permissions can name a full RAM page.
+        auto& entry = slot(a, read ? Read : Write);
+        unsigned offset = a & 4095;
+        if (!simd && offset <= 4096 - size && entry.epoch == epoch &&
+            entry.key == pageKey(a, user || !el1()) && entry.address >= base &&
+            entry.address - base <= m.ram.size() - 4096) {
+            auto* p = m.ram.data() + (entry.address - base) + offset;
+            if (read) {
+                u64 v = size == 8 ? le64(p) : size == 4 ? le32(p) : size == 2 ? le16(p) : *p;
+                set(index, signedLoad ? u64(sign(v, 8 * size)) : v, wide);
+            } else {
+                u64 v = get(index);
+                if (size == 8) put64(p, v);
+                else if (size == 4) put32(p, u32(v));
+                else if (size == 2) put16(p, u16(v));
+                else *p = u8(v);
+            }
+            return true;
+        }
         if (simd) {
             auto& v = vec[index];
             if (read) {
-                u64 lo = load(a, size == 16 ? 8 : size, user);
-                u64 hi = size == 16 ? load(a + 8, 8, user) : 0;
+                u64 lo, hi = 0;
+                if (!load(a, size == 16 ? 8 : size, lo, user) ||
+                    (size == 16 && !load(a + 8, 8, hi, user)))
+                    return false;
                 v = {lo, hi};
             } else {
-                store(a, size == 16 ? 8 : size, v.lo, user);
-                if (size == 16)
-                    store(a + 8, 8, v.hi, user);
+                if (!store(a, size == 16 ? 8 : size, v.lo, user) ||
+                    (size == 16 && !store(a + 8, 8, v.hi, user)))
+                    return false;
             }
         } else if (read) {
-            u64 value = load(a, size, user);
+            u64 value;
+            if (!load(a, size, value, user))
+                return false;
             set(index, signedLoad ? u64(sign(value, 8 * size)) : value, wide);
-        } else
-            store(a, size, get(index), user);
+        } else if (!store(a, size, get(index), user))
+            return false;
+        return true;
     };
     if ((i & 0x3b000000) == 0x18000000) {
         address = here + sign(i >> 5, 19) * 4;
@@ -51,9 +79,9 @@ void Arm64::memory(u32 i) {
         u64 update = address + sign(i >> 15, 7) * size;
         if (mode != 1)
             address = update;
-        checkPages(address, 2 * size);
-        part(address, t, size, scale == 1);
-        part(address + size, b, size, scale == 1);
+        if (!checkPages(address, 2 * size) || !part(address, t, size, scale == 1) ||
+            !part(address + size, b, size, scale == 1))
+            return;
         if (mode & 1)
             setsp(n, update);
         return;
@@ -71,11 +99,9 @@ void Arm64::memory(u32 i) {
                 return;
             }
         }
-        if (pair)
-            checkPages(address, 2 * size);
-        part(address, t, size);
-        if (pair)
-            part(address + size, b, size);
+        if ((pair && !checkPages(address, 2 * size)) || !part(address, t, size) ||
+            (pair && !part(address + size, b, size)))
+            return;
         if (!ordered) {
             if (read) {
                 exclusive = address;
@@ -113,9 +139,9 @@ void Arm64::memory(u32 i) {
             writeback = mode & 1;
             user = mode == 2;
         }
-        if (size == 16)
-            checkPages(address, size);
-        part(address, t, size, opc >= 2, opc == 2 || size == 8);
+        if ((size == 16 && !checkPages(address, size)) ||
+            !part(address, t, size, opc >= 2, opc == 2 || size == 8))
+            return;
         if (writeback)
             setsp(n, update);
         return;
@@ -142,9 +168,11 @@ void Arm64::memory(u32 i) {
             unsigned k = (i >> 12) & 15;
             unsigned count = k == 7 ? 1 : k == 10 ? 2 : k == 6 ? 3 : k == 2 ? 4 : 0;
             if (count) {
-                checkPages(address, width * count);
+                if (!checkPages(address, width * count))
+                    return;
                 for (unsigned j = 0; j < count; j++)
-                    part(address + width * j, (t + j) & 31, width);
+                    if (!part(address + width * j, (t + j) & 31, width))
+                        return;
                 if (i & (1 << 23))
                     setsp(n, address + (r == 31 ? width * count : get(r)));
                 return;
@@ -154,7 +182,8 @@ void Arm64::memory(u32 i) {
                 unsupported("SIMD multiple load");
         }
         unsigned size = 1u << log, lanes = width / size;
-        checkPages(address, regs * (single ? size : width));
+        if (!checkPages(address, regs * (single ? size : width)))
+            return;
         Vec values[4]{};
         for (unsigned k = 0; k < regs; k++)
             if ((single && !replicate) || !read)
@@ -164,13 +193,16 @@ void Arm64::memory(u32 i) {
             for (unsigned k = 0; k < regs; k++) {
                 auto* location = reinterpret_cast<u8*>(&values[k]) + (index + j) * size;
                 if (read) {
-                    u64 value = load(pointer, size);
+                    u64 value;
+                    if (!load(pointer, size, value))
+                        return;
                     for (unsigned l = 0; l < (replicate ? lanes : 1); l++)
                         std::memcpy(location + l * size, &value, size);
                 } else {
                     u64 value = 0;
                     std::memcpy(&value, location, size);
-                    store(pointer, size, value);
+                    if (!store(pointer, size, value))
+                        return;
                 }
                 pointer += size;
             }

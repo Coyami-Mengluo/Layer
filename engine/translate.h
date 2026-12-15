@@ -31,6 +31,13 @@ class Translator {
         u16 before=0,extent=0;
         i16 delta=0;
         bool continuation=false;
+        // An aligned vector move is not interchangeable with MOVDQU/UPS.
+        // Concurrent packed transfers are two independently ordered words.
+        unsigned alignment(bool shared) const {
+            if(atomic || insn.alignedMove())return insn.width;
+            if(!shared)return 1;
+            return insn.unalignedMove()?8:insn.width;
+        }
         unsigned offset(unsigned reg) const {
             return insn.width==1 && !insn.prefix && reg>=4 && reg<8 ? (reg-4)*8+1:reg*8;
         }
@@ -42,8 +49,8 @@ class Translator {
         std::array<Node,limit> nodes{};
         std::array<u8,maxBytes+16> source{};
         unsigned count=0,length=0;
-        // Stable for the lifetime of the CPU, including slices where other
-        // cores are asleep and may share this same machine code later.
+        // Part of the cache key. A CPU with sleeping siblings may use the
+        // exclusive version, but never while a parallel dispatch is active.
         bool shared=false,vectors=false;
         i32 jump=0;
         u8 condition=0; // 1..16 condition code, 17 relative, 18 register or stack

@@ -203,7 +203,12 @@ void CpuCluster::run(unsigned budget) {
             u64 deadline=vm.nextTick;
             if(vm.cmos[11]&64)
                 deadline=std::min<u64>(deadline,(vm.ticks|0x3fffu)+1);
-            for(unsigned i=0;i<count;++i) {
+            // A one-instruction budget must not retire one instruction on
+            // *each* core. Do not consume interrupts for a deferred core.
+            const unsigned first=budget<count?nextSmallSlice:0;
+            for(unsigned j=0;j<count;++j) {
+                unsigned i=first+j;
+                if(i>=count)i-=count;
                 if(state[i]!=2) continue;
                 prepare(i);
                 LongCpu& c=*cores[i];
@@ -211,6 +216,10 @@ void CpuCluster::run(unsigned budget) {
                     deadline=std::min(deadline,local[i].deadline);
                 if(c.asleep && c.delivery<0) continue;
                 active[n++]=i;
+                if(n==budget){
+                    nextSmallSlice=i+1==count?0:i+1;
+                    break;
+                }
             }
             if(n) selected=active[0];
             // Keep compute-heavy cores running between device deadlines.

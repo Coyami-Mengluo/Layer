@@ -15,9 +15,13 @@ float value(u32 bits){
 } // namespace
 
 Object& Batch::lookup(unsigned type,u32 id){
-    auto i=objects.find(name(type,id));
+    auto key=name(type,id);
+    auto& hit=cached(type,id);
+    if(hit && hit->first==key)return hit->second;
+    auto i=objects.find(key);
     if(i==objects.end() || !id)
         throw Error("unknown 3D object type "+std::to_string(type)+" handle "+std::to_string(id));
+    hit=&*i;
     return i->second;
 }
 
@@ -44,6 +48,7 @@ void Pipeline::remove(Batch& b,u32 type,u32 id){
         if(entry->second.native)gl.DeleteShader(entry->second.native);
         --shaderCount;
     }
+    b.cached(type,id)=nullptr;
     b.objects.erase(entry);
     --objectCount;
 }

@@ -103,6 +103,7 @@ void groupAccesses(Translator::Plan& p){
             auto& next=p.nodes[j];
             auto& t=next.insn;
             if(!adjacent(next) || next.write!=first.write || t.width!=base.width ||
+               t.alignedMove()!=base.alignedMove() || t.unalignedMove()!=base.unalignedMove() ||
                t.b!=base.b || t.index!=base.index || t.scale!=base.scale ||
                t.segment!=base.segment)break;
             i64 delta=i64(t.disp)-op.disp;
@@ -120,6 +121,22 @@ void groupAccesses(Translator::Plan& p){
         }
         i=j;
     }
+}
+
+// The first eight bytes have been checked. Walk aligned RAM words
+// instead of rebuilding every unaligned word from two acquire loads.
+// The first word can overlap the key; the final aligned word always
+// fits in the checked guest page, even at the very end of RAM.
+bool orderedSuffix(const u8* input,const u8* expected,unsigned length){
+    unsigned i=8-unsigned(reinterpret_cast<uintptr_t>(input)&7);
+    auto word=[&](unsigned at){
+        return __atomic_load_n(reinterpret_cast<const u64*>(input+at),__ATOMIC_ACQUIRE);
+    };
+    for(;i+8<=length;i+=8)
+        if(word(i)!=le64(expected+i))return false;
+    if(i==length)return true;
+    unsigned shift=(8-(length-i))*8;
+    return (word(i)<<shift)==(le64(expected+length-8)&(~0ULL<<shift));
 }
 
 // Indirect calls into runtime-generated code do not carry compiler-generated
@@ -195,7 +212,8 @@ bool Translator::Plan::decode(unsigned available){
 
 bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
     Plan p;
-    p.shared=c.group!=nullptr;
+    p.shared=c.gate!=nullptr;
+    const u8 mode=p.shared?BlockCache::Entry::sharedBit:0;
     unsigned addr=c.ip&4095;
     unsigned available=std::min<unsigned>(4096-addr,p.source.size());
     auto* src=c.code+addr;
@@ -214,7 +232,7 @@ bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
         auto& t=p.nodes[0].insn;
         if(t.kind==Op::Cond || t.kind==Op::Jump || (t.kind==Op::Indirect && t.big && t.fn==4)){
             e={0,e.key,t.kind==Op::Indirect?int(t.b):p.jump,u8(p.length),
-               1,p.condition,BlockCache::Entry::direct};
+               1,u8(p.condition|mode),BlockCache::Entry::direct};
             return true;
         }
     }
@@ -239,13 +257,13 @@ bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
         c.unavailable=true;
         return false;
     }
-    u8 type=p.condition|(p.vectors?BlockCache::Entry::vectorBit:0);
+    u8 type=p.condition|mode|(p.vectors?BlockCache::Entry::vectorBit:0);
     e={blob+base,le64(p.source.data()),p.jump,u8(p.length),u8(p.count),type,0};
     ++owner.stats.compiled;
     return true;
 }
 
-unsigned BlockCache::execute(LongCpu& c,unsigned budget){
+const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* chain){
     // These blocks relocate, including RIP-relative operands. Match code
     // across address spaces but always validate every byte before calling.
     unsigned offset=c.ip&4095;
@@ -256,21 +274,31 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
     // every branch. Check the preferred slot first to keep the hot lookup
     // cheap. No counters or writes are needed for a ready block hit.
     unsigned slot=((key^(key>>31)^(u64(offset)<<16))*0x9e3779b97f4a7c15ULL)>>48;
+    // dispatch() sets gate for the whole concurrent slice. Keep separate
+    // warm entries for both modes; hash separation alone is not a guard.
+    const u8 mode=c.gate?Entry::sharedBit:0;
+    if(mode)slot^=0x8000;
+    auto matches=[&](const Entry& e){
+        return e.key==key && (e.condition&Entry::sharedBit)==mode;
+    };
     auto* hit=&blocks[slot];
-    if(hit->key!=key){
+    if(!matches(*hit)){
         auto* other=&blocks[slot^1];
-        if(other->key!=key){
+        if(!matches(*other)){
             if(hit->code && !arena.expired(hit->code) && !other->code)
                 hit=other;
             else if(hit->code && other->code && hit->code>other->code)
                 hit=other;
             else if(!hit->code && !other->code && hit->heat>other->heat && other->heat!=Entry::slow)
                 hit=other;
-            *hit={};hit->key=key;hit->heat=1;return 0;
+            *hit={};hit->key=key;hit->condition=mode;hit->heat=1;return 0;
         }
         hit=other;
     }
     auto& e=*hit;
+    // Retain the original admission window: a Linux boot visits many
+    // short-lived entries, sometimes in both dispatch modes. Compiling
+    // those early displaces hotter code from the fixed-size arena.
     if(e.code && arena.expired(e.code)){
         e.code=0;
         e.heat=64;
@@ -278,46 +306,57 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
     if(!e.code){
         if(e.heat!=Entry::direct){
             if(e.heat==Entry::slow || ++e.heat<96)return 0;
+            if(chain)chain->valid=0; // publishing can retire an arena page
             if(!Translator::compile(c,*this,e)){e.heat=Entry::slow;return 0;}
         }
-        if(e.heat==Entry::direct){
-            if(!budget)return 0;
-            if(e.condition==18)c.ip=c.q[e.jump];
-            else {
-                c.ip+=e.length;
-                if(e.condition==17 || c.test(e.condition-1))c.ip+=i64(e.jump);
-            }
-            c.entering=true;
-            return 1;
-        }
+        if(e.heat==Entry::direct)return budget?&e:nullptr;
     }
     if(e.count>budget || offset+e.length>4096)return 0;
     // CR0.TS may change without invalidating the code page. Leave delivery
     // of the device-not-available exception to the precise interpreter.
     if((e.condition&Entry::vectorBit) && (c.cr0&8))return 0;
-    unsigned condition=e.condition&~Entry::vectorBit;
     if(!arena.ready(e.code)){
         if(++e.heat<32)return 0;
         if(!arena.seal()){c.unavailable=true;stats.unavailable=true;return 0;}
     }
     const auto* address=arena.entry(e.code);
     auto* expected=address-e.length;
-    bool valid=true;
-    // The lookup already checked the first word. The final word can
-    // overlap it and is still wholly inside the guest page.
-    if(e.length>8){
-        auto word=[&](unsigned i){
-            return (c.gate?LongCpu::sharedRead(input+i,8):le64(input+i))==le64(expected+i);
-        };
-        unsigned last=e.length-8;
-        for(unsigned i=8;i<last;i+=8){
-            if(!word(i)){valid=false;break;}
-        }
-        valid=valid && word(last);
-    }
+    bool valid=e.length<=8 || (c.gate?orderedSuffix(input,expected,e.length):
+                               !std::memcmp(input+8,expected+8,e.length-8));
     if(!valid){
         e.code=0;e.heat=1;return 0;
     }
+    return &e;
+}
+
+unsigned BlockCache::execute(LongCpu& c,unsigned budget,Chain* chain){
+    const Entry* found=nullptr;
+    if(chain){
+        const unsigned offset=c.ip&4095;
+        const unsigned pos=(offset^(offset>>4)^(offset>>8))&15;
+        auto& link=chain->links[pos];
+        if((chain->valid&(1u<<pos)) && link.offset==offset){
+            found=link.entry;
+            if(found->count>budget)return 0;
+            ++stats.linked;
+        }else if((found=lookup(c,budget,chain))){
+            link={u16(offset),found};
+            chain->valid|=1u<<pos;
+        }
+    }else found=lookup(c,budget,nullptr);
+    if(!found)return 0;
+    const auto& e=*found;
+    unsigned condition=e.condition&Entry::conditionMask;
+    if(e.heat==Entry::direct){
+        if(condition==18)c.ip=c.q[e.jump];
+        else {
+            c.ip+=e.length;
+            if(condition==17 || c.test(condition-1))c.ip+=i64(e.jump);
+        }
+        c.entering=true;
+        return 1;
+    }
+    const auto* address=arena.entry(e.code);
     const u64 start=c.ip;
     const auto token=c.stamp|unsigned(bool(c.cs&3));
     unsigned total=0;
@@ -340,11 +379,17 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
                 c.ip+=i64(e.jump);
         }
         c.entering=branch || done==e.count;
-        // Re-enter a self-loop without another lookup only with exclusive
-        // access to RAM. Stores to the executing physical page, MMIO and
-        // page walks all side-exit. With another active CPU, always go
-        // through the bus check and validate all source bytes again.
-    }while(c.ip==start && !c.gate && c.entering && budget-total>=Translator::limit);
+        if(c.ip!=start || !c.entering || budget-total<e.count)break;
+        // A shared self-edge can avoid the hash dispatch, never coherence:
+        // poll the bus and re-read the entire instruction span before
+        // *each* re-entry. On a change, leave the new lookup to accelerate.
+        if(c.gate){
+            if(c.gate->load(std::memory_order_relaxed)>=busRequest)break;
+            const auto* src=c.code+(start&4095);
+            if(LongCpu::sharedRead(src,8)!=e.key ||
+               (e.length>8 && !orderedSuffix(src,address-e.length,e.length)))break;
+        }
+    }while(true);
     return total;
 }
 
@@ -375,8 +420,15 @@ unsigned LongCpu::accelerate(unsigned budget){
     if(!entering || budget<2 || unavailable || compat32 || !(cr0&0x80000000) ||
         (flags&TF) || repeats || !selectCodePage())return 0;
     unsigned total=0;
+    // Nothing inside a native block can modify the executing physical page,
+    // change CPL/control state or access a device without first side-exiting.
+    // Cache only within that proof: even a temporary jump to a second page
+    // could write the first, so forget the entire chain on every page change.
+    BlockCache::Chain chain;
+    u64 page=ip>>12;
     do{
-        unsigned n=blocks->execute(*this,budget);
+        if((ip>>12)!=page){chain.valid=0;page=ip>>12;}
+        unsigned n=blocks->execute(*this,budget,gate?nullptr:&chain);
         if(!n){entering=false;break;}
         total+=n;
         budget-=n;
@@ -392,6 +444,7 @@ TranslationStats Machine::translationStats() const{
         if(!cluster->cores[i])continue;
         auto s=cluster->cores[i]->translationStats();
         t.instructions+=s.instructions;t.entries+=s.entries;
+        t.linked+=s.linked;
         t.compiled+=s.compiled;t.misses+=s.misses;t.unavailable|=s.unavailable;
     }
     return t;

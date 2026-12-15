@@ -1,11 +1,181 @@
 #pragma once
 #include "pipeline.h"
+#include "gpu.h"
+#include "display.h"
+#include <algorithm>
 #include <iostream>
 
 namespace layer::gfx {
+// Multiple requests on one control kick must retain the same ordering as
+// individual kicks. The upload reply intentionally aliases its DMA source.
+inline void checkGraphicsQueue(){
+    Display display;
+    display.configure(320,200);
+    VirtGpu gpu;
+    gpu.attach(display,true);
+    Bytes ram(8192);
+    constexpr u32 bar=0xd2000000,avail=512,used=768,commands=1024,replies=4096;
+    auto wr=[&](u32 offset,int width,u64 value){gpu.store(bar+offset,width,value,ram);};
+    wr(12,4,1);wr(8,4,1);wr(12,4,1); // VirGL and VERSION_1
+    wr(24,2,32);wr(32,8,0);wr(40,8,avail);wr(48,8,used);wr(28,2,1);wr(20,1,12);
+    unsigned count=0;
+    constexpr u64 fence=0x12345678abcdef00ULL;
+    auto add=[&](u32 op){
+        unsigned i=count++;
+        auto* d=ram.data()+32*i;
+        put64(d,commands+128*i);put32(d+8,96);put16(d+12,1);put16(d+14,2*i+1);
+        put64(d+16,replies+32*i);put32(d+24,24);put16(d+28,2);
+        put16(ram.data()+avail+4+2*i,2*i);
+        auto* p=ram.data()+commands+128*i;
+        put32(p,op);put32(p+4,1);put64(p+8,fence+i);put32(p+16,1);
+        return p+24;
+    };
+    auto kick=[&]{put16(ram.data()+avail+2,count);wr(0x100,2,0);};
+    add(0x200);add(0x200); // duplicate context, then a valid submit
+    add(0x207);
+    auto* image=add(0x204);
+    put32(image,1);put32(image+4,2);put32(image+8,67);
+    put32(image+16,2);put32(image+20,2);put32(image+24,1);put32(image+28,1);
+    auto* pages=add(0x106);
+    constexpr u32 pixels=replies+5*32;
+    put32(pages,1);put32(pages+4,1);put64(pages+8,pixels);put32(pages+16,16);
+    for(u8 i=0;i<16;++i)ram[pixels+i]=u8(32+i);
+    for(u32 op:{0x205,0x206}){
+        auto* box=add(op);
+        put32(box+12,2);put32(box+16,2);put32(box+20,1);put32(box+32,1);
+    }
+    auto* bad=add(0x207);
+    put32(bad,4);put32(bad+8,0xff); // invalid VirGL command, not a ring failure
+    add(0x207);
+    kick();
+    auto stats=gpu.renderer()->stats();
+    ensure(stats.handoffs==1 && stats.batches==3 && stats.errors==2 &&
+           gpu.requests()==count && gpu.errors()==2,"3D queue grouping");
+    ensure(le16(ram.data()+used+2)==count && gpu.load(bar+0x200,1)==1,"3D queue completion");
+    for(unsigned i=0;i<count;++i){
+        auto* entry=ram.data()+used+4+8*i;
+        ensure(le32(entry)==2*i && le32(entry+4)==24,"3D used ring");
+        if(i==5)continue; // The following transfer restored the original pixels.
+        auto* reply=ram.data()+replies+32*i;
+        u32 expected=i==1?0x1204:i==7?0x1205:0x1100;
+        ensure(le32(reply)==expected && le32(reply+4)==1 && le64(reply+8)==fence+i &&
+               le32(reply+16)==1,"3D fence or error response");
+    }
+    for(u8 i=0;i<16;++i)ensure(ram[pixels+i]==32+i,"3D DMA and reply ordering");
+    add(0x207);kick();
+    ensure(gpu.renderer()->stats().handoffs==2 && le16(ram.data()+used+2)==count,
+           "single 3D request after drain");
+    add(0x207);add(0x207);
+    put16(ram.data()+32*(count-1)+14,2*(count-1)); // cyclic descriptor
+    kick();
+    ensure(le16(ram.data()+used+2)==count-1 && (gpu.load(bar+20,1)&64) &&
+           (gpu.load(bar+0x200,1)&2) && gpu.errors()==3,"partial 3D queue failure");
+    wr(20,1,0);
+    std::cout<<"EGL grouped control queue, fences, DMA aliases and partial errors OK\n";
+}
+
+inline void checkGraphicsCaches(Pipeline& p){
+    p.traffic=1u<<20;
+    p.context(1,true);
+    auto& ctx=p.contexts.at(1);
+    for(u32 id:{1,2}){
+        const u32 image[]={id,2,67,0,4,4,1,1,1,0,0};
+        p.create(reinterpret_cast<const u8*>(image));
+        p.reference(1,id,true);
+    }
+    auto& src=p.find(1);
+    auto& dst=p.find(2);
+    std::fill_n(src.pixels.begin(),64,0x23);
+    std::fill_n(src.pixels.begin()+64,16,0x90);
+    u32 copy[]={2,0,0,0,0,1,0,0,0,0,4,4,1};
+    p.blit(ctx,copy,true);
+    // A warm blit must not re-query completeness for unchanged FBOs.
+    auto status=p.gl.CheckFramebufferStatus;
+    if(!p.trace)p.gl.CheckFramebufferStatus=[](Id){return Id(0);};
+    p.blit(ctx,copy,true);
+    p.gl.CheckFramebufferStatus=status;
+    copy[10]=copy[11]=2;
+    copy[1]=copy[6]=1;
+    p.blit(ctx,copy,true);
+    copy[1]=0;
+    p.blit(ctx,copy,true);
+    p.download(dst,{0,0,0,4,4,1,0,0,0,0});
+    p.download(dst,{0,0,0,2,2,1,0,1,0,0});
+    for(unsigned i=0;i<dst.pixels.size();++i){
+        bool patch=i>=64 || (i/16<2 && i%16<8);
+        ensure(dst.pixels[i]==(patch?0x90:0x23),"blit/readback attachment level");
+    }
+    p.release(1);p.release(2);
+    ensure(!p.attachedColor && !p.readColor,"stale texture attachment");
+
+    constexpr Id array=0x8892,index=0x8893;
+    const u32 buffer[]={3,0,64,0,64,1,1,1,0,0,0};
+    p.create(reinterpret_cast<const u8*>(buffer));
+    auto& data=p.find(3);
+    p.bindBuffer(data,array);
+    auto bytes=p.stats.bufferBytes;
+    auto error=p.gl.GetError;
+    if(!p.trace)p.gl.GetError=[](){return Id(0x500);};
+    p.bindBuffer(data,array); // no rebind or query when clean
+    p.gl.GetError=error;
+    p.bindBuffer(data,index);
+    data.dirty(7,4);
+    p.bindBuffer(data,array);
+    ensure(p.stats.bufferBytes==bytes+4,"warm binding skipped dirty range");
+    // Simulate a GL failure after changing the real binding. Its old name
+    // must not be trusted when the next request retries.
+    p.gl.GetError=[](){return Id(0x502);};
+    bool rejected=false;
+    try{p.bind(array,0);}catch(const Error&){rejected=true;}
+    p.gl.GetError=error;
+    ensure(rejected,"bind error ignored");
+    p.bindBuffer(data,array);
+    int bound=0;
+    p.gl.GetIntegerv(0x8894,&bound);
+    ensure(Id(bound)==data.buffer,"buffer binding after GL failure");
+    p.release(3);
+    ensure(!p.arrayBinding && !p.indexBinding,"stale buffer binding");
+    p.context(1,false);
+    std::cout<<"EGL warm bindings, dirty uploads, GL failures and blit mip changes OK\n";
+}
+
+inline void checkGraphicsHandles(Pipeline& p){
+    auto rejects=[](auto job){
+        try{job();}catch(const Error&){return true;}
+        return false;
+    };
+    p.context(1,true);p.context(2,true);
+    auto& first=p.contexts.at(1);
+    auto& second=p.contexts.at(2);
+    auto& b=first.sessions.at(0);
+    constexpr u32 a=UINT32_MAX,c=a-32; // collide in the small object cache
+    const u32 one[]={a,1},two[]={c,2},again[]={a,3};
+    p.setObject(first,b,2,one);p.setObject(first,b,2,two);
+    ensure(b.lookup(2,a).words[1]==1 && b.lookup(2,c).words[1]==2 &&
+           b.lookup(2,a).words[1]==1,"colliding object handles");
+    p.remove(b,2,a);
+    ensure(rejects([&]{b.lookup(2,a);}),"deleted object still visible");
+    p.setObject(first,b,2,again);
+    ensure(b.lookup(2,a).words[1]==3,"reused object handle");
+
+    const u32 image[]={a,0,64,0,32,1,1,1,0,0,0};
+    p.create(reinterpret_cast<const u8*>(image));
+    p.reference(1,a,true);p.reference(2,a,true);p.reference(1,a,false);
+    ensure(rejects([&]{p.access(first,a);}) && &p.access(second,a)==&p.find(a),
+           "resource detach leaked between contexts");
+    p.release(a);
+    p.create(reinterpret_cast<const u8*>(image));
+    ensure(rejects([&]{p.access(second,a);}),"old attachment authorized a new resource");
+    p.reference(2,a,true);
+    ensure(&p.access(second,a)==&p.find(a),"reattached resource mismatch");
+    p.reset();
+    std::cout<<"EGL colliding handles, deletion and attachment lifetime OK\n";
+}
+
 // Exercise the real EGL implementation. CPU copies intentionally contain
 // zeros when the render targets have already been cleared to red and green.
 inline void checkGraphicsTransfers(){
+    checkGraphicsQueue();
     Pipeline p;
     p.traffic=1u<<20;
     constexpr u32 w=11,h=9;
@@ -114,5 +284,7 @@ inline void checkGraphicsTransfers(){
         p.release(1);
     }
     std::cout<<"EGL subimage, scanout, split DMA, channel order and mip levels OK\n";
+    checkGraphicsCaches(p);
+    checkGraphicsHandles(p);
 }
 } // namespace layer::gfx

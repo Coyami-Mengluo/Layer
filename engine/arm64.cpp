@@ -304,24 +304,23 @@ void Arm64::run(unsigned budget) {
             m.ticks++;
             ++m.steps;
             here = pc;
-            try {
-                // Reuse only the checked page offset. Re-read the opcode from RAM
-                // even when the guest modifies code. Include EL and alignment.
-                u64 key = (pc & (pageMask | 3)) | (ps & 4);
-                if (codeKey != key || codeEpoch != epoch) {
-                    codeOffset = codePage(pc);
-                    codeEpoch = epoch;
-                    codeKey = key;
-                }
-                last = le32(m.ram.data() + codeOffset + (pc & 4095));
-                pc += 4;
-                if (trace)
-                    std::fprintf(stderr, "%llu %016llx %08x %016llx %016llx %016llx %08x\n",
-                                 (unsigned long long)m.steps, (unsigned long long)here, last,
-                                 (unsigned long long)x[0], (unsigned long long)x[1],
-                                 (unsigned long long)x[2], ps);
-                step(last);
-            } catch (const Trap&) {}
+            // Reuse only the checked page offset. Re-read the opcode from RAM
+            // even when the guest modifies code. Include EL and alignment.
+            u64 key = (pc & (pageMask | 3)) | (ps & 4);
+            if (codeKey != key || codeEpoch != epoch) {
+                if (!codePage(pc, codeOffset))
+                    continue;
+                codeEpoch = epoch;
+                codeKey = key;
+            }
+            last = le32(m.ram.data() + codeOffset + (pc & 4095));
+            pc += 4;
+            if (trace)
+                std::fprintf(stderr, "%llu %016llx %08x %016llx %016llx %016llx %08x\n",
+                             (unsigned long long)m.steps, (unsigned long long)here, last,
+                             (unsigned long long)x[0], (unsigned long long)x[1],
+                             (unsigned long long)x[2], ps);
+            step(last);
         }
     } catch (const Error& e) {
         m.error = e.what();

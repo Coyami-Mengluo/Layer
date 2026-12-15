@@ -34,7 +34,8 @@ final class ConsoleView extends View {
     private final Touch touch;
     private final Runnable held;
     private final int slop;
-    private boolean touching, multi;
+    private volatile boolean touching;
+    private boolean multi;
     private float focusX, focusY;
     private static final int[] palette = {0xff03060d, 0xff10288c, 0xff14a86e, 0xff159eaf, 0xffb23144,
             0xff9b329a, 0xffaf6a34, 0xffcbd4e8, 0xff63708b, 0xff829aff, 0xff79ffc5, 0xff75f8ff, 0xffff8393,
@@ -161,6 +162,12 @@ final class ConsoleView extends View {
         } else if (action == MotionEvent.ACTION_CANCEL)
             cancelContact();
         return true;
+    }
+
+    // The VM thread reads only this hint, not the View or gesture state.
+    // It becomes true before the pinch/long-press timer queues any input.
+    boolean touchActive() {
+        return touching;
     }
 
     void cancelContact() {

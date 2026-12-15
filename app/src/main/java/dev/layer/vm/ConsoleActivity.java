@@ -18,6 +18,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private final GuestInput input = new GuestInput();
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Pacer.Meter meter = new Pacer.Meter();
+    private final Pacer.Gate gate = new Pacer.Gate();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean foreground, paused, quit, ended;
     private volatile boolean saving;
@@ -75,6 +76,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         super.onResume();
         if(gpu!=null)gpu.onResume();
         foreground = true;
+        gate.signal();
     }
 
     @Override
@@ -89,6 +91,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     @Override
     protected void onDestroy() {
         quit = true;
+        gate.signal();
         super.onDestroy();
     }
 
@@ -272,6 +275,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         canvas.removeView(panel);
         panel = null;
         paused = wasPaused;
+        gate.signal();
         status();
         if (display != null)
             display.requestFocus();
@@ -387,11 +391,13 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         add(info, bar, 150, 5);
         panel.addView(info, at(Math.min(280, width() - 32), 126, Gravity.CENTER));
         saving = true;
+        gate.signal();
         status();
     }
 
     private void stop(boolean restart) {
         quit = true;
+        gate.signal();
         ended = true;
         if (restart) {
             android.content.Intent again = getIntent();
@@ -401,9 +407,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             finish();
     }
 
-    private void sendPending(long handle, int limit) throws IOException {
+    // Report activity even if the queue drains or a tap release must wait.
+    private boolean sendPending(long handle, int limit) throws IOException {
         if (!input.pending())
-            return;
+            return false;
         boolean pace = !saving && guest.gpuMode() == 2 && guest.current != null && guest.current.desktop();
         long ticks = pace ? Core.ticks(handle) : -1;
         long ms = pace ? SystemClock.uptimeMillis() : 0;
@@ -418,6 +425,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 Core.key(handle, code >> 8, code & 255, false);
             }
         }
+        return true;
     }
 
     private String loadingText() {
@@ -469,9 +477,11 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             int[] video = null;
             boolean lastGl=false;
             boolean seenScreen = false;
-            serialInput = Core.display(handle) == 1;
+            // Direct boot keeps display source 1 for the whole session,
+            // even when the user switches between serial and the framebuffer.
+            final boolean directBoot = Core.display(handle) == 1;
+            serialInput = directBoot;
             Pacer pacer = new Pacer(guest.maxMips);
-            int batch = pacer.batch(serialInput);
             Terminal serial = new Terminal(guest.columns);
             boolean restored = guest.sleeping();
             if (restored) {
@@ -479,6 +489,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 seenScreen = w > 0 && (bits & Terminal.SCREEN_SEEN) != 0;
                 screenRequested = w > 0 && (bits & Terminal.SCREEN_REQUESTED) != 0;
             }
+            int batch = pacer.batch(serialInput && !screenRequested);
             int lastMode = restored ? -2 : -1, lastPointer = -1;
             while (!quit || saving) {
                 if (saving) {
@@ -500,24 +511,27 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 if (!foreground || paused) {
                     pacer.reset();
                     meter.pause();
-                    Thread.sleep(30);
+                    gate.await(() -> !quit && !saving && (!foreground || paused));
+                    batch = Math.min(batch, pacer.batch(directBoot && !screenRequested));
                     continue;
                 }
                 if (restored) {
                     Hibernation.consume(guest);
                     restored = false;
                 }
-                sendPending(handle, guest.direct() || serialInput ? 128 : 8);
+                boolean activity = sendPending(handle, guest.direct() || serialInput ? 128 : 8)
+                        || display.touchActive();
                 long start = System.nanoTime();
+                int budget = pacer.budget(batch, start, activity);
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
-                int result = Core.run(handle, batch, guest.idleScale);
+                int result = Core.run(handle, budget, guest.idleScale);
                 long finished = System.nanoTime();
-                int source = Core.display(handle);
+                int source = directBoot ? 1 : Core.display(handle);
                 boolean showVideo = source == 1 && w>0 && screenRequested;
                 boolean animated = source == 2 || showVideo;
                 if (result == 0) {
                     pacer.running();
-                    batch = pacer.adapt(batch, finished - start, animated);
+                    batch = pacer.adapt(batch, budget, finished - start, animated);
                 }
                 long now = SystemClock.uptimeMillis();
                 if (meter.due(now)){

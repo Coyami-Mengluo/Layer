@@ -216,9 +216,21 @@ struct DecodeTest {
                 put32(s, 83);
             }
             std::memcpy(&fast.ram[loc], p, 16);
-            if (!trial.cached())
-                throw std::runtime_error("missing XMM or indirect fast path");
-            ref.step();
+            // Random MOVAPS/MOVAPD/MOVDQA addresses include mandatory #GP.
+            // Both paths must agree, including the absence of side effects.
+            auto checked=[&](LongCpu& cpu,bool fastPath) {
+                try {
+                    if (!fastPath) cpu.step();
+                    else if (!cpu.cached())
+                        throw std::runtime_error("missing XMM or indirect fast path");
+                    return false;
+                } catch (Fault f) {
+                    if (f.number!=13 || f.code!=0) throw;
+                    return true;
+                }
+            };
+            if (checked(trial,true)!=checked(ref,false))
+                throw std::runtime_error("unaligned vector fault mismatch");
             if (trial.ip != ref.ip || trial.flags != ref.flags ||
                 std::memcmp(ref.q, trial.q, sizeof(ref.q)) ||
                 std::memcmp(ref.xmm, trial.xmm, sizeof(ref.xmm)) ||
@@ -918,6 +930,11 @@ void checkSmp() {
         computer->run(65000);
         require(computer->online()==cpus && !computer->stopped && !computer->halted,
                 "INIT/SIPI startup: "+computer->error+computer->status());
+        for(unsigned n=1;n<cpus;++n){
+            auto before=computer->steps;
+            computer->run(n);
+            require(computer->steps==before+n,"SMP overshot small instruction budget");
+        }
         computer->saveState("mp.lyr",identity,{});
         auto next=make(cpus);
         next->loadState("mp.lyr",identity);

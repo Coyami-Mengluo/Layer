@@ -41,8 +41,6 @@ class Arm64 {
         u64 compare = UINT64_MAX;
     };
 
-    struct Trap {};
-
     u64 x[31]{}, sp[2]{}, pc = 0, here = 0;
     Vec vec[32]{};
     u32 ps = 0x3c5, fpcr = 0, fpsr = 0, last = 0;
@@ -88,14 +86,22 @@ class Arm64 {
     static constexpr unsigned slots = 2048;
     Translation cache[3][slots];
     u32 epoch = 1;
+    Translation& slot(u64 va, Access access) {
+        return cache[access][((va >> 12) ^ (va >> 23)) & (slots - 1)];
+    }
+    static u64 pageKey(u64 va, bool user) { return (va & pageMask) | u64(user); }
     void invalidate();
-    u64 translate(u64 va, Access access, bool asUser = false);
-    u64 walk(u64 va, Access access, bool user);
-    u64 load(u64 a, unsigned size, bool asUser = false);
-    void store(u64 a, unsigned size, u64 value, bool asUser = false);
-    u32 codePage(u64 address);
+    // Probe reports a translation fault without changing guest state.
+    // Only the actual access delivers it; AT writes PAR instead.
+    struct Mapping { u64 address; unsigned fault=0; };
+    [[nodiscard]] Mapping probe(u64 va, Access access, bool asUser = false);
+    [[nodiscard]] Mapping walk(u64 va, Access access, bool user);
+    [[nodiscard]] bool translate(u64 va, Access access, u64& address, bool asUser = false);
+    [[nodiscard]] bool load(u64 a, unsigned size, u64& value, bool asUser = false);
+    [[nodiscard]] bool store(u64 a, unsigned size, u64 value, bool asUser = false);
+    [[nodiscard]] bool codePage(u64 address, u32& page);
     void exception(u32 syndrome, u64 fault, u64 address, bool irq = false);
-    [[noreturn]] void abort(u64 va, Access access, unsigned code);
+    [[nodiscard]] bool abort(u64 va, Access access, unsigned code);
     u32 readDevice(u64 addr, unsigned size);
     void writeDevice(u64 addr, unsigned size, u32 value);
     unsigned irq() const;

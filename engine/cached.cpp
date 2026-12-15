@@ -218,10 +218,12 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32, bool native) 
         } else if (op == 0x0f && (mandatory == 0x66 || mandatory == 0xf3) &&
                    (ext == 0x6f || ext == 0x7f)) {
             kind = ext == 0x6f ? XmmLoad : XmmStore;
+            fn = mandatory == 0x66; // MOVDQA vs MOVDQU
             big = mod == 3;
         } else if (op == 0x0f && (!mandatory || mandatory == 0x66) &&
                    (ext == 0x10 || ext == 0x11 || ext == 0x28 || ext == 0x29)) {
             kind = ext & 1 ? XmmStore : XmmLoad;
+            fn = ext >= 0x28; // MOVAP[S/D] vs MOVUP[S/D]
             big = mod == 3;
         } else if (native && op==0x0f && packed(mandatory,ext,mod==3,pref.rex&8,p)) {
             // Decoded by the block-only SSE2 whitelist.

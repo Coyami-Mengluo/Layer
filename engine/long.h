@@ -327,6 +327,8 @@ class LongCpu : private Registers {
             return u64(i64(value))&mask(width);
         }
         bool vectorOp() const {return kind>=XmmLoad && kind<=XmmLowStore;}
+        bool alignedMove() const {return (kind==XmmLoad || kind==XmmStore) && fn;}
+        bool unalignedMove() const {return (kind==XmmLoad || kind==XmmStore) && !fn;}
         void parse(const u8* p, u64 raw, bool compat32, bool native=false);
         bool packed(u8 prefix,u8 opcode,bool direct,bool wide,const u8*& p);
     };

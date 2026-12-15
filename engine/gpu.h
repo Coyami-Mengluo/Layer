@@ -52,7 +52,7 @@ class VirtGpu {
     static bool validFormat(u32 format);
     void reset();
     void notify(unsigned which,std::span<u8> ram);
-    bool submit(bool pointer, Ring& q,u16 head, std::span<u8> ram,u32& bytes);
+    bool submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes,Bytes& packet);
     Bytes execute(const Bytes& request,bool pointer,std::span<u8> ram);
     bool transfer(Resource&, Rect rect,u64 offset,std::span<const u8> ram);
     void present(Rect damage,bool cursorOnly=false);

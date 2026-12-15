@@ -1,6 +1,9 @@
 #pragma once
 #include "media.h"
+#include <functional>
 #include <span>
+
+namespace layer {class VirtGpu;}
 
 namespace layer::gfx {
 struct Segment {
@@ -18,14 +21,19 @@ struct Statistics {
     u64 batches=0,draws=0,readbacks=0,vertices=0,errors=0;
     u64 bufferedDraws=0,bufferBytes=0;
     u64 textureBytes=0,subImageBytes=0,readbackBytes=0;
+    u64 handoffs=0;
 };
 
 // Opt-in 3D command processor. All host rendering runs on a single private
 // EGL thread. The caller holds the bus until a request has been consumed, so
 // no guest DMA address or loaned packet outlives the request.
 class Scene {
+    friend class ::layer::VirtGpu;
     struct Owner;
     std::unique_ptr<Owner> owner;
+    // Synchronous: the entire drain, including responses, finishes before
+    // returning. Nested scene requests still report their own errors.
+    void drain(const std::function<void()>& requests);
   public:
     static constexpr u32 capBytes=77*4;
     static void capabilities(u8* destination);
