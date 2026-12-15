@@ -8,18 +8,26 @@ final class GuestInput {
     private boolean pressed;
     private volatile int count;
     private boolean delivered, tap;
-    private long pressTicks, pressMs;
+    private long pressTicks, pressMs, lastTicks, progressMs;
     private static final long SECOND = 19_090_912L;
 
     // Slow desktop guests may see only a few virtual milliseconds in a
     // 55 ms host slice. Give an isolated tap a chance to span an input
     // cycle. Never extend a queue of keys, a second tap or a stalled VM.
-    private static boolean hold(long ticks, long ms, boolean queued) {
-        if (ticks >= SECOND / 25)
+    private boolean hold(long ticks, long ms) {
+        long elapsed = ticks - pressTicks;
+        if (elapsed >= SECOND / 25)
             return false;
-        if (ms < 55)
+        if (ticks > lastTicks) {
+            lastTicks = ticks;
+            progressMs = ms;
+        }
+        if (ms - pressMs < 55)
             return true;
-        return !queued && ms < 220 && ticks >= SECOND / 1000 && ticks < SECOND / 40;
+        // Host time is not virtual time: a 220 ms pulse could still be
+        // shorter than one guest input cycle. Stop on new work or a stall.
+        return count == 1 && ms - pressMs < 400 && ms - progressMs < 55
+                && elapsed >= SECOND / 1000 && elapsed < SECOND / 40;
     }
 
     int remainingCapacity() {
@@ -74,11 +82,11 @@ final class GuestInput {
                 boolean down = absoluteDown(value);
                 if (down) {
                     tap = ticks >= 0 && !delivered;
-                    pressTicks = ticks;
-                    pressMs = ms;
+                    lastTicks = pressTicks = ticks;
+                    progressMs = pressMs = ms;
                 } else {
                     if (tap && ticks >= pressTicks && ms >= pressMs && (value & Touch.RELATIVE) == 0
-                            && hold(ticks - pressTicks, ms - pressMs, count > 1))
+                            && hold(ticks, ms))
                         return EMPTY;
                     tap = false;
                 }

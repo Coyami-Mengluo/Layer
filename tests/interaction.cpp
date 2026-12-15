@@ -39,6 +39,8 @@ struct Session {
     Clock::time_point start = Clock::now();
     u64 progress = 0;
     bool pressed = false;
+    u64 lastTicks=0;
+    double progressTime=0;
     int x = 0, y = 0;
     u64 down = 0;
     double downTime = 0, hostHold = -1, guestHold = -1;
@@ -70,7 +72,9 @@ struct Session {
         if(pressed){
             auto ticks=vm.ticks-down;
             double dt=now()-downTime;
-            bool extend=ticks>=second/1000 && ticks<second/40 && dt<0.220;
+            if(vm.ticks>lastTicks){lastTicks=vm.ticks;progressTime=now();}
+            bool extend=ticks>=second/1000 && ticks<second/40 && dt<0.400 &&
+                        now()-progressTime<0.055;
             if(ticks>=second/25 || (dt>=0.055 && !extend)){
                 vm.contact(x,y,false);
                 pressed=false;
@@ -122,8 +126,8 @@ struct Session {
             throw std::runtime_error(std::string("Unexpected initial state for ")+name);
         auto steps=vm.steps, frames=vm.gpu().frameCount();
         auto begin=now();
-        down=vm.ticks;
-        downTime=begin;
+        lastTicks=down=vm.ticks;
+        progressTime=downTime=begin;
         hostHold=guestHold=-1;
         vm.contact(x=a,y=b,true);
         pressed=true;

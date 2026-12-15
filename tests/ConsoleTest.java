@@ -425,7 +425,21 @@ public final class ConsoleTest {
         stream.offer(press);
         stream.offer(up);
         require(stream.poll(0, 200) == press && stream.poll(200000, 419) == GuestInput.EMPTY
-                        && stream.poll(201000, 420) == up, "slow guest release bounded");
+                        && stream.poll(201000, 599) == GuestInput.EMPTY
+                        && stream.poll(202000, 600) == up, "slow guest release bounded");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 100) == press && stream.poll(90000, 155) == GuestInput.EMPTY
+                        && stream.poll(90000, 209) == GuestInput.EMPTY
+                        && stream.poll(90000, 210) == up, "stall after initial progress");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 100) == press && stream.poll(70000, 155) == GuestInput.EMPTY,
+                "deferred single tap");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(70000, 156) == up && stream.poll(70000, 156) == press
+                        && stream.poll() == up, "second tap cancels the extension in order");
         stream.offer(press);
         stream.offer(up);
         stream.offer(30);
