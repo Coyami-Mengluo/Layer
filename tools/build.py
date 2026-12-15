@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"guest"))
 BUILD = ROOT / "build"
 OUT = ROOT / "dist"
 APP = ROOT / "app/src/main"
@@ -79,6 +80,12 @@ def generate_guest(ndk):
     arm = (BUILD / "labarm.img").read_bytes()
     if len(arm) != 4096 or arm[56:60] != b"ARM\x64":
         raise ValueError("Invalid Layer Lab ARM64 image")
+    from tiles import image
+    run(tool / ("clang" + EXE), "--target=x86_64-none-elf", "-DLAYER_TIMER",
+        "-c", "guest/graphics.S", "-o", "build/graphics.o")
+    run(tool / ("ld.lld" + EXE), "-m", "elf_x86_64", "-Ttext=0x100200", "--oformat=binary",
+        "build/graphics.o", "-o", "build/graphics.bin")
+    (BUILD / "graphics.img").write_bytes(image((BUILD/"graphics.bin").read_bytes()))
 
 
 def engine(ndk, abi):
@@ -203,6 +210,7 @@ def main():
             z.write(BUILD / "lab.bin", "assets/lab.bin", zipfile.ZIP_DEFLATED)
             z.write(BUILD / "lab64.img", "assets/lab64.bin", zipfile.ZIP_DEFLATED)
             z.write(BUILD / "labarm.img", "assets/labarm.bin", zipfile.ZIP_DEFLATED)
+            z.write(BUILD / "graphics.img", "assets/graphics.bin", zipfile.ZIP_DEFLATED)
             z.write(ROOT / "LICENSE", "assets/LICENSE", zipfile.ZIP_DEFLATED)
             z.write(
                 ndk / "toolchains/llvm/prebuilt" / HOST / "NOTICE",

@@ -276,7 +276,9 @@ int main(int argc, char** argv) {
         if(gpu)std::cerr<<"virtio-gpu requests="<<vm.gpu().requests()<<" updates="<<vm.gpu().frameCount()<<" errors="<<vm.gpu().errors()<<"\n";
         if(auto* r=vm.gpu().renderer()){
             auto s=r->stats();
-            std::cerr<<"Layer 3D "<<r->device()<<" batches="<<s.batches<<" draws="<<s.draws<<" vertices="<<s.vertices<<" errors="<<s.errors<<" "<<r->message()<<"\n";
+            std::cerr<<"Layer 3D "<<r->device()<<" batches="<<s.batches<<" draws="<<s.draws<<" vertices="<<s.vertices
+                     <<" buffered="<<s.bufferedDraws<<" uploaded="<<s.bufferBytes<<" readbacks="<<s.readbacks
+                     <<" errors="<<s.errors<<" "<<r->message()<<"\n";
         }
         if (!vm.linuxBoot)
             std::cout << "\n" << vm.screen();

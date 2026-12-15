@@ -26,10 +26,10 @@ python -B tools/build.py
 | `python -B tools/build.py` | `dist/Layer.apk` 和 SHA-256 文件，含 arm64-v8a 与 x86_64 |
 | `python -B tools/build.py --abi arm64-v8a` | `dist/Layer-arm64-v8a.apk` |
 | `python -B tools/build.py --abi x86_64` | `dist/Layer-x86_64.apk` |
-| `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img` 和 `build/labarm.img`，只需 NDK |
+| `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img`、`build/labarm.img` 和 `build/graphics.img`，只需 NDK |
 | `python -B tools/build.py --unsigned` | `build/Layer-unsigned.apk`，留作独立签名 |
 
-APK 包名为 `dev.layer.vm`。脚本编译 Java 和三个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
+APK 包名为 `dev.layer.vm`。脚本编译 Java 和四个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
 
 首次签名构建会在 `.local/` 生成独立的签名密钥和口令。后续构建会复用它们。请保留私密备份，两者都不要提交。自己从另一份源码构建的 APK 默认具有不同签名，无法直接覆盖已安装的另一签名版本。卸载会删除私有虚拟机数据。
 
@@ -44,6 +44,23 @@ python -B tests/check.py --runner-only
 ```
 
 第二条还需要编译器提供 AddressSanitizer 和 UndefinedBehaviorSanitizer。Windows 下需把相应运行库所在目录放到 PATH。第三条只生成 `build/layer-run`，Windows 上扩展名为 `.exe`。
+
+### 显卡和多核
+
+默认测试覆盖双核到八核的部分配置，包括应用处理器上线、核间中断和带 LOCK 前缀的并发读写。加上 `--gpu3d` 会检查演示来宾、纹理、深度、索引边界、缓冲区复用以及画面变化。需要 EGL 和 OpenGL ES 3。在 Windows 上，将 `LAYER_EGL_DIR` 设为包含 `libEGL.dll` 和 `libGLESv2.dll` 的可信驱动目录绝对路径。
+
+```sh
+python -B tests/check.py --sanitize --gpu3d
+build/layer-run build/graphics.img --ram 64 --display 640x480 --gpu3d --steps 16000 --capture build/demo.ppm
+```
+
+要测 Android 实际呈现的连续帧，进入 Layer 的 **设置 → 3D 演示**，保持画面可见且设备亮屏。将下方的 `SERIAL` 换成目标测试设备的 ADB 序列号。工具只采集 Layer 的 SurfaceView 时间戳，部分设备在投屏或息屏时不给出可用数据。使用新的 CSV 文件名以避免覆盖已有样本。
+
+```sh
+python -B tests/android_frames.py --serial SERIAL --seconds 32 --csv build/frames.csv
+```
+
+CPU 时间、来宾绘制次数与屏幕呈现帧数分别统计。此演示的帧率不能预测 Ubuntu 或其他桌面的性能。
 
 ### 使用真实镜像
 
@@ -60,7 +77,13 @@ python -B tests/check.py --debian-arm64 arm64/mini.iso
 python -B tests/check.py --android9 android-x86_64-9.0-r2.iso
 python -B tests/check.py --ubuntu-amd64 ubuntu-24.04-minimal-cloudimg-amd64.img --ubuntu-arm64 ubuntu-24.04-minimal-cloudimg-arm64.img --full
 python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso
+python -B tests/check.py --ubuntu-desktop ubuntu-22.04.5-desktop-amd64.iso --gnome --gpu3d
+python -B tests/check.py --openharmony oh-x86_64.tar.gz
 ```
+
+`--gnome` 会校验原版镜像摘要，再使用双核、2048 MiB、1024 × 768 和暂不加载 Snap 的试用配置启动。测试从串口检查 GNOME X11 会话，另行检查屏幕像素。默认测试 VirtIO 2D，加上 `--gpu3d` 还会核对来宾驱动、绘制次数与错误计数。Windows x64 的可选 `--whp` 模式使用单核硬件虚拟化，适合单独检查兼容性。
+
+`--openharmony` 仅面向 [社区提供的 x86_64_virt phone 包](https://github.com/harmony-contrib/ohos-qemu/releases/tag/v20261213)。测试接受 tar 或 tar.gz。压缩版会解到临时目录，需为约 5.2 GB 的归档和差分盘留出空间。测试检查启动日志、桌面颜色和原始归档摘要。
 
 | 测试输入 | 本次样本的 SHA-256 |
 | --- | --- |
@@ -94,7 +117,8 @@ build/layer-run cirros-0.6.3-x86_64-disk.img --ram 384 --delta build/cirros.delt
 
 - `--ram` 单位为 MiB。`--steps` 限制解释执行的指令数，默认 5000 万，启动发行版通常需要多得多。
 - `--list` 只读列出启动项与分区。`--entry ID` 固定使用列表中的启动项。内核位置或文件系统变化后须重新列出。`--root 1` 选择 `vda1`，`--root 0` 表示没有分区表的整个卷。仅接受已识别的 Linux 根分区，不能和自定义命令行一起使用。
-- `--maintenance` 适用于不带 initrd 的 Linux 系统盘。默认只读挂载并使用 `init=/bin/sh`。`--ubuntu-desktop` 的自动测试检查屏幕、触摸设备、Casper 挂载、试用用户和原盘卷标。GNOME 桌面及交互需另行验证。
+- `--maintenance` 适用于不带 initrd 的 Linux 系统盘。默认只读挂载并使用 `init=/bin/sh`。单独的 `--ubuntu-desktop` 检查屏幕、触摸设备、Casper 挂载、试用用户和原盘卷标。用 `--gnome` 追加桌面检查，交互需另行验证。
+- `--cores 2` 指定 x86-64 内核直启的核心数，`--jit` 和 `--interpret` 选择动态翻译或解释执行。`--gpu` 启用 VirtIO 2D，`--gpu3d` 开启实验 3D，两者都需要 `--display`。
 - `--bits 32` 和 `--bits 64` 按位数选内核。要指定架构，请单独使用 `--arch x86`、`--arch x86_64` 或 `--arch arm64`。镜像不含此架构时会报告错误。
 - `--cmd` 自定义附加内核参数，`--initrd` 指定文件。`--keys` 发送按键，`--upon` 等到串口出现指定文字后再发送。支持多组 `--upon` 和 `--keys`，按顺序分别等待登录提示、shell 等新输出。`--expect` 在最后一次发送之后匹配串口输出并结束，匹配失败会返回非零值。运行器不读取交互式标准输入。
 - `--delta` 指定单独的差分文件。`--blank` 指定已创建的空白 RAW 磁盘，附加的更改保存在同名 `.delta` 文件。`--disk` 从这个目标盘重启。请为每个基础盘使用自己的差分文件。

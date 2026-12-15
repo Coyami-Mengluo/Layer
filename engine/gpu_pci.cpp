@@ -80,6 +80,7 @@ u64 VirtGpu::load(u32 address,int width) const {
 }
 
 void VirtGpu::reset(){
+    disableScanout();
     if(scene)scene->reset();
     rings[0]=rings[1]=Ring{};
     select=status=isr=0;

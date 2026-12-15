@@ -4,6 +4,9 @@ namespace layer {
 void LongCpu::extended(Pref& p) {
     u8 op = byte();
     int n = p.size();
+    if (p.locked && op != 0xab && op != 0xb0 && op != 0xb1 && op != 0xb3 && op != 0xba &&
+        op != 0xbb && op != 0xc0 && op != 0xc1 && op != 0xc7)
+        throw Fault{6};
     if (op >= 0x80 && op <= 0x8f) {
         i32 disp = i32(fetch(4));
         if (test(op))
@@ -243,13 +246,15 @@ void LongCpu::extended(Pref& p) {
             i64 index = op == 0xba ? byte() : sx(reg(p.reg(m), n), n);
             if (op != 0xba && o.k < 0)
                 o.addr += u64((index >> (n == 2 ? 4 : n == 4 ? 5 : 6)) * n);
-            u64 b = 1ULL << (index & (n * 8 - 1)), value = read(o, n);
+            u64 b = 1ULL << (index & (n * 8 - 1));
             int f = op == 0xba ? ((m >> 3) & 7) - 4 : (op >> 3) & 3;
-            if (f < 0)
+            if (f < 0 || (p.locked && !f))
                 throw Fault{6};
+            auto update = [&](u64 v) { return f == 1 ? v | b : f == 2 ? v & ~b : v ^ b; };
+            u64 value = p.locked ? lockedUpdate(o, n, update) : read(o, n);
             flag(CF, value & b);
-            if (f)
-                write(o, n, f == 1 ? value | b : f == 2 ? value & ~b : value ^ b);
+            if (f && !p.locked)
+                write(o, n, update(value));
             break;
         }
         case 0xa4:
@@ -322,7 +327,21 @@ void LongCpu::extended(Pref& p) {
             u8 m = byte();
             auto o = decode(m, p);
             int k = p.reg(m), len = op & 1 ? n : 1;
-            u64 v = read(o, len), b = reg(k, len);
+            u64 b = reg(k, len);
+            if (p.locked) {
+                if (op >= 0xc0) {
+                    u64 old = lockedUpdate(o, len, [&](u64 a) { return alu(0, a, b, len); });
+                    putreg(k, len, old);
+                } else {
+                    const u64 expected = reg(AX, len);
+                    u64 old = lockedUpdate(o, len, [&](u64 a) { return a == expected ? b : a; });
+                    alu(7, expected, old, len);
+                    if (old != expected)
+                        putreg(AX, len, old);
+                }
+                break;
+            }
+            u64 v = read(o, len);
             if (op >= 0xc0) {
                 u64 result = alu(0, v, b, len);
                 // A COW write may fault. Retire the source register only after
@@ -375,6 +394,14 @@ void LongCpu::extended(Pref& p) {
             if (o.k >= 0 || ((m >> 3) & 7) != 1)
                 throw Fault{6};
             int w = n == 8 ? 8 : 4;
+            if (w == 8 && (o.addr & 15))
+                throw Fault{13, 0};
+            if (p.locked)
+                serialize();
+            // Both halves require write access even on a failed comparison.
+            // Probe the whole operand before either half can be modified.
+            (void)translate(o.addr, true);
+            (void)translate(o.addr + w * 2 - 1, true);
             u64 lo = read(o, w), hi = mem(o.addr + w, w);
             flag(ZF, lo == reg(AX, w) && hi == reg(DX, w));
             if (flags & ZF) {

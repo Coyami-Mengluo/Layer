@@ -269,6 +269,38 @@ public final class ConsoleTest {
         cap.reset();
         require(cap.remaining(400000000L, 409000000L, 12000) == 0, "slow host");
         require(new Pacer(0).remaining(1, 2, 60000) == 0, "unlimited mode");
+        Pacer video = new Pacer(0);
+        int frames = 0;
+        for (long ns = 0; ns < 10_000_000_000L; ns += 1_500_000L)
+            if (video.frame(ns, true, false, false))
+                frames++;
+        require(frames == 600, "batch rounding must not lower the 60 Hz display rate");
+        require(video.frame(20_000_000_000L, true, false, false)
+                        && !video.frame(20_000_000_001L, true, false, false),
+                "drop missed frames without a burst");
+        require(video.frame(20_000_000_002L, true, false, true), "final frame is never skipped");
+        video.reset();
+        require(video.frame(1, false, false, false) && !video.frame(16_700_000L, false, false, false)
+                        && video.frame(16_700_001L, true, false, false),
+                "reset and switch to graphics");
+        require(video.frame(32_700_000L, true, true, false), "sleeping guest near a frame boundary");
+        require(cap.adapt(12000, 1, false) == 12000 && video.adapt(480000, 1, true) == 480000,
+                "maximum JNI batch");
+        require(video.adapt(3000, 90_000_000L, true) == 1024
+                        && video.adapt(24000, 12_000_000L, true) == 6000
+                        && video.adapt(40000, 1_600_000L, true) == 40000,
+                "input latency and minimum JNI batch");
+        video.reset();
+        long interval = 318176L * 1_000_000_000L / 19_090_912L;
+        require(video.idle(0, 5_000_000L, 318176, 1) == interval - 5_000_000L,
+                "frame upload already consumed part of timer period");
+        require(video.idle(interval + 100000, interval + 300000, 318176, 1) == interval - 300000,
+                "do not accumulate timer drift");
+        video.running();
+        require(video.idle(30, 30, 318176, 8) == interval / 8
+                        && video.idle(40, 40, 0, 1) == 12_000_000L
+                        && video.idle(60, 60, Long.MAX_VALUE, 1) == 18_000_000L,
+                "bound idle times");
         Pacer.Meter meter = new Pacer.Meter();
         require(meter.due(500) && meter.mips() == -1, "no throughput estimate before first sample");
         meter.sample(500, 20_000_000_000L);

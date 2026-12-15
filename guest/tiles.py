@@ -11,6 +11,18 @@ WIDTH, HEIGHT = 640, 480
 FRAMES = 480
 
 
+def image(code, delay=0):
+    """A minimal 64-bit boot header and a private PCI driver with its scene data."""
+    header = bytearray(1536)
+    header[0x1F1] = 1
+    header[510:512] = b"\x55\xaa"
+    header[0x201] = 0x7f
+    header[0x202:0x206] = b"HdrS"
+    header[0x206:0x208] = b"\x0c\x02"
+    header[0x211] = header[0x236] = 1
+    return bytes(header) + code + scene(delay)
+
+
 def words(*values):
     return struct.pack(f"<{len(values)}I", *values)
 
@@ -159,11 +171,36 @@ DCL TEMP[0]
     return begin+words(0),len(indices)//2-6,len(vertices)//64
 
 
-def scene(delay=900000):
+def scene(delay=900000, variant=None):
     begin,n,points=setup()
     update=cmd(12,words(0,0)+transform(0))
     clear=cmd(7,words(7)+floats(.044,.065,.12,1.)+struct.pack("<d",1.)+words(0))
     draw=cmd(8,words(6,n,4,1,1,0,0,0,0,0,points-1,0))
     flush=request(0x104,words(0,0,WIDTH,HEIGHT,1,0))
+    if variant:
+        # Draw once to populate the host caches before replacing any data.
+        begin=begin[:-4]+submit(update+clear+draw)+words(0)
+        if variant in ("partial","bad-index"):
+            vertex,indices=geometry()
+            data=indices[:4] if variant=="partial" else words(0xffffffff)
+            update+=cmd(9,words(4,0,0,0,0,12,0,0,4,1,1)+data)
+            if variant=="partial":
+                update+=cmd(9,words(3,0,0,0,0,64,0,0,8,1,1)+vertex[64:72])
+        elif variant=="copy-index":
+            # Copy the invalid sentinel at the head of the index buffer over
+            # the first pair of valid indices after the cached draw.
+            update+=cmd(17,words(4,0,12,0,0,4,0,0,0,0,4,1,1))
+        elif variant=="packed":
+            # Offset vertices by one and compensate with baseVertex=-1.
+            _,indices=geometry()
+            shifted=b"".join(struct.pack("<H",i+1) for (i,) in struct.iter_unpack("<H",indices))
+            update+=cmd(9,words(4,0,0,0,0,12,0,0,len(shifted),1,1)+shifted)
+            draw=cmd(8,words(6,n,4,1,1,0xffffffff,0,0,0,0,points-1,0))
+        elif variant in ("depth","feedback"):
+            if variant=="depth":
+                update+=cmd(5,words(1,0,11))
+            update+=cmd(1,words(20,2,19,0,0,0xa00),6)+cmd(10,words(1,0,20))
+        else:
+            raise ValueError(variant)
     return (begin+submit(update+clear+draw)+flush+words(0,FRAMES,delay)
             + b"".join(transform(i+1) for i in range(FRAMES)))

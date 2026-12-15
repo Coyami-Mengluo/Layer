@@ -8,7 +8,7 @@ namespace layer::gfx {
 namespace {
 constexpr Id tex2d=0x0de1,framebuffer=0x8d40,color0=0x8ce0,depthStencil=0x821a;
 constexpr Id rgba=0x4000,depthBit=0x100,stencilBit=0x400;
-constexpr Id nearest=0x2600,linear=0x2601,arrayBuffer=0x8892;
+constexpr Id nearest=0x2600,linear=0x2601,arrayBuffer=0x8892,indexBuffer=0x8893;
 constexpr Id depthTest=0xb71,stencilTest=0xb90,scissorTest=0xc11,blendTest=0xbe2;
 Id equation(unsigned i){
     constexpr Id modes[]={0x8006,0x800a,0x800b,0x8007,0x8008};
@@ -172,15 +172,16 @@ void Pipeline::bindTexture(Context& ctx,Batch& b,unsigned unit){
     auto& stage=b.stages[1];
     auto& view=b.lookup(6,stage.views[unit]).words;
     auto& image=access(ctx,view[1]);
-    ensure(!image.depth() && view[1]!=b.lookup(8,b.color).words[1],"invalid feedback");
+    ensure(view[1]!=b.lookup(8,b.color).words[1] &&
+           (!b.depth || view[1]!=b.lookup(8,b.depth).words[1]),"invalid feedback");
     gl.ActiveTexture(0x84c0+unit);
     texture(image);
     u32 mode=stage.samplers[unit]?b.lookup(7,stage.samplers[unit]).words[1]:0;
     auto wrap=[](unsigned n){return n==0?0x2901:n==4?0x8370:0x812f;};
     gl.TexParameteri(tex2d,0x2802,wrap(mode&7));
     gl.TexParameteri(tex2d,0x2803,wrap((mode>>3)&7));
-    gl.TexParameteri(tex2d,0x2800,(mode&(1<<13))?linear:nearest);
-    gl.TexParameteri(tex2d,0x2801,(mode&(1<<9))?linear:nearest);
+    gl.TexParameteri(tex2d,0x2800,!image.depth() && (mode&(1<<13))?linear:nearest);
+    gl.TexParameteri(tex2d,0x2801,!image.depth() && (mode&(1<<9))?linear:nearest);
     constexpr Id channels[]={0x1903,0x1904,0x1905,0x1906,0,1};
     for(unsigned i=0;i<4;++i){
         auto swizzle=(view[5]>>(3*i))&7;
@@ -197,44 +198,82 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
     u32 attr=u32(layout.size()-1)/4;
     ensure(attr && count<=budget/attr,"draw budget");
     budget-=count*attr;
-    u32 indexStride=b.indices.stride;
-    const u8* index=nullptr;
+    // Validate the entire fetch first. An index is always relative to a
+    // private, bounds-checked resource. No client memory pointers are used.
+    struct Attribute {
+        ImageData* image;
+        size_t start;
+        unsigned width, components, stride;
+    };
+    std::array<Attribute,16> inputs{};
+    ImageData* indices=nullptr;
+    size_t first=0;
+    const u32 indexStride=b.indices.stride;
+    i64 bias=0,lo=p[0],hi=lo+count-1;
+    auto element=[&](unsigned i)->u32 {
+        auto* q=indices->pixels.data()+first+size_t(i)*indexStride;
+        return indexStride==1?*q:indexStride==2?le16(q):le32(q);
+    };
     if(p[3]){
-        auto& indices=access(ctx,b.indices.id);
-        // VirGL v1 sends the first index in DRAW_VBO units and mirrors it
-        // in bytes in SET_INDEX_BUFFER. Adding both skips alternate quads.
-        const u64 first=p[0]?u64(p[0])*indexStride:b.indices.position;
-        ensure(!indices.target && indexStride && first+u64(count)*indexStride<=indices.pixels.size(),"index range");
-        index=indices.pixels.data()+first;
+        indices=&access(ctx,b.indices.id);
+        // VirGL v1 mirrors a nonzero first index in SET_INDEX_BUFFER.
+        first=p[0]?size_t(p[0])*indexStride:b.indices.position;
+        ensure(!indices->target && indexStride &&
+               first+size_t(count)*indexStride<=indices->pixels.size(),"index range");
+        auto& cache=indices->indices;
+        if(cache.count!=count || cache.start!=first || cache.width!=indexStride){
+            u32 low=UINT32_MAX,high=0;
+            for(unsigned i=0;i<count;++i){
+                auto v=element(i);
+                low=std::min(low,v);
+                high=std::max(high,v);
+            }
+            cache={first,indexStride,count,low,high};
+        }
+        bias=i32(p[5]);
+        lo=cache.low+bias;
+        hi=cache.high+bias;
     }
-    // Expand the validated indices into a bounded, packed stream. Guest
-    // offsets never reach a GL pointer argument or index buffer on the host.
-    vertices.resize(size_t(count)*attr*4);
+    ensure(lo>=0 && hi<=UINT32_MAX,"vertex index");
+    u64 base=indices?u64(bias):p[0];
+    bool buffered=!indices || (bias>=0 && first%indexStride==0);
+    size_t needed=indices && !indices->buffer?indices->pixels.size():0;
     for(unsigned a=0;a<attr;++a){
         auto format=layout[4+4*a];
         bool fp=format>=28 && format<=31;
         bool shorts=format>=60 && format<=63;
         ensure(fp || shorts || (format>=64 && format<=67),"vertex format");
-        auto components=format-(fp?27:shorts?59:63);
-        unsigned element=components*(fp?4:shorts?2:1);
-        auto v=b.vertices[layout[3+4*a]];
+        unsigned components=format-(fp?27:shorts?59:63);
+        unsigned width=fp?4:shorts?2:1;
+        const auto v=b.vertices[layout[3+4*a]];
         auto& buf=access(ctx,v.id);
         ensure(!buf.target,"vertex buffer");
-        u64 start=u64(v.position)+layout[1+4*a];
-        ensure(start+element<=buf.pixels.size(),"vertex offset");
-        const u64 available=buf.pixels.size()-start-element;
-        for(u32 i=0;i<count;++i){
-            i64 vertex=i64(p[0])+i;
-            if(index){
-                auto* q=index+i*indexStride;
-                vertex=i64(indexStride==1?*q:indexStride==2?le16(q):le32(q))+i32(p[5]);
+        size_t start=size_t(v.position)+layout[1+4*a];
+        size_t end=start+components*width;
+        ensure(end<=buf.pixels.size() && u64(hi)*v.stride<=buf.pixels.size()-end,"vertex range");
+        inputs[a]={&buf,start,width,components,v.stride};
+        // The CPU packing path handles negative bases, large strides,
+        // repeated attributes and layouts unaligned for the mobile driver.
+        buffered&=v.stride && v.stride<=2048 && v.stride%width==0 && start%width==0;
+        if(!buf.buffer && &buf!=indices){
+            bool seen=false;
+            for(unsigned k=0;k<a;++k)seen|=inputs[k].image==&buf;
+            if(!seen)needed+=buf.pixels.size();
+        }
+    }
+    buffered&=needed<=bufferLimit-resident;
+    if(!buffered){
+        vertices.resize(size_t(count)*attr*4);
+        for(unsigned i=0;i<count;++i){
+            size_t vertex=indices?size_t(element(i)+bias):size_t(p[0])+i;
+            for(unsigned a=0;a<attr;++a){
+                auto& v=inputs[a];
+                const auto* src=v.image->pixels.data()+v.start+vertex*v.stride;
+                auto* dst=vertices.data()+4*(i*attr+a);
+                for(unsigned k=0;k<4;++k)
+                    dst[k]=k>=v.components?float(k==3):v.width==4?std::bit_cast<float>(le32(src+k*4)):
+                         v.width==2?float(int16_t(le16(src+k*2))):float(src[k])/255.f;
             }
-            ensure(vertex>=0 && vertex<=UINT32_MAX && u64(vertex)*v.stride<=available,"vertex range");
-            const auto* src=buf.pixels.data()+start+u64(vertex)*v.stride;
-            auto* dst=vertices.data()+4*(i*attr+a);
-            for(unsigned k=0;k<4;++k)
-                dst[k]=k>=components?float(k==3):fp?std::bit_cast<float>(le32(src+k*4)):
-                     shorts?float(int16_t(le16(src+k*2))):float(src[k])/255.f;
         }
     }
     auto program=link(b);
@@ -266,16 +305,35 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
         bindTexture(ctx,b,k);
         gl.Uniform1i(gl.GetUniformLocation(program,("s"+std::to_string(k)).c_str()),k);
     }
-    gl.BindBuffer(arrayBuffer,stream);
-    gl.BufferData(arrayBuffer,ptrdiff_t(vertices.size()*4),vertices.data(),0x88e0);
+    if(buffered && indices)bindBuffer(*indices,indexBuffer);
+    else gl.BindBuffer(indexBuffer,0);
+    if(!buffered){
+        gl.BindBuffer(arrayBuffer,stream);
+        check("stream buffer");
+        gl.BufferData(arrayBuffer,ptrdiff_t(vertices.size()*4),vertices.data(),0x88e0);
+        stats.bufferBytes+=vertices.size()*4;
+    }
+    ImageData* last=nullptr;
     for(unsigned i=0;i<16;++i){
         if(i>=attr){gl.DisableVertexAttribArray(i);continue;}
         gl.EnableVertexAttribArray(i);
-        gl.VertexAttribPointer(i,4,0x1406,0,int(attr*16),reinterpret_cast<const void*>(uintptr_t(i*16)));
+        if(buffered){
+            auto& v=inputs[i];
+            if(v.image!=last)bindBuffer(*v.image,arrayBuffer);
+            last=v.image;
+            const Id type=v.width==4?0x1406:v.width==2?0x1402:0x1401;
+            const uintptr_t offset=v.start+base*v.stride;
+            gl.VertexAttribPointer(i,int(v.components),type,v.width==1,int(v.stride),
+                                   reinterpret_cast<const void*>(offset));
+        }else gl.VertexAttribPointer(i,4,0x1406,0,int(attr*16),reinterpret_cast<const void*>(uintptr_t(i*16)));
     }
     check("draw state");
-    gl.DrawArrays(mode,0,count);
+    if(buffered && indices){
+        const Id type=indexStride==4?0x1405:indexStride==2?0x1403:0x1401;
+        gl.DrawElements(mode,count,type,reinterpret_cast<const void*>(first));
+    }else gl.DrawArrays(mode,0,count);
     check("draw");
+    if(buffered)++stats.bufferedDraws;
     ++stats.draws;stats.vertices+=count;
 }
 
@@ -287,6 +345,7 @@ void Pipeline::blit(Context& ctx,Words p,bool copy){
                p[10]<=dst.pixels.size()-p[2] && p[10]<=src.pixels.size()-p[7],"buffer copy bounds");
         account(p[10]);
         std::memmove(dst.pixels.data()+p[2],src.pixels.data()+p[7],p[10]);
+        dst.dirty(p[2],p[10]);
         return;
     }
     u32 to=p[copy?1:4],from=p[copy?6:13];

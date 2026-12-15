@@ -47,7 +47,8 @@ void LongCpu::sharedWrite(u8* p,int n,u64 v) {
 // Bits 0..7 mark running CPUs. Each request removes its own bit and adds
 // busRequest, so concurrent requesters cannot wait for one another's bit.
 // Once all running CPUs are parked, only the holder of bit 8 may touch the
-// bus. LOCK, memory XCHG, DMA, MMIO and port accesses use the same protocol.
+// bus. Split LOCK/XCHG, DMA, MMIO and port accesses use this protocol.
+// Locked operations inside a single word use a full-barrier CAS instead.
 void LongCpu::reserve() {
     const u32 bit=1u<<core;
     gate->fetch_add(busRequest-bit);

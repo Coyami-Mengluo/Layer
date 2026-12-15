@@ -749,7 +749,7 @@ void LongCpu::step() {
                 p.rex = 0;
                 continue;
             case 0xf0:
-                serialize();
+                p.locked = true;
                 p.rex = 0;
                 continue;
             case 0xf2:
@@ -761,6 +761,10 @@ void LongCpu::step() {
         break;
     }
     rex = p.rex != 0;
+    if (p.locked && !(op < 0x38 && (op & 7) <= 1) && op != 0x0f && op != 0x80 &&
+        op != 0x81 && op != 0x83 && op != 0x86 && op != 0x87 && op != 0xf6 &&
+        op != 0xf7 && op != 0xfe && op != 0xff)
+        throw Fault{6};
     if (op==0xc4 || op==0xc5) {
         vex(op,p);
         return;
@@ -778,6 +782,11 @@ void LongCpu::step() {
             u8 m = byte();
             int j = p.reg(m);
             Arg o = decode(m, p);
+            if (p.locked) {
+                const u64 rhs = reg(j, n);
+                lockedUpdate(o, n, [&](u64 a) { return alu(fn, a, rhs, n); });
+                return;
+            }
             u64 a = read(o, n), b = reg(j, n);
             if (op & 2)
                 std::swap(a, b);
@@ -900,6 +909,12 @@ void LongCpu::step() {
             auto o = decode(m, p, op == 0x83 ? 1 : std::min(n, 4));
             int f = (m >> 3) & 7;
             u64 b = op == 0x83 ? u64(i8(byte())) : imm(n);
+            if (p.locked) {
+                if (f == 7)
+                    throw Fault{6};
+                lockedUpdate(o, n, [&](u64 a) { return alu(f, a, b, n); });
+                break;
+            }
             u64 v = alu(f, read(o, n), b, n);
             if (f != 7)
                 write(o, n, v);
@@ -919,9 +934,14 @@ void LongCpu::step() {
             if (op < 0x86)
                 alu(4, read(o, n), reg(j, n), n);
             else if (op < 0x88) {
-                if (o.k<0) serialize();
-                u64 v = read(o, n);
-                write(o, n, reg(j, n));
+                const u64 rhs = reg(j, n);
+                u64 v;
+                if (o.k < 0 || p.locked)
+                    v = lockedUpdate(o, n, [rhs](u64) { return rhs; });
+                else {
+                    v = read(o, n);
+                    write(o, n, rhs);
+                }
                 putreg(j, n, v);
             } else if (op & 2)
                 putreg(j, n, read(o, n));
@@ -1146,6 +1166,12 @@ void LongCpu::step() {
             u8 m = byte();
             int f = (m >> 3) & 7;
             auto o = decode(m, p, f <= 1 ? std::min(n, 4) : 0);
+            if (p.locked) {
+                if (f != 2 && f != 3)
+                    throw Fault{6};
+                lockedUpdate(o, n, [&](u64 v) { return f == 2 ? ~v : alu(5, 0, v, n); });
+                break;
+            }
             u64 v = read(o, n);
             switch (f) {
                 case 0:
@@ -1193,9 +1219,14 @@ void LongCpu::step() {
             u8 m = byte();
             int f = (m >> 3) & 7;
             auto o = decode(m, p);
+            if (p.locked && f >= 2)
+                throw Fault{6};
             if (f < 2) {
                 bool c = flags & CF;
-                write(o, n, alu(f ? 5 : 0, read(o, n), 1, n));
+                if (p.locked)
+                    lockedUpdate(o, n, [&](u64 a) { return alu(f ? 5 : 0, a, 1, n); });
+                else
+                    write(o, n, alu(f ? 5 : 0, read(o, n), 1, n));
                 flag(CF, c);
             } else if (n == 1)
                 throw Fault{6};

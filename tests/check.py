@@ -20,6 +20,7 @@ from pathlib import Path
 from formats import compressed, eltorito, install_iso, linux_disk, pe_header, qcow2
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"guest"))
 BUILD = ROOT / "build"
 JAVA = ROOT / "app/src/main/java/dev/layer/vm"
 EXE = ".exe" if os.name == "nt" else ""
@@ -261,6 +262,7 @@ def fixtures(tmp):
     for bits in (32, 64):
         direct_kernel(tmp, tool, bits)
     direct_kernel(tmp,tool,64,"Smp")
+    direct_kernel(tmp,tool,64,"Locks")
     direct_kernel(tmp,tool,64,"Wide")
     direct_kernel(tmp,tool,64,"Screen")
     direct_kernel(tmp,tool,64,"3D")
@@ -425,6 +427,7 @@ def capture_test(runner, tmp):
 
 def graphics_test(runner,tmp,whp):
     """Verify the full guest PCI path, not just a host-side GL draw."""
+    from tiles import scene
     frames=[]
     image=tmp / "direct3D.bin"
     for index,steps in enumerate((250000, 194000000)):
@@ -450,9 +453,55 @@ def graphics_test(runner,tmp,whp):
         if min(blue,teal,pale)<150:
             raise RuntimeError(f"Missing geometry {blue}, {teal}, {pale}")
         frames.append(pixels)
+        buffered=re.search(r"buffered=(\d+) uploaded=(\d+)",metrics)
+        if not buffered or buffered[1]!=draws[1]:
+            raise RuntimeError("3D guest failed to use GPU buffers")
+        if not index:
+            first_upload=int(buffered[2])
+        elif int(buffered[2])!=first_upload:
+            raise RuntimeError("Static vertex/index buffers uploaded again")
         print(next(line for line in metrics.splitlines() if line.startswith("Layer 3D ")))
     if sum(a!=b for a,b in zip(*frames))<35000:
         raise RuntimeError("3D uniform update did not move the scene")
+    payload=image.read_bytes()
+    data=scene()
+    if not payload.endswith(data):
+        raise RuntimeError("Unexpected graphics fixture")
+    head=payload[:-len(data)]
+    for name in ("partial","packed","depth","bad-index","copy-index","feedback"):
+        guest=tmp/f"{name}.bin"
+        output=tmp/f"{name}.ppm"
+        guest.write_bytes(head+scene(variant=name))
+        p=run(runner,guest,"--ram",64,"--gpu3d","--display","640x480","--steps",250000,
+              "--capture",output,capture_output=True,timeout=30)
+        info=p.stderr.decode(errors="replace")
+        if name in ("bad-index","copy-index","feedback"):
+            expected="invalid feedback" if name=="feedback" else "vertex range"
+            if b"!" not in p.stdout or expected not in info:
+                raise RuntimeError(f"Unexpected handling of {name}: {info}")
+            continue
+        if info.count("errors=0")!=2 or "draws=2 " not in info:
+            raise RuntimeError(f"Invalid {name} draw: {info}")
+        frame=output.read_bytes()[len(header):]
+        if name!="depth" and frame!=frames[0]:
+            raise RuntimeError(f"GPU and packed paths disagree on {name}")
+        if name=="partial" and f"uploaded={first_upload+12} " not in info:
+            raise RuntimeError(f"Unexpected upload extent: {info}")
+        if name=="depth" and (frame==frames[0] or len(set(frame[::37]))<30):
+            raise RuntimeError("Depth texture was not sampled")
+    print("GPU buffer reuse, partial edits, fallback, bounds and depth OK")
+    # The bundled demo sleeps until IRQ0. It must keep animating without
+    # executing the busy-loop fixture's millions of guest instructions.
+    animated = tmp / "demo.ppm"
+    demo = run(runner, ROOT / "build/graphics.img", "--ram", 64, "--display", "640x480",
+               "--gpu3d", "--steps", 16000, "--capture", animated,
+               capture_output=True, timeout=30)
+    stats = demo.stderr.decode(errors="replace")
+    count = re.search(r"draws=(\d+)", stats)
+    if (b"3D" not in demo.stdout or b"!" in demo.stdout or not count or int(count[1]) < 250
+            or stats.count("errors=0") != 2 or not animated.read_bytes().startswith(header)):
+        raise RuntimeError(f"Timer-driven graphics demo failed: {stats}")
+    print(f"Bundled timer-driven 3D demo OK ({count[1]} draws)")
     if whp:
         run(runner,image,"--ram",64,"--gpu3d","--display","640x480",
             "--whp",4,"--expect","3D",timeout=30)

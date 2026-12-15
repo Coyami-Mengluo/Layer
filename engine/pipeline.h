@@ -15,6 +15,15 @@ struct Level {
 };
 struct ImageData {
     Id texture=0;
+    Id buffer=0;
+    size_t dirtyBegin=0,dirtyEnd=0;
+    // The range was computed from this resource's actual index bytes.
+    // Discard it on any write, including copies and partial DMA.
+    struct IndexRange {
+        size_t start=0;
+        u32 width=0,count=0,low=0,high=0;
+    } indices;
+    void dirty(size_t offset,size_t length);
     u32 target=0, format=0, flags=0, bpp=0;
     bool changed=false;
     u32 rendered=0; // GPU-dirty mip levels
@@ -75,6 +84,8 @@ struct Pipeline {
     std::map<u32,ImageData> images;
     std::map<u32,Context> contexts;
     static constexpr size_t capacity=192u<<20;
+    static constexpr size_t bufferLimit=48u<<20;
+    size_t resident=0;
     size_t allocated=0;
     Id frame=0,readFrame=0,stream=0;
     Bytes scratch;
@@ -101,6 +112,8 @@ struct Pipeline {
     ImageData& access(const Context& ctx,u32 id);
     void inlineWrite(ImageData&,const Upload&,std::span<const u8> src);
     void texture(ImageData&);
+    void bindBuffer(ImageData& data,Id target);
+    void freeStorage(ImageData& image);
     void download(ImageData&);
     void check(View step);
     void target(Context& ctx,Batch& b);

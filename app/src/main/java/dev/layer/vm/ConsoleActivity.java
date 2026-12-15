@@ -29,12 +29,13 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private volatile String problem;
     private TextView state;
     private FrameLayout buttons;
-    private boolean ready, extra, ctrl, immersive;
+    private volatile boolean ready;
+    private boolean extra, ctrl, immersive;
     private String title;
     private boolean wasPaused;
     private FrameLayout panel;
     private LinearLayout loading;
-    private TextView loadingTitle;
+    private TextView loadingTitle, loadingInfo;
     private int verifying = -1;
     private static final ExecutorService cpu = Executors.newSingleThreadExecutor();
 
@@ -142,7 +143,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             loadingTitle = center(loadingText(), 16, 600, PAPER);
             add(loading, loadingTitle, MATCH, WRAP);
             gap(loading, 8);
-            add(loading, center(guest.arch() + "   ·   " + guest.ram + " MiB", 13, 450, MIST), MATCH, WRAP);
+            loadingInfo = center(bootInfo(), 13, 450, MIST);
+            add(loading, loadingInfo, MATCH, WRAP);
             gap(loading, 21);
             ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             bar.setIndeterminate(true);
@@ -322,7 +324,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 add(inner,label("绘制 "+draws+"   ·   回读 "+readbacks+faults,13,500,MIST),MATCH,WRAP);
             }
         }
-        if (ready && meter.mips() >= 0) {
+        if (meter.mips() >= 0) {
             long t = meter.seconds();
             gap(inner, 5);
             String duration =
@@ -418,6 +420,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                               : (restoring ? "正在恢复 " : "正在启动 ") + guest.name;
     }
 
+    private String bootInfo() {
+        if (meter.mips() < 0)
+            return guest.arch() + "   ·   " + guest.ram + " MiB";
+        long seconds = meter.seconds();
+        return String.format(java.util.Locale.ROOT, "%s   ·   %d:%02d   ·   %d MIPS",
+                guest.arch(), seconds / 60, seconds % 60, meter.mips());
+    }
+
     private boolean progress(int percent) {
         if (quit)
             return false;
@@ -464,7 +474,6 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 seenScreen = w > 0 && (bits & Terminal.SCREEN_SEEN) != 0;
                 screenRequested = w > 0 && (bits & Terminal.SCREEN_REQUESTED) != 0;
             }
-            long next = 0;
             int lastMode = restored ? -2 : -1, lastPointer = -1;
             while (!quit || saving) {
                 if (saving) {
@@ -497,21 +506,31 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 long start = System.nanoTime();
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
                 int result = Core.run(handle, batch, guest.idleScale);
+                long finished = System.nanoTime();
                 int source = Core.display(handle);
                 boolean showVideo = source == 1 && w>0 && screenRequested;
+                boolean animated = source == 2 || showVideo;
+                if (result == 0) {
+                    pacer.running();
+                    batch = pacer.adapt(batch, finished - start, animated);
+                }
                 long now = SystemClock.uptimeMillis();
                 if (meter.due(now)){
                     meter.sample(now, Core.count(handle));
                     online=Core.online(handle);
                     translated=Core.translated(handle);
+                    if (!ready && meter.mips() >= 0)
+                        ui.post(() -> {
+                            if (!quit && !ready && loadingInfo != null)
+                                loadingInfo.setText(bootInfo());
+                        });
                     if(guest.gpuMode()==2) {
                         draws=Core.draws(handle);
                         readbacks=Core.readbacks(handle);
                         graphicsErrors=Core.graphicsErrors(handle);
                     }
                 }
-                if (!posted.get() && (now >= next || result >= 2)) {
-                    next = now + (source == 2 || showVideo ? 16 : 32);
+                if (!posted.get() && pacer.frame(finished, animated, result == 1, result >= 2)) {
                     byte[] data = Core.frame(handle);
                     if (source == 1 && data != null) {
                         serial.receive(data);
@@ -563,6 +582,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                                     if (loading != null) {
                                         loading.setVisibility(View.GONE);
                                         loading = null;
+                                        loadingInfo = loadingTitle = null;
                                     }
                                 }
                             }
@@ -576,8 +596,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     break;
                 }
                 if (result == 1) {
-                    pacer.reset();
-                    Thread.sleep(12);
+                    long ticks = guest.canTranslate() ? Core.idleTicks(handle) : 0;
+                    long sleep = pacer.idle(start, System.nanoTime(), ticks, guest.idleScale);
+                    if (sleep > 0)
+                        java.util.concurrent.locks.LockSupport.parkNanos(sleep);
                 } else if (guest.maxMips > 0) {
                     long remaining = pacer.remaining(start, System.nanoTime(), Core.count(handle) - count);
                     if (remaining > 100000)

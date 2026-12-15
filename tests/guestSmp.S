@@ -64,7 +64,7 @@ protected:
 
 .code64
 worker:
-#ifndef LAYER_SPEED
+#if !defined(LAYER_SPEED) && !defined(LAYER_LOCKS)
     mov eax,1
     cpuid
     shr ebx,24

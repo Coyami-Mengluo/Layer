@@ -754,6 +754,18 @@ void checkGpu() {
     point(3,UINT32_MAX,UINT32_MAX);
     require(stage()==(65ULL<<48|129ULL<<32|4ULL<<16|68) &&
             !le32(mirror.data()+4*(65+4*320)),"offscreen cursor");
+    auto clear=[&]{
+        require(!vm->gpu().scanning() && stage()==(320ULL<<32|200) &&
+                std::all_of(mirror.begin(),mirror.end(),[](u8 v){return !v;}) && !stage(),
+                "replace the last scanout once");
+    };
+    submit(0x103,{0,0,0,0,0,0});
+    clear();
+    submit(0x103,{0,0,320,200,0,5});
+    require(stage()==(320ULL<<32|200) && le32(mirror.data()+4096)==0xabcdef,
+            "re-enable with a complete frame");
+    submit(0x102,{5,0});
+    clear();
     put16(vm->ram.data()+desc+14,0);
     put16(vm->ram.data()+avail+2,++sequence);
     write(0x100,2,0);
@@ -871,6 +883,28 @@ void checkSmp() {
             for(unsigned i=0;i<cpus;++i)
                 require(le64(result+8+8*i)==2048,"unique CPU IDs");
         }
+    }
+    Image locked("directLocks.bin");
+    Disk shared(locked);
+    auto lockProfile=inspect(locked);
+    for(unsigned cpus:{2u,3u,4u,8u}){
+        auto vm=std::make_unique<Machine>(64);
+        vm->setCores(cpus);
+        vm->translateBlocks=(cpus!=3);
+        vm->boot(locked,shared,lockProfile);
+        vm->run(10000000);
+        auto* result=vm->ram.data()+0x40000;
+        const u32 total=2049*cpus, bits=(1u<<cpus)-1;
+        require(vm->halted && vm->error.empty() && vm->online()==cpus,
+                "locked workload: "+vm->error+vm->status());
+        require(le32(result)==total && le32(result+4)==total,"adjacent LOCK updates");
+        for(unsigned i=0;i<8;++i)
+            require(result[8+i]==(i<cpus?1:0),"locked byte lanes");
+        require(le32(result+16)==total && le32(result+20)==total,"CMPXCHG retry and ADC");
+        require(le32(result+24)==bits && le32(result+28)==bits && le64(result+32)==0-u64(total),
+                "atomic bit ops and sign extension");
+        require(!le32(result+40) && le32(result+44)==128*cpus,"XCHG mutual exclusion");
+        require(le32(result+63)==3*cpus && le32(result+4095)==cpus,"split bus lock");
     }
     std::cout<<"xAPIC, 2..8-core startup, LOCK and SMP restore OK\n";
 }

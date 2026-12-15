@@ -27,6 +27,15 @@ size_t rowStride(const Upload& r,size_t width){
 
 bool ImageData::color()const{return target && (format==1 || format==2 || format==67 || format==134);}
 bool ImageData::depth()const{return target && (format==16 || format==19 || format==21);}
+void ImageData::dirty(size_t offset,size_t length){
+    if(!length)return;
+    if(!target){
+        indices.count=0;
+        dirtyBegin=changed?std::min(dirtyBegin,offset):offset;
+        dirtyEnd=changed?std::max(dirtyEnd,offset+length):offset+length;
+    }
+    changed=true;
+}
 bool ImageData::valid(const Upload& r)const{
     if(r.level>=levels.size() || r.z || r.depth!=1 || !r.width || !r.height)return false;
     auto& l=levels[r.level];
@@ -53,8 +62,7 @@ void Pipeline::reset(){
     for(auto& [_,ctx]:contexts)
         for(auto& s:ctx.sessions)discard(s.second);
     contexts.clear();
-    for(auto& [_,resource]:images)
-        if(resource.texture)gl.DeleteTextures(1,&resource.texture);
+    for(auto& [_,resource]:images)freeStorage(resource);
     images.clear();
     allocated=0;
     sessions=objectCount=shaderCount=programCount=0;
@@ -103,14 +111,56 @@ void Pipeline::create(const u8* p){
     }
     ensure(bytes<=capacity-allocated,"3D memory limit");
     r.pixels.resize(bytes);
-    r.changed=true;
+    r.dirty(0,bytes);
     images.emplace(id,std::move(r));
     allocated+=bytes;
 }
+void Pipeline::freeStorage(ImageData& image){
+    if(image.texture)gl.DeleteTextures(1,&image.texture);
+    if(image.buffer){
+        gl.DeleteBuffers(1,&image.buffer);
+        resident-=image.pixels.size();
+    }
+}
+
+// Resource storage stays on the GPU until destruction. The host buffer is
+// always populated from the private, validated copy, never guest addresses.
+void Pipeline::bindBuffer(ImageData& image,Id target){
+    ensure(!image.target,"buffer type");
+    if(!image.buffer){
+        ensure(image.pixels.size()<=bufferLimit-resident,"resident buffer budget");
+        Id object=0;
+        gl.GenBuffers(1,&object);
+        ensure(object!=0,"GL buffer limit");
+        try{
+            gl.BindBuffer(target,object);
+            check("bind new buffer");
+            gl.BufferData(target,ptrdiff_t(image.pixels.size()),image.pixels.data(),0x88e8);
+            check("allocate buffer");
+        }catch(...){
+            gl.DeleteBuffers(1,&object);
+            throw;
+        }
+        image.buffer=object;
+        resident+=image.pixels.size();
+        stats.bufferBytes+=image.pixels.size();
+    }else{
+        gl.BindBuffer(target,image.buffer);
+        check("bind data buffer");
+        if(!image.changed)return;
+        auto from=image.dirtyBegin,to=image.dirtyEnd;
+        ensure(from<to && to<=image.pixels.size(),"buffer update range");
+        gl.BufferSubData(target,ptrdiff_t(from),ptrdiff_t(to-from),image.pixels.data()+from);
+        check("update buffer");
+        stats.bufferBytes+=to-from;
+    }
+    image.changed=false;
+}
+
 void Pipeline::release(u32 id){
     auto entry=images.find(id);
     if(entry==images.end())return;
-    if(entry->second.texture)gl.DeleteTextures(1,&entry->second.texture);
+    freeStorage(entry->second);
     allocated-=entry->second.pixels.size();
     images.erase(entry);
     for(auto& [_,ctx]:contexts)ctx.resources.erase(id);
@@ -171,7 +221,8 @@ void Pipeline::transfer(u32 id,const Upload& r,std::span<const Segment> pages,
             first+=n;
         }
     }
-    if(toHost)image.changed=true;
+    if(toHost)image.dirty(level.offset+size_t(r.y)*image.rowBytes(r.level)+r.x*image.bpp,
+                          size_t(r.height-1)*image.rowBytes(r.level)+bytes);
 }
 
 void Pipeline::inlineWrite(ImageData& image,const Upload& r,std::span<const u8> source){
@@ -186,7 +237,7 @@ void Pipeline::inlineWrite(ImageData& image,const Upload& r,std::span<const u8> 
     auto start=image.levels[r.level].offset+r.y*image.rowBytes(r.level)+r.x*image.bpp;
     for(u32 row=0;row<r.height;++row)
         std::memcpy(image.pixels.data()+start+row*image.rowBytes(r.level),source.data()+row*stride,bytes);
-    image.changed=true;
+    image.dirty(start,size_t(r.height-1)*image.rowBytes(r.level)+bytes);
 }
 
 void Pipeline::texture(ImageData& image){

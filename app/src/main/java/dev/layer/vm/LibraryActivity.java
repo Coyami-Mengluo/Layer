@@ -25,6 +25,7 @@ public final class LibraryActivity extends Ui {
     private int scrollY;
     private ScrollView libraryScroll;
     private boolean wasBusy;
+    private boolean openingGraphics;
 
     @Override
     public void onCreate(Bundle state) {
@@ -527,13 +528,33 @@ public final class LibraryActivity extends Ui {
         });
         gap(inner, 16);
         add(inner, button("download", "USB 导入", false, this::usb), MATCH, 46);
+        if (app.supports3d()) {
+            gap(inner, 9);
+            add(inner, button("play", "3D 演示", false, () -> {
+                if (openingGraphics)
+                    return;
+                openingGraphics = true;
+                FrameLayout origin = overlay;
+                app.prepareGraphics(error -> {
+                    openingGraphics = false;
+                    if (isDestroyed() || isFinishing() || overlay != origin || !hasWindowFocus())
+                        return;
+                    if (error != null) {
+                        toast(error);
+                        return;
+                    }
+                    closeSheet();
+                    startActivity(new Intent(this, ConsoleActivity.class).putExtra("guest", "graphics"));
+                });
+            }), MATCH, 46);
+        }
         caption(inner, "镜像支持");
         add(inner,
-                body("支持部分 x86、x86-64 和 ARM64 Linux 镜像、Android-x86 及 BIOS 启动盘。"
-                        + "暂不支持 Windows 和手机固件。"),
+                body("支持部分 Linux、Android-x86、OpenHarmony 虚拟设备包和 BIOS 启动盘。"
+                        + "暂不支持现代 Windows 和手机固件。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.8.0   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.8.1   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);

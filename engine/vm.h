@@ -48,11 +48,6 @@ struct Segment {
     bool big() const { return access & 0x4000; }
 };
 
-struct Fault {
-    int number;
-    int code = -1;
-};
-
 struct Operand {
     int reg = -1, seg = DS;
     u32 offset = 0;

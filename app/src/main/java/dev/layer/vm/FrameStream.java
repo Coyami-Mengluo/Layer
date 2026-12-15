@@ -87,10 +87,13 @@ final class FrameStream {
             queued=false;
             long now=SystemClock.uptimeMillis();
             if(start==0 || now-last>1500){start=now;samples=0;rate=0;}
-            else if(++samples>0 && now-start>=1000) {
-                rate=(int)Math.round(1000.0*samples/(now-start));
-                samples=0;
-                start=now;
+            else {
+                ++samples;
+                if(now-start>=1000) {
+                    rate=(int)Math.round(1000.0*samples/(now-start));
+                    samples=0;
+                    start=now;
+                }
             }
             last=now;
         }

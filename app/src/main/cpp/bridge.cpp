@@ -188,6 +188,10 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
     }
 }
 
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_idleTicks(JNIEnv*, jclass, jlong key) {
+    return jlong(std::min<u64>(handle(key).vm.idleTicks, 19090912));
+}
+
 JNIEXPORT void JNICALL Java_dev_layer_vm_Core_key(JNIEnv* e, jclass, jlong key, jint scan, jint ch,
                                                   jboolean down) {
     try {

@@ -138,6 +138,20 @@ int VirtGpu::publish(bool refresh,std::span<u8> pointer){
     return 1;
 }
 
+void VirtGpu::disableScanout(){
+    if(!selected)return;
+    selected=0;
+    region={};
+    // Leave the legacy boot framebuffer alone until the first scanout.
+    // Once enabled, both the staged and the direct path must replace the
+    // last image when the guest removes the display or frees its resource.
+    if(output && output->active()){
+        std::fill_n(output->data.data(),size_t(output->w)*output->h*4,u8(0));
+        output->damage(0,0,output->w,output->h);
+        ++frames;
+    }
+}
+
 void VirtGpu::present(Rect damage){
     if(!output || !selected)return;
     const auto& r=objects.at(selected);
@@ -328,7 +342,7 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
         if(op==0x103 && le32(p+40)!=0)return response(badHead);
         id=le32(p+(op==0x103?44:op==0x104?40:48));
         if (op==0x103 && !id) {
-            selected=0;region={};
+            disableScanout();
             return response(ok);
         }
     }
@@ -338,7 +352,7 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
     switch(op){
         case 0x102:
             if(object.rendered && scene)scene->release(id);
-            if(id==selected){selected=0;region={};}
+            if(id==selected)disableScanout();
             if(id==cursor){cursor=0;if(selected)present(region);}
             allocated-=u32(object.pixels.size());
             objects.erase(entry);

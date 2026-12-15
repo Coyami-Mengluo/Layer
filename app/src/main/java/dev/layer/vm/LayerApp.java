@@ -134,9 +134,44 @@ public final class LayerApp extends Application {
     }
 
     File directory(String id) throws IOException {
+        if ("graphics".equals(id))
+            return new File(root, "lab/graphics");
         if (!idValid(id))
             throw new IOException("虚拟机不存在");
         return new File(root, id);
+    }
+
+    // A tiny real x86-64 guest using the same image loader and PCI path
+    // as imported systems. Keep it outside the user's machine list.
+    void prepareGraphics(java.util.function.Consumer<String> result) {
+        worker.execute(() -> {
+            try {
+                File dir = directory("graphics");
+                ensure(dir);
+                File pending = new File(dir, "base.tmp");
+                try (InputStream in = getAssets().open("graphics.bin");
+                        FileOutputStream out = new FileOutputStream(pending)) {
+                    byte[] block = new byte[16384];
+                    int n;
+                    while ((n = in.read(block)) > 0)
+                        out.write(block, 0, n);
+                }
+                if (!pending.renameTo(new File(dir, "base")))
+                    throw new IOException("无法准备 3D 演示");
+                Guest demo = Guest.examine(dir, "Layer 3D");
+                demo.ram = 64;
+                demo.autoCores = false;
+                demo.cores = 1;
+                demo.screenWidth = 640;
+                demo.screenHeight = 480;
+                demo.output = Guest.SCREEN;
+                demo.virtioGpu = demo.gpu3d = true;
+                demo.save();
+                main.post(() -> result.accept(null));
+            } catch (Exception e) {
+                main.post(() -> result.accept(message(e)));
+            }
+        });
     }
 
     Guest find(String id) {

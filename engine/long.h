@@ -9,6 +9,13 @@
 namespace layer {
 class Machine;
 class CpuCluster;
+
+// x86 exception vector and optional error code, shared by both execution modes.
+struct Fault {
+    int number;
+    int code = -1;
+};
+
 using i128 = __int128;
 using u128 = unsigned __int128;
 
@@ -91,7 +98,7 @@ class LongCpu : private Registers {
 
     struct Pref {
         int segment = 0;
-        bool opsize = false, addr = false;
+        bool opsize = false, addr = false, locked = false;
         int rep = 0, rex = 0;
 
         int size() const { return rex & 8 ? 8 : opsize ? 2 : 4; }
@@ -187,6 +194,38 @@ class LongCpu : private Registers {
             putreg(a.k, n, v);
         else
             store(a.addr, n, v);
+    }
+
+    // The callback can update arithmetic flags, but must not touch memory
+    // or registers. Only the successful attempt gets to retire its flags.
+    template<class Update> u64 lockedUpdate(Arg operand, int n, Update update) {
+        if (operand.k >= 0)
+            throw Fault{6};
+        const unsigned shift = unsigned(operand.addr & 7) * 8;
+        if (gate && !reserved && (cr0 & 0x80000000) && shift + n * 8 <= 64) {
+            // Validate write access even if CMPXCHG ultimately compares
+            // unequal. The guest can map devices at ordinary addresses.
+            if (u8* p = ramPage(operand.addr, true)) {
+                auto* word = reinterpret_cast<u64*>(p - shift / 8);
+                const u64 bits = mask(n) << shift;
+                const u64 saved = flags;
+                u64 old = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+                for (;;) {
+                    u64 value = (old & bits) >> shift;
+                    u64 next = (old & ~bits) | ((update(value) << shift) & bits);
+                    if (__atomic_compare_exchange_n(word, &old, next, false, __ATOMIC_SEQ_CST,
+                                                    __ATOMIC_ACQUIRE))
+                        return value;
+                    flags = saved;
+                }
+            }
+        }
+        // Single CPU, MMIO, or a split access. Device transfers use the
+        // same bus reservation so they cannot observe a partial update.
+        serialize();
+        u64 value = read(operand, n);
+        write(operand, n, update(value));
+        return value;
     }
 
     void flag(u64 bit, bool set) {

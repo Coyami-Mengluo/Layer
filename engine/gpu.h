@@ -56,6 +56,7 @@ class VirtGpu {
     Bytes execute(const Bytes& request,bool pointer,std::span<u8> ram);
     bool transfer(Resource&, Rect rect,u64 offset,std::span<const u8> ram);
     void present(Rect damage);
+    void disableScanout();
     void moveCursor(const Bytes& request);
 
   public:

@@ -18,13 +18,19 @@
 | [虚拟开发板](../engine/arm_boot.cpp)、[外设](../engine/arm_devices.cpp) | FDT、PL011、[PL031 实时时钟](https://documentation-service.arm.com/static/5fa13c81b1a7c5445f29021e#page=23)、GICv2、通用定时器、PSCI 电源管理和 virtio-mmio |
 | [长模式系统指令](../engine/long_system.cpp)、[浮点](../engine/fpu.cpp)、[向量](../engine/vector.cpp) | 受限的 x86-64、x87、MMX、SSE 至 SSE4.1 指令子集，另有 CRC32C 和 POPCNT |
 | [解码缓存](../engine/cached.cpp) | 存储部分长模式整数指令的操作和寻址形式，执行时重新计算操作数 |
+| [动态翻译](../engine/translate.cpp)、[AArch64](../engine/emit_arm.cpp)、[x86-64](../engine/emit_x64.cpp) | 为常用 x86-64 指令块生成宿主代码，未覆盖的指令交回解释器 |
+| [多核](../engine/smp.cpp)、[本地 APIC](../engine/apic.cpp)、[并发控制](../engine/parallel.cpp) | 处理器上线、核间中断、并行执行和共享总线同步 |
+| [显卡](../engine/gpu.cpp)、[PCI](../engine/gpu_pci.cpp)、[渲染](../engine/scene_draw.cpp) | VirtIO 资源、显示区域、光标、部分 3D 命令及 OpenGL ES 绘制 |
+| [OpenHarmony](../engine/openharmony.cpp) | 解析社区 x86_64_virt 设备包，为内核配套启动盘和数据盘 |
 | [休眠](../engine/checkpoint.cpp) | CPU、设备、串口、显存、物理内存和终端解析状态 |
 | [端口](../engine/ports.cpp) 和 [块设备](../engine/block.cpp) | PIC、PIT、CMOS、COM1、键盘、部分 ATA 和传统 PCI virtio-blk |
 | [物理内存](../engine/memory.cpp)、[虚拟显示](../engine/display.h)、[指针](../engine/pointer.cpp) | 零初始化的匿名内存，独立的 XRGB8888 显存和 PS/2 辅助端口 |
 | [输入设备](../engine/virt_input.cpp) | PCI 与 MMIO 的 virtio-input 传输、直接触摸、键盘和队列 |
 | [裸机示例](../guest/) | `lab.S` 使用 BIOS、VGA 和键盘，`lab64.S` 使用直接启动协议、E820、COM1 和 IRQ4，`labarm.S` 使用 FDT、PL011 和 PSCI |
 
-引擎只解释来宾指令。没有动态翻译或硬件虚拟化。每个会话各自持有内存和设备。串口分别使用 x86 的 COM1 和 ARM 的 PL011，由 `Terminal` 和 `ConsoleView` 处理。每台 Linux 虚拟机可独立选择 40、60 或 80 列的串口显示。屏幕分辨率和串口列数分别设置。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
+Android 上，x86-64 内核直启默认使用动态翻译，可以切换为解释执行。其他架构使用解释器。Windows 测试工具可选用 Windows Hypervisor Platform 验证兼容性，APK 不依赖此功能。
+
+每个会话各自持有内存和设备。串口分别使用 x86 的 COM1 和 ARM 的 PL011，由 `Terminal` 和 `ConsoleView` 处理。每台 Linux 虚拟机可独立选择 40、60 或 80 列的串口显示。屏幕分辨率和串口列数分别设置。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
 
 ARM64 在同一权限级和页表代次下复用已检查的取指页偏移，每次都重新从内存读指令，兼容自修改代码。定时器设定、设备访问和新的执行批次会触发中断重检，其余时间按下个计时事件唤醒。PL031 在冷启动时从宿主读取 UTC，之后跟随虚拟时钟。来宾写入时钟不会更改宿主时间。
 
@@ -34,11 +40,21 @@ x86 启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/
 
 ARM64 的物理内存从 `0x40000000` 开始。启用屏幕后，设备树在 `/chosen` 下描述位于 `0x20000000` 的 XRGB8888 [simple-framebuffer](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/display/simple-framebuffer.yaml)。[virtio-mmio](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/virtio/mmio.yaml) 使用两路磁盘、一路键盘和一路触屏。内存和队列地址在访问前检查。键盘扫描码转换为 Linux 输入事件。屏幕使用 `tty1`，串口使用 `ttyAMA0`，各自接收输入。
 
-### 解释速度和时钟
+### 显示与 3D
 
-x86 长模式及其 32 位兼容模式中的常用整数指令可以复用解析结果。每次执行都先核对代码模式、当前代码页、权限和原始指令字节。缓存只处理同一页内最多 8 字节的常用编码，寄存器值、数据地址和内存权限仍在执行时求值。跨页读取和其他编码使用通用路径。离线测试用相同的初始状态运行两种路径，比较寄存器、标志、指令位置和内存内容。
+VirtIO 2D 接收来宾提交的资源和更新矩形。切换到无输出状态会清除上一张画面。Android 可用 OpenGL ES 呈现 2D 内容，也能切回兼容显示。来宾中使用 3D 需要另选 **3D 实验**，并安装与命令集匹配的来宾驱动。
 
-MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多核心。默认在 CPU 空闲时累计约 10 毫秒虚拟时间就把执行权交回 Android。**空闲快进** 将此预算乘以 8 或 32，遇到已启用的定时器中断时仍然唤醒 CPU 处理。它可以缩短等待 DHCP 之类的超时，但不会加速持续执行的计算，实际耗时比例也受负载影响。
+Layer 按[公开的资源格式编号](https://android.googlesource.com/platform/external/virglrenderer/+/refs/heads/aml_con_341810060/src/virgl_hw.h)识别部分纹理和顶点格式，自行解析命令并[翻译着色器](../engine/shader.cpp)。实现只覆盖部分操作，未链接外部渲染器。绘制前校验属性跨度、索引最小值与最大值、附件冲突和资源预算。能直接绘制的缓冲区最多常驻 48 MiB。写入或复制资源会使对应缓存失效，随后按需[更新缓冲区](https://docs.gl/es3/glBufferSubData)并[绘制索引](https://docs.gl/es3/glDrawElements)。布局不适合直接提交时由 CPU 整理顶点。
+
+**设置 → 3D 演示** 加载自带的 [x86-64 来宾](../guest/graphics.S)。它通过 PCI 队列提交绘制指令，使用 8254 定时器约每秒唤醒 60 次。帧间执行 `HLT`，不需要持续空转。刷新次数受宿主调度和实际绘制耗时影响。
+
+### 多核、翻译与时钟
+
+x86-64 内核直启支持 1–8 个虚拟处理器。启动时可[自动分配](../app/src/main/java/dev/layer/vm/CpuPlan.java)，运行中保留核数。并行执行时，单个对齐 64 位字内的常用 LOCK 和 XCHG 操作以带内存屏障的比较交换完成，并保留相邻字节。跨字访问、设备访问和 DMA 仍经总线同步。动态翻译的指令块最多包含 24 条指令或 96 字节，遇到不满足访存条件的操作会退出当前块。
+
+x86 长模式及其 32 位兼容模式中的常用整数指令可以复用解析结果。短指令缓存核对前 8 字节，较长的常用编码再核对 4 字节。动态翻译另行核对整个指令块。其他编码使用通用路径。
+
+MIPS 选项按所有核心合计的来宾指令计数限速。设为 0 可取消限速。Android 端根据上一次执行用时调节下一批指令数，定期处理输入和显示。**空闲快进** 将空闲时的虚拟时间预算乘以 8 或 32，遇到已启用的定时器中断时仍然唤醒 CPU 处理。它可以缩短等待 DHCP 之类的超时，但不会加速持续执行的计算，实际耗时比例也受负载影响。
 
 长模式的 `REP MOVS` 和 `REP STOS` 可以按块复制或填充。每批最多 256 个元素，仅在向前访问、源和目标不重叠、每个区间都在单个 RAM 页内时合并。设备内存、跨页和重叠区间保留逐个元素的行为。测试会比较内存、计数器、标志、下一指令位置以及批次边界。
 
@@ -47,7 +63,7 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 [介质扫描器](../engine/media.cpp) 返回一组可选入口，包括适用的内核、匹配的 initrd、架构、根分区及 BIOS 入口。自动模式用第一项，手动模式保存入口 ID。ID 由卷和 inode、ISO 内的位置或引导目录项生成，不把用户显示名当作路径。启动时重读介质，原条目不存在时给出错误。休眠记录还会检查已选 ID 和根分区。
 
 - **传统 BIOS** 会装载第一个启动扇区或 El Torito 的默认 x86 项。带有启动签名并不保证后续需要的硬件或指令已经实现。
-- **x86 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。单核、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
+- **x86 Linux** 读取 `HdrS` 和 `xloadflags`，根据内核选择 32 位入口或长模式入口。64 位初始页表按 GiB 覆盖已配置内存，初始内存盘的放置受 `initrd_addr_max` 约束。处理器、时钟和 PCI 选项见 [bootLinux](../engine/firmware.cpp)。
 - **ARM64 Linux** 支持原始 Image、[gzip](https://www.rfc-editor.org/rfc/rfc1952) 格式的 Image.gz 和部分 EFI zboot 封装的 gzip 内核。直接压缩的内核用前 1 KiB 输入试解出 64 字节的头部，启动时校验完整流的长度和 CRC32。解压上限为 128 MiB。引擎按 [ARM64 启动协议](https://www.kernel.org/doc/html/latest/arch/arm64/booting.html) 放置内核、[设备树](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html) 和初始内存盘，从 EL1 直接跳入内核。此路径不会执行 EFI 引导程序。
 - **Android-x86** 检查 ISO 根目录的 `kernel`、`initrd.img`、`ramdisk.img` 和 `system.sfs` 或 `system.img`。长模式支持平坦的 32 位兼容代码段，在中断、系统调用和返回时切换解码模式。为缓解软件解释时来宾服务超时，64 位 Android-x86 在首次进入用户态后每 64 条指令推进一个虚拟时钟计数。空闲跳时独立于这个比例，来宾时间与宿主时间不一定同步。
 - **ISO** 会检查根目录和常见启动目录中的内核及配套文件。Alpine virt/standard 可使用 Live 预设。匹配 Debian 安装器内核和 `initrd.gz` 时采用文本前端。Linux 驱动就绪后，ISO 通常作为只读 `/dev/vda`，可选目标盘为 `/dev/vdb`。
@@ -74,6 +90,7 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 | `initrd` | 可选的外部初始内存盘 |
 | `lab/serial64/base`（相对于 machines） | 随 APK 更新的内置 x86-64 演示 |
 | `lab/serialArm/base`（相对于 machines） | 随 APK 更新的 ARM64 演示 |
+| `lab/graphics/base`（相对于 machines） | 启动 3D 演示时从 APK 准备的测试来宾 |
 
 差分盘有 16 字节文件头，记录 `LYRD`、版本和基础盘长度。每条记录保存 4 KiB 的数据及 8 字节页号和校验字段。首次写入时从基础盘复制整页，后续读取优先查差分盘。每个差分盘最多包含 1,048,576 个不同页。文件头与页索引会在打开时检查，数据页没有完整的崩溃恢复日志。避免在来宾写盘时强制退出。
 
@@ -83,7 +100,7 @@ MIPS 选项按解释器的指令计数限速。上限不会给来宾分配更多
 
 ### 休眠记录
 
-ARM64 使用休眠格式 v4，并可读回不含实时时钟状态的 v3 记录。v4 保存虚拟时钟和闹钟，还记录通用和向量寄存器、系统寄存器、定时器、GIC、串口及虚拟输入输出状态。x86 继续写入 v2。该格式从 0.5 版开始保存触屏队列和按下状态。读取 0.4 版的 v1 记录时沿用原有的 PS/2 输入，完整关机后重新启动才会出现新触屏。
+ARM64 使用休眠格式 v4，并可读回不含实时时钟状态的 v3 记录。v4 保存虚拟时钟和闹钟，还记录通用和向量寄存器、系统寄存器、定时器、GIC、串口及虚拟输入输出状态。普通单核 x86 保留 v2，兼容 v1 的 PS/2 输入。多核、组合磁盘或 VirtIO 2D 使用 v5，恢复时校验处理器与设备配置。3D 模式暂不支持休眠。
 
 运行菜单触发休眠时，虚拟机线程处理待发按键、同步差分盘，按实际写入量为存储保留 128 MiB 空间。文件先写到临时路径，同步成功后才在原目录重命名。保存失败时虚拟机仍可继续运行。应用启动时忽略并清理未发布的临时文件。
 
