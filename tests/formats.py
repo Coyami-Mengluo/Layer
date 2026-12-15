@@ -4,6 +4,26 @@ import struct
 from pathlib import Path
 
 
+def android_boot(kernel, ramdisk, version=4, page=4096):
+    """Synthetic AOSP boot image, without any board payloads, device keys or scripts."""
+    if version >= 3:
+        page = 4096
+    header = bytearray(page)
+    struct.pack_into("<8sI", header, 0, b"ANDROID!", len(kernel))
+    struct.pack_into("<I", header, 40, version)
+    if version >= 3:
+        struct.pack_into("<III", header, 12, len(ramdisk), 0, 1584 if version == 4 else 1580)
+    else:
+        struct.pack_into("<I", header, 16, len(ramdisk))
+        struct.pack_into("<I", header, 36, page)
+        if version == 1:
+            struct.pack_into("<I", header, 1644, 1648)
+    for part in [kernel, ramdisk]:
+        header.extend(part)
+        header.extend(bytes(-len(part) % page))
+    return header
+
+
 def qcow2(blob, version=3):
     """Standalone standard-layout image for small test disks, sparse for zero clusters."""
     size = 65536
@@ -122,8 +142,8 @@ def eltorito(blob):
     return result
 
 
-def install_iso(entries):
-    """Create a small ISO 9660 tree from nested dictionaries, with one sector per directory."""
+def install_iso(entries, *, tail=None):
+    """Create an ISO fixture. An optional (name, byte count) tail is streamed by the caller."""
     size = 2048
     image = bytearray(19 * size)
 
@@ -153,6 +173,9 @@ def install_iso(entries):
                 children.extend(record(key + b";1", len(image) // size, len(value)))
                 image.extend(value)
                 image.extend(bytes(-len(value) % size))
+        if here == 19 and tail:
+            name, length = tail
+            children.extend(record(name.upper().encode("ascii") + b";1", len(image) // size, length))
         if len(children) > size:
             raise ValueError("directory too large")
         image[here * size : here * size + len(children)] = children
@@ -162,7 +185,7 @@ def install_iso(entries):
     p = 16 * size
     image[p : p + 7] = b"\1CD001\1"
     image[p + 40 : p + 72] = b"LAYER_TEST".ljust(32)
-    both(image, p + 80, len(image) // size)
+    both(image, p + 80, len(image) // size + ((tail[1] + size - 1) // size if tail else 0))
     both(image, p + 120, 1, 2)
     both(image, p + 124, 1, 2)
     both(image, p + 128, size, 2)

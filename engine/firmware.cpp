@@ -710,8 +710,8 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
             bootLinux(disk,b,base,nullptr);
             return;
         }
-        blocks.attach((b.format == "bzImage" || b.format == "Image") ? nullptr : &disk, destination,
-                      b.diskLinux() && disk.writable());
+        const bool direct = b.format == "bzImage" || b.format == "Image" || b.format == "boot.img";
+        blocks.attach(direct ? nullptr : &disk, destination, b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
             Boot now = b;
             if (!findDiskLinux(disk, now))

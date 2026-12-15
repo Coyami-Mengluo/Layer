@@ -379,6 +379,38 @@ bool kernelImage(Image& img, Region r, Boot& b) {
     return true;
 }
 
+// AOSP boot v4 may separate its generic ramdisk into init_boot.img.
+// Never guess a ramdisk from filenames outside this exact two-part layout.
+bool bootImage(Image& img, Region file, Boot& b, const Record* init = nullptr) {
+    auto parse = [&](Region r, Boot& boot, AndroidPart part) {
+        return androidBootLayout(img.read(r.start, std::min(r.bytes, 2048u)), r.bytes, boot, part);
+    };
+    b.kind = Boot::Unsupported;
+    b.detail = parse(file, b, init ? AndroidPart::Kernel : AndroidPart::Complete);
+    if (!b.detail.empty())
+        return false;
+    b.linuxImage.start += file.start;
+    if (init) {
+        Boot rd;
+        b.detail = parse(init->data, rd, AndroidPart::Init);
+        if (!b.detail.empty())
+            return false;
+        b.initrd = {init->data.start + rd.initrd.start, rd.initrd.bytes};
+        b.id += "-split";
+        b.title = "/boot.img + /init_boot.img";
+    } else
+        b.initrd.start += file.start;
+    if (!kernelImage(img, b.linuxImage, b)) {
+        b.detail = "Android boot.img 内核不兼容，需要 bzImage 或 ARM64 Image / Image.gz";
+        return false;
+    }
+    if (b.kind != Boot::Kernel)
+        return false;
+    b.androidBoot = true;
+    b.detail = "Android Boot · " + b.detail + "（仅内核与 ramdisk）";
+    return true;
+}
+
 // Match the installer layout and the kernel's version string. Do not
 // interpret command lines or arbitrary text from any boot loader config.
 bool debianSetup(Image& img, const Record& file, const std::vector<Record>& entries) {
@@ -550,6 +582,33 @@ void findLinux(Image& img, Region root, const std::vector<Record>& entries, cons
         }
         if (menu.entries.size() == BootMenu::maxKernels)
             break;
+    }
+    // Explicit virtual-device layouts only, never a phone firmware bundle.
+    // Keep the original ISO as /dev/vda for the Android-x86 guest.
+    if (menu.entries.empty()) {
+        const auto* file = findEntry(entries, "boot.img");
+        const auto* init = findEntry(entries, "init_boot.img");
+        const auto* squash = findEntry(entries, "system.sfs");
+        const auto* ext = findEntry(entries, "system.img");
+        const bool pair = init && entries.size() == 2;
+        const bool android = file && entries.size() == (init ? 4u : 3u) &&
+                             findEntry(entries, "ramdisk.img") &&
+                             ((squash && squash->data.bytes >= 96 &&
+                               le32(img.read(squash->data.start, 4).data()) == 0x73717368) ||
+                              (ext && ext->data.bytes >= 2048 &&
+                               le16(img.read(ext->data.start + 1080, 2).data()) == 0xef53));
+        Boot candidate = b;
+        if (file && (pair || android) && bootImage(img, file->data, candidate, init) &&
+            (!android || !candidate.arm64)) {
+            if (android) {
+                candidate.id = "iso-android-" + std::to_string(file->data.start);
+                if (!init)
+                    candidate.title = "/boot.img";
+                candidate.detail = candidate.longKernel ? "Android-x86 · x86-64" : "Android-x86 · x86";
+                candidate.androidX86 = true;
+            }
+            menu.entries.push_back(std::move(candidate));
+        }
     }
     // Keep the historical architecture preference. Within an architecture
     // prefer an identified kernel/initrd pair, then preserve directory order.
@@ -729,6 +788,16 @@ Boot detect(Image& img, BootMenu& menu) {
     Boot b;
     b.bytes = img.size();
     b.format = img.qcow() ? "QCOW2" : "IMG";
+    auto h = img.read(0, 512);
+    if (same(h.data(), "ANDROID!")) {
+        b.format = "boot.img";
+        if (img.size() > UINT32_MAX) {
+            b.kind = Boot::Unsupported;
+            b.detail = "Android boot.img 超过大小限制";
+        } else
+            bootImage(img, {0, u32(img.size())}, b);
+        return b;
+    }
     if (auto issue = packageIssue(img); !issue.empty()) {
         b.kind = Boot::Unsupported;
         b.detail = issue;
@@ -741,7 +810,6 @@ Boot detect(Image& img, BootMenu& menu) {
         }
         return b;
     }
-    auto h = img.read(0, 512);
     if (!img.qcow() && same(h.data()+257,"ustar") && openHarmonyTar(img,b)) {
         if (!kernelImage(img,b.linuxImage,b) || b.kind!=Boot::Kernel || !b.longKernel || b.arm64)
             throw Error("OpenHarmony 缺少 x86-64 Linux 内核");
@@ -879,6 +947,7 @@ std::string BootMenu::description() const {
             if (ch < 32 || ch > 126 || ch == '|')
                 ch = '_';
         std::string type = e.androidX86                         ? "android"
+                           : e.androidBoot                      ? "android-boot"
                            : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
                            : e.ubuntuDesktop                    ? "ubuntu-desktop"
