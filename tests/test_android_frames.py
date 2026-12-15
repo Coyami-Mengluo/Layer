@@ -24,6 +24,16 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(list(surface_names(samples, surface_pattern("phone-base"))), [target])
         self.assertFalse(list(surface_names(samples, surface_pattern("release"))))
 
+    def test_frozen_presents_never_become_fps(self):
+        rows = ["1 8 15", "2 8 10000015", "3 8 20000015", "4 8 9223372036854775807"]
+        self.assertEqual(list(parse(rows)), [8])
+        with self.assertRaises(ValueError):
+            describe(parse(rows))
+        ready = parse(rows, ready_times=True)
+        self.assertEqual(sorted(ready), [15, 10000015, 20000015])
+        self.assertIn("100.00 buffers/s (ready only, NOT display FPS)",
+                      describe(ready, ready_times=True))
+
     def test_deduplicate_and_reject_pending(self):
         frames = parse(["16666666", "1 0 3", "0 9223372036854775807 0", "bad 1 2", "1 10 9",
                         "1 10 9", "1 10000010 7", "1 40000010 4"])

@@ -39,19 +39,23 @@ def surface_names(lines, pattern):
             yield name
 
 
-def parse(lines):
+def parse(lines, *, ready_times=False):
     frames = {}
     for line in lines:
         cols = line.split()
         if len(cols) != 3 or not all(x.isdecimal() for x in cols):
             continue
         wanted, present, ready = map(int, cols)
-        if 0 < present < 2**63 - 1:
-            frames[present] = (wanted, present, ready)
+        # Some mirrored / screen-off devices repeat one old presentation
+        # time while buffers continue to arrive. Never silently substitute
+        # producer times for physical presentations.
+        stamp = ready if ready_times else present
+        if 0 < stamp < 2**63 - 1:
+            frames[stamp] = (wanted, present, ready)
     return frames
 
 
-def describe(times):
+def describe(times, *, ready_times=False):
     times = sorted(set(times))
     if len(times)<2:
         raise ValueError("No valid presentation interval")
@@ -59,7 +63,8 @@ def describe(times):
     n=len(intervals)
     duration=(times[-1]-times[0])/1e9
     quantile=lambda p: intervals[math.ceil(n*p)-1]
-    return (f"{n} intervals in {duration:.3f} s, {n/duration:.2f} fps, "
+    units = "buffers/s (ready only, NOT display FPS)" if ready_times else "fps"
+    return (f"{n} intervals in {duration:.3f} s, {n/duration:.2f} {units}, "
             f"median {statistics.median(intervals):.2f} ms, p95 {quantile(.95):.2f} ms, "
             f"p99 {quantile(.99):.2f} ms, max {intervals[-1]:.2f} ms, "
             f"{sum(dt>25 for dt in intervals)} over 25 ms")
@@ -74,6 +79,8 @@ def main():
     parser.add_argument("--port",type=int,default=5037)
     parser.add_argument("--seconds",type=int,default=30)
     parser.add_argument("--csv",type=Path)
+    parser.add_argument("--ready", action="store_true",
+                        help="Measure buffer-ready intervals only, never actual display FPS")
     args=parser.parse_args()
     if not 3<=args.seconds<=600 or not 0<args.port<65536:
         parser.error("Expected 3..600 seconds and a valid local port")
@@ -83,7 +90,7 @@ def main():
         return subprocess.check_output(cmd,timeout=10).decode("utf-8","replace").splitlines()
 
     def sample(layer):
-        return parse(sf("--latency '"+layer+"'"))
+        return parse(sf("--latency '"+layer+"'"), ready_times=args.ready)
 
     pattern = surface_pattern(args.variant)
     surfaces = list(surface_names(sf("--list"), pattern))
@@ -109,7 +116,7 @@ def main():
             writer.writerows(frames[t] for t in sorted(frames))
     if len(frames)<2:
         raise SystemExit("No continuous animation")
-    print(describe(frames))
+    print(describe(frames, ready_times=args.ready))
     if previous-first<.9*elapsed*1e9:
         raise SystemExit("Insufficient active time for a sustained measurement")
 
