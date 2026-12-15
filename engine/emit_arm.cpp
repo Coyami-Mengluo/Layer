@@ -14,6 +14,11 @@ struct A64 {
     struct Exit {unsigned at,count,offset,condition;};
     std::array<Exit,4*Translator::limit> exits{};
     unsigned nExit=0;
+    // The guard and branch stubs execute at most once per block. Save
+    // emitter metadata, not guest data, to materialize only the registers
+    // visible at that exact exit. Cold paths may share one stub per node.
+    struct SpillState {unsigned gprs,vectors;std::array<u8,16> homes;};
+    std::array<SpillState,Translator::limit> before{};
     struct PackedRead {unsigned at,d,n;};
     std::array<PackedRead,2*Translator::limit> reads{};
     unsigned nRead=0;
@@ -588,9 +593,11 @@ struct A64 {
         packedRead=shared && node.memory && !node.write && (n<16 || t.unalignedMove());
         auto producer=previous;
         previous=Nzcv::None;
-        // A failed address guard or taken side branch exits here. Spill
-        // first and keep the register cache live on the fallthrough path.
-        if((node.memory && !node.continuation) || node.branchMask)spill();
+        // The guards only touch scratch registers, so their failure
+        // stubs can perform the stores. Keep dirty values across successful
+        // memory accesses and branches that do not leave the trace.
+        if((node.memory && !node.continuation) || node.branchMask)
+            before[i]={pending,dirty,host};
         if(node.branchMask){
             bail(condition(node,producer),(i+1)|Translator::taken,node.at+t.length+t.value);
             return;
@@ -866,7 +873,19 @@ struct A64 {
         unsigned last=~0u,target=0;
         for(unsigned i=0;i<nExit && out.good;++i){
             auto e=exits[i];
-            if(e.count!=last){target=out.used;last=e.count;finish(e.count,e.offset);}
+            if(e.count!=last){
+                target=out.used;
+                last=e.count;
+                // A taken forward branch includes itself in the prefix;
+                // a failed memory guard excludes the faulting operation.
+                unsigned at=(e.count&Translator::taken)?(e.count&127)-1:e.count;
+                const auto& state=before[at];
+                pending=state.gprs;
+                dirty=state.vectors;
+                host=state.homes;
+                spill();
+                finish(e.count,e.offset);
+            }
             out.patch(e.at,0x54000000|(((target-e.at)/4)<<5)|e.condition);
         }
         for(unsigned i=0;i<nRead && out.good;++i)fixup(reads[i]);
