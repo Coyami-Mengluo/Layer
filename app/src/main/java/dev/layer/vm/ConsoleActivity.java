@@ -413,9 +413,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             return false;
         boolean pace = !saving && guest.gpuMode() == 2 && guest.current != null && guest.current.desktop();
         long ticks = pace ? Core.ticks(handle) : -1;
+        int index = pace ? Core.touchIndex(handle) : -1;
         long ms = pace ? SystemClock.uptimeMillis() : 0;
         for (int i = 0; i < limit; ++i) {
-            int code = input.poll(ticks, ms);
+            int code = input.poll(ticks, ms, index);
             if (code == GuestInput.EMPTY)
                 break;
             if (code < 0) {
@@ -466,7 +467,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             // external initrd. The target disk supplies its own kernel and root.
             String args = guest.fromDisk ? "" : guest.params;
             if (!guest.fromDisk && !guest.externalInitrd && !guest.customParams && !guest.sleeping()
-                    && guest.current != null && guest.current.desktop()) {
+                    && guest.current != null && guest.current.liveDesktop()) {
                 args = VerifiedMedia.trial(new File(guest.dir, "base"), args, this::progress);
                 if (!progress(-1))
                     return;
@@ -524,7 +525,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 long start = System.nanoTime();
                 int budget = pacer.budget(batch, start, activity);
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
-                int result = Core.run(handle, budget, guest.idleScale);
+                int runState = Core.run(handle, budget, guest.idleScale);
+                int result = runState & Core.RUN_STATUS;
                 long finished = System.nanoTime();
                 int source = directBoot ? 1 : Core.display(handle);
                 boolean showVideo = source == 1 && w>0 && screenRequested;
@@ -549,7 +551,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                         graphicsErrors=Core.graphicsErrors(handle);
                     }
                 }
-                if (!posted.get() && pacer.frame(finished, animated, result == 1, result >= 2)) {
+                boolean damage = showVideo && (runState & Core.DISPLAY_DIRTY) != 0;
+                if (!posted.get() && pacer.frame(finished, animated, result == 1, result >= 2, damage)) {
                     byte[] data = Core.frame(handle);
                     if (source == 1 && data != null) {
                         serial.receive(data);
@@ -570,8 +573,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     final int rows=changed;
                     final int[] bitmap=video;
                     final GpuScreen surface=gl?gpu:null;
-                    if (rows != 0)
+                    if (rows != 0) {
+                        pacer.presented(finished);
                         seenScreen = true;
+                    }
                     int mode = showVideo && seenScreen ? 3 : source;
                     int pointerMode = mode == 3 ? Core.pointer(handle) : Touch.NONE;
                     if (mode == 3 ? (rows != 0 && (!gl || lastMode!=3 || lastGl!=gl)) || lastPointer != pointerMode

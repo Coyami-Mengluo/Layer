@@ -653,7 +653,7 @@ void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Im
         // before the mount timeout. Keep the previous Android rate.
         longCpu = std::make_unique<LongCpu>(*this, load + 0x200, zero,
                                             b.androidX86 || b.openHarmony ? 63u
-                                            : (b.separateBoot || b.casper) ? LongCpu::liveTickMask
+                                            : (b.separateBoot || b.casper || b.ubuntuDesktop) ? LongCpu::liveTickMask
                                                                            : 0u);
     if (requestedCores > 1)
         cluster = std::make_unique<CpuCluster>(*this, requestedCores);

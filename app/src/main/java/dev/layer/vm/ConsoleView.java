@@ -130,9 +130,13 @@ final class ConsoleView extends View {
                 int tool = e.getToolType(0);
                 boolean precise = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_MOUSE;
                 boolean zooming = zoom > 1f || e.getEventTime() - lastPinch < 1500;
+                // Deliver drag samples as they arrive. GuestInput coalesces
+                // excess motion without discarding either end of the gesture.
+                if (touch.device() == Touch.DIRECT && !zooming)
+                    requestUnbufferedDispatch(e);
                 long age = android.os.SystemClock.uptimeMillis() - e.getEventTime();
                 long delay = touch.delay(precise, zooming, age);
-                if (precise && delay == 0)
+                if (delay == 0 && (precise || !zooming))
                     touch.hold();
                 else
                     postDelayed(held, delay);

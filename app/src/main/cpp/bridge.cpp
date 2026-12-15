@@ -181,7 +181,9 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
         v.run(unsigned(std::clamp<int>(count, 0, 500000)));
         if (!v.error.empty())
             throw Error(v.error);
-        return v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;
+        int status = v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;
+        // Sample after the vCPUs have stopped. No extra JNI call per slice.
+        return status | (v.graphics3D && v.display.dirty() ? 4 : 0);
     } catch (const std::exception& x) {
         fail(e, x.what());
         return 2;
@@ -338,5 +340,8 @@ JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_count(JNIEnv*, jclass, jlong key)
 }
 JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_ticks(JNIEnv*, jclass, jlong key) {
     return jlong(handle(key).vm.ticks);
+}
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_touchIndex(JNIEnv*, jclass, jlong key) {
+    return handle(key).vm.touchIndex();
 }
 }

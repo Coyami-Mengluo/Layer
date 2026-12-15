@@ -939,6 +939,7 @@ std::string BootMenu::description() const {
         std::string type = e.androidX86                         ? "android"
                            : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
+                           : e.ubuntuDesktop && e.diskLinux()   ? "ubuntu-installed"
                            : e.ubuntuDesktop                    ? "ubuntu-desktop"
                            : e.casper                           ? "casper"
                            : e.separateBoot                     ? "split"

@@ -531,8 +531,18 @@ void checkTablet() {
         }
     };
     configure();
+    require(t.reportIndex(std::span<const u8>{})==-1,"touch timing cannot read outside RAM");
+    put16(ram.data() + 2050,8);
+    t.contact(5,7,true,ram);
+    require(t.reportIndex(ram)==8,"publishing a press is not driver recycling");
+    put16(ram.data() + 2050,12);
+    require(t.reportIndex(ram)==12,"driver recycled four touch descriptors");
+    put16(ram.data() + 2050,13);
+    require(t.reportIndex(ram)==-1,"ignore malformed recycling count");
+    configure();
     put16(ram.data() + 2050, 3);
     t.contact(1309, 862, true, ram);
+    require(t.reportIndex(ram)==-1,"partial report should not accelerate release");
     require(!le16(ram.data() + 3074) && t.irq() < 0, "wait for a complete group");
     put16(ram.data() + 2050, 8);
     write(0x100, 2, 0);

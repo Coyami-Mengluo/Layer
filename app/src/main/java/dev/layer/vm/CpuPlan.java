@@ -20,7 +20,9 @@ final class CpuPlan {
         if (item == null || !item.multiCore() || ramMiB < 256 || available < 3
                 || lowMemory || hostMiB - ramMiB < 896)
             return 1;
-        boolean desktop = item.desktop() || item.harmony() || item.android();
+        // Keep installed GNOME at two translated CPUs by default. The
+        // manual topology selector is still available for CPU-heavy jobs.
+        boolean desktop = item.liveDesktop() || item.harmony() || item.android();
         int target = desktop && ramMiB >= 1536 && hostMiB >= 5632 ? 4 : 2;
         return Math.min(target, Math.max(2, available / 2));
     }

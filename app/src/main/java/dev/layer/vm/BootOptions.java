@@ -52,6 +52,10 @@ final class BootOptions {
         }
 
         boolean desktop() {
+            return liveDesktop() || type.equals("ubuntu-installed");
+        }
+
+        boolean liveDesktop() {
             return type.equals("ubuntu-desktop");
         }
 
@@ -68,7 +72,7 @@ final class BootOptions {
         }
 
         boolean live() {
-            return desktop() || type.equals("casper");
+            return liveDesktop() || type.equals("casper");
         }
 
         boolean maintenance() {
@@ -186,7 +190,7 @@ final class BootOptions {
             this.item = selected;
             this.manual = manual;
             this.root = root;
-            deferSnap = item.desktop() && params.equals(NO_SNAP);
+            deferSnap = item.liveDesktop() && params.equals(NO_SNAP);
             mode = deferSnap || params.equals(item.parameters(root, false)) ? 0
                     : params.equals(item.parameters(root, true))            ? 1
                                                                             : 2;
@@ -200,7 +204,7 @@ final class BootOptions {
         String args() {
             if (mode == 2)
                 return custom.trim();
-            if (mode == 0 && item.desktop() && deferSnap)
+            if (mode == 0 && item.liveDesktop() && deferSnap)
                 return NO_SNAP;
             return item.parameters(root, mode == 1);
         }

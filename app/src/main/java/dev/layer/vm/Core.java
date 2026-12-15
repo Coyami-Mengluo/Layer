@@ -3,6 +3,7 @@ import java.io.IOException;
 
 /** Handles for the Layer interpreters stay on the VM thread. */
 final class Core {
+    static final int RUN_STATUS = 3, DISPLAY_DIRTY = 4;
     static {
         System.loadLibrary("layer");
     }
@@ -33,6 +34,7 @@ final class Core {
     static native long graphicsErrors(long handle);
     static native long count(long handle);
     static native long ticks(long handle);
+    static native int touchIndex(long handle);
 
     private Core() {}
 }

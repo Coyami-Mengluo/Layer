@@ -8,20 +8,30 @@ final class GuestInput {
     private boolean pressed;
     private volatile int count;
     private boolean delivered, tap;
+    private int pressIndex;
     private long pressTicks, pressMs, lastTicks, progressMs;
     private static final long SECOND = 19_090_912L;
 
     // Slow desktop guests may see only a few virtual milliseconds in a
     // 55 ms host slice. Give an isolated tap a chance to span an input
     // cycle. Never extend a queue of keys, a second tap or a stalled VM.
-    private boolean hold(long ticks, long ms) {
+    private boolean hold(long ticks, long ms, int index) {
         long elapsed = ticks - pressTicks;
-        if (elapsed >= SECOND / 25)
-            return false;
+        // A Linux touch report contains BTN_TOUCH, X, Y and SYN. Observe
+        // the driver posting replacement buffers, not our used-ring write.
+        // This hints at kernel progress, not at a composited desktop frame.
+        int posted = (index - pressIndex) & 0xffff;
         if (ticks > lastTicks) {
             lastTicks = ticks;
             progressMs = ms;
         }
+        if (pressIndex >= 0 && index >= 0 && posted >= 4 && posted <= 64 && count == 1) {
+            long host = ms - pressMs;
+            return elapsed < SECOND / 40 && host < 145 && ms - progressMs < 45
+                    && (host < 45 || elapsed < SECOND * 9 / 1000);
+        }
+        if (elapsed >= SECOND / 25)
+            return false;
         if (ms - pressMs < 55)
             return true;
         // Host time is not virtual time: a 220 ms pulse could still be
@@ -74,6 +84,10 @@ final class GuestInput {
     // Send DOWN now and let the guest run before UP. Keep a host deadline
     // so a busy or halted guest cannot trap a release in the queue.
     int poll(long ticks, long ms) {
+        return poll(ticks, ms, -1);
+    }
+
+    int poll(long ticks, long ms, int index) {
         if (count == 0)
             return EMPTY;
         synchronized (this) {
@@ -82,11 +96,12 @@ final class GuestInput {
                 boolean down = absoluteDown(value);
                 if (down) {
                     tap = ticks >= 0 && !delivered;
+                    pressIndex = index;
                     lastTicks = pressTicks = ticks;
                     progressMs = pressMs = ms;
                 } else {
                     if (tap && ticks >= pressTicks && ms >= pressMs && (value & Touch.RELATIVE) == 0
-                            && hold(ticks, ms))
+                            && hold(ticks, ms, index))
                         return EMPTY;
                     tap = false;
                 }

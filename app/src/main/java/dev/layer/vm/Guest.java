@@ -218,8 +218,8 @@ final class Guest {
         } else if (vm.current != null && vm.current.desktop()) {
             vm.virtioGpu=true;
             vm.output = SCREEN;
-            vm.screenWidth = 1024;
-            vm.screenHeight = 768;
+            vm.screenWidth = vm.current.live() ? 1024 : 800;
+            vm.screenHeight = vm.current.live() ? 768 : 600;
         } else if (vm.androidX86) {
             vm.output = BOTH;
             vm.screenWidth = 640;

@@ -381,6 +381,8 @@ public final class LayerApp extends Application {
                     });
                 } else {
                     Guest g = Guest.examine(folder, label);
+                    if (g.current != null && g.current.desktop() && !g.current.live())
+                        g.gpu3d = supports3d();
                     if (!g.bootable())
                         throw new IOException(g.kindText);
                     ok = true;

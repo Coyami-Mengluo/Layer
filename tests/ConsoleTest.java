@@ -55,6 +55,14 @@ public final class ConsoleTest {
         BootOptions live = new BootOptions("roots\niso-10-20|4|2|ubuntu-desktop|-1|1|/casper/vmlinuz");
         BootOptions.Item desktop = live.selected("", -1);
         CpuPlan large=new CpuPlan(8,8192,false);
+        BootOptions installed = new BootOptions("roots,0\ndisk-0-7|4|2|ubuntu-installed|0|1|/boot/vmlinuz");
+        BootOptions.Item system = installed.selected("", -1);
+        require(system.desktop() && !system.live() && system.virtioGpu()
+                        && system.parameters(-1,false).equals("root=/dev/vda rw rootwait")
+                        && large.recommend(system,2048)==2, "installed GNOME starts from the disk");
+        BootOptions.Draft regular = new BootOptions.Draft(installed,system,false,-1,system.parameters(-1,false));
+        regular.deferSnap=true;
+        require(regular.args().equals("root=/dev/vda rw rootwait"), "no Live arguments on an installed disk");
         require(large.recommend(desktop,2048)==4 && large.recommend(desktop,512)==2 &&
                 large.recommend(desktop,128)==1,"automatic CPU guest RAM");
         require(new CpuPlan(6,6144,false).recommend(desktop,2048)==3 &&
@@ -350,8 +358,10 @@ public final class ConsoleTest {
         int center = Integer.MIN_VALUE | (1024 << 11) | 1024;
         require(events.equals(java.util.List.of(center | Touch.CONTACT, center)), "tap down and up");
         events.clear();
+        require(touch.delay(false, false, 0) == 50, "tablet pinch threshold");
         touch.setDevice(Touch.DIRECT);
-        require(touch.delay(false, false, 0) == 50 && touch.delay(false, false, 32) == 18
+        require(touch.delay(false, false, 0) == 32 && touch.delay(false, false, 20) == 12
+                        && touch.delay(false, false, 32) == 0
                         && touch.delay(false, false, 100) == 0 && touch.delay(true, true, 0) == 0
                         && touch.delay(false, true, 10) == 100, "tap delay and pinch grace period");
         require(touch.absolute() && touch.begin(580, 350), "direct touchscreen selection");
@@ -409,6 +419,20 @@ public final class ConsoleTest {
         GuestInput stream = new GuestInput();
         int press = Integer.MIN_VALUE | Touch.CONTACT;
         int up = Integer.MIN_VALUE;
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 0, 65534) == press && stream.poll(210000, 44, 2) == GuestInput.EMPTY
+                        && stream.poll(210000, 45, 1) == GuestInput.EMPTY
+                        && stream.poll(210000, 45, 2) == up, "fast release after a complete report wraps");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 0, 1) == press && stream.poll(110000, 70, 5) == GuestInput.EMPTY
+                        && stream.poll(120000, 145, 5) == up, "cap the recycled press on slow guests");
+        stream.offer(press);
+        stream.offer(up);
+        require(stream.poll(0, 0, 7) == press && stream.poll(210000, 60, 6) == GuestInput.EMPTY
+                        && stream.poll(240000, 70, -1) == GuestInput.EMPTY
+                        && stream.poll() == up, "ignore unavailable or implausible queue indices");
         require(stream.offer(press) && stream.offer(up) && stream.offer(30), "batched quick tap");
         require(stream.poll(100, 50) == press && stream.poll(100, 50) == GuestInput.EMPTY
                         && stream.pending() && stream.poll(750000, 74) == GuestInput.EMPTY
@@ -488,6 +512,16 @@ public final class ConsoleTest {
                         && !video.frame(20_000_000_001L, true, false, false),
                 "drop missed frames without a burst");
         require(video.frame(20_000_000_002L, true, false, true), "final frame is never skipped");
+        Pacer damage = new Pacer(0);
+        require(damage.frame(1, true, false, false) && damage.frame(1_000_000, true, false, false, true),
+                "first damage bypasses an empty poll");
+        require(!damage.frame(1_100_000, true, false, false, true)
+                        && damage.frame(2_600_000, true, false, false, true), "bound a busy surface retry");
+        damage.presented(2_600_000);
+        require(!damage.frame(4_000_000, true, false, false, true)
+                        && damage.frame(19_266_667, true, false, false, true), "pace successive GPU frames");
+        damage.reset();
+        require(damage.frame(4, true, false, false, true), "clear old deadline on resume");
         video.reset();
         require(video.frame(1, false, false, false) && !video.frame(16_700_000L, false, false, false)
                         && video.frame(16_700_001L, true, false, false),

@@ -138,6 +138,7 @@ class Machine {
     void keyboard(int scan, bool down);
 
     bool directTouch() const { return blocks.tablet.active() && !pointer.held(); }
+    int touchIndex() const { return directTouch() ? blocks.tablet.reportIndex(ram) : -1; }
 
     int pointerMode() const { return directTouch() ? Pointer::Absolute : pointer.mode(); }
 

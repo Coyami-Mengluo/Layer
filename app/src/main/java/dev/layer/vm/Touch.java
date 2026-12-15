@@ -77,7 +77,8 @@ final class Touch {
             return 400; // relative mode uses long-press for dragging
         if (precise)
             return 0;
-        return Math.max(0L, (zooming ? 110L : 50L) - Math.max(0L, elapsedMs));
+        long grace = zooming ? 110L : device == DIRECT ? 32L : 50L;
+        return Math.max(0L, grace - Math.max(0L, elapsedMs));
     }
 
     void hold() {

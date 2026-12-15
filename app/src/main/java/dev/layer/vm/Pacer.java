@@ -10,7 +10,7 @@ final class Pacer {
     private int steadyBatch;
     private long next;
     private long wake;
-    private long lastFrame, dueFrame, period;
+    private long lastFrame, dueFrame, period, nextDamage;
 
     Pacer(int limit) {
         mips = Math.max(0, Math.min(1000, limit));
@@ -22,23 +22,37 @@ final class Pacer {
     }
 
     void reset() {
-        next = wake = lastFrame = dueFrame = period = shortUntil = 0;
+        next = wake = lastFrame = dueFrame = period = shortUntil = nextDamage = 0;
         steadyBatch = 0;
     }
 
     // Avoid accumulating one batch of slippage on every presentation.
     // A late VM may drop a frame, but never queues stale frames to catch up.
     boolean frame(long now, boolean video, boolean sleeping, boolean last) {
+        return frame(now,video,sleeping,last,false);
+    }
+
+    // The 60 Hz poll also checks for serial text and pointer mode changes.
+    // An empty poll must not delay the first real frame after an idle period.
+    boolean frame(long now, boolean video, boolean sleeping, boolean last, boolean dirty) {
         long step = video ? VIDEO_FRAME : 33_333_333L;
-        if (!last && period == step && now < dueFrame
+        boolean damage = video && dirty && (nextDamage == 0 || now >= nextDamage);
+        if (!last && !damage && period == step && now < dueFrame
                 && !(sleeping && now - lastFrame >= step * 3 / 4))
             return false;
-        if (period != step || now - dueFrame >= step || now < dueFrame - step / 4)
+        if (damage || period != step || now - dueFrame >= step || now < dueFrame - step / 4)
             dueFrame = now;
+        // Bound retries when SurfaceTexture still owns the previous buffer.
+        if (damage)
+            nextDamage = now + INTERACTIVE;
         lastFrame = now;
         period = step;
         dueFrame += step;
         return true;
+    }
+
+    void presented(long now) {
+        nextDamage = now + VIDEO_FRAME;
     }
 
     // Only extend steady, uncapped graphics runs. Keep short slices across

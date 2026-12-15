@@ -66,6 +66,9 @@ class VirtInput {
 
     bool active() const;
 
+    // Driver's rolling available index. A pacing hint only, never a DMA address.
+    int reportIndex(std::span<const u8> memory) const;
+
     int irq() const { return isr && !(command & 0x400) ? line : -1; }
 
     bool mapped(u32 address) const {

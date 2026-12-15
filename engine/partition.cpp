@@ -420,13 +420,48 @@ class Ext {
         return m.matches(slash) && !m.matches(boot) ? std::string(boot) : std::string{};
     }
 
+    // Only inspect the root that supplied this kernel. A cloud image,
+    // an unrelated data volume or a label alone must not opt into GNOME.
+    bool ubuntuDesktop() {
+        auto child = [](const auto& list, std::string_view name) -> u32 {
+            for (const auto& e : list)
+                if (e.name == name) return e.number;
+            return 0;
+        };
+        auto etc = child(root, "etc");
+        if (!etc || !child(root, "usr")) return false;
+        auto entries = directory(etc);
+        auto gdm = child(entries, "gdm3"), release = child(entries, "lsb-release");
+        if (!gdm || !release || !child(directory(gdm), "custom.conf")) return false;
+        auto n = inode(release);
+        if (!n.regular()) return false;
+        auto file = contents(n, 4096);
+        std::string text(file.bytes, '\0');
+        readRegion(disk, file, 0, text.data(), text.size());
+        return ("\n" + text + "\n").find("\nDISTRIB_ID=Ubuntu\n") != std::string::npos;
+    }
+
     void find(BootMenu& menu) {
+        const auto first = menu.entries.size();
         for (const auto& e : root)
             if (e.name == "boot" && inode(e.number).directory()) {
                 search(directory(e.number), false, menu);
                 break;
             }
         search(root, true, menu);
+        try {
+            if (first != menu.entries.size() && ubuntuDesktop()) {
+                for (size_t i = first; i < menu.entries.size(); ++i) {
+                    auto& kernel = menu.entries[i];
+                    if (kernel.longKernel && !kernel.arm64 && kernel.initrd.bytes) {
+                        kernel.ubuntuDesktop = true;
+                        kernel.detail = "Ubuntu Desktop · x86-64 · 硬盘";
+                    }
+                }
+            }
+        } catch (InvalidFs&) {
+            // Optional distro metadata never invalidates a bootable kernel.
+        }
     }
 };
 } // namespace

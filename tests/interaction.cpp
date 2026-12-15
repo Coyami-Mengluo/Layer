@@ -39,6 +39,7 @@ struct Session {
     Clock::time_point start = Clock::now();
     u64 progress = 0;
     bool pressed = false;
+    int pressIndex = -1;
     u64 lastTicks=0;
     double progressTime=0;
     int x = 0, y = 0;
@@ -75,7 +76,13 @@ struct Session {
             if(vm.ticks>lastTicks){lastTicks=vm.ticks;progressTime=now();}
             bool extend=ticks>=second/1000 && ticks<second/40 && dt<0.400 &&
                         now()-progressTime<0.055;
-            if(ticks>=second/25 || (dt>=0.055 && !extend)){
+            int index=vm.touchIndex();
+            u16 posted=u16(index-pressIndex);
+            bool recycled=pressIndex>=0 && index>=0 && posted>=4 && posted<=64;
+            bool release=recycled ? ticks>=second/40 || dt>=0.145 || now()-progressTime>=0.045 ||
+                                    (dt>=0.045 && ticks>=second*9/1000)
+                                  : ticks>=second/25 || (dt>=0.055 && !extend);
+            if(release){
                 vm.contact(x,y,false);
                 pressed=false;
                 hostHold=dt*1000;
@@ -129,6 +136,7 @@ struct Session {
         lastTicks=down=vm.ticks;
         progressTime=downTime=begin;
         hostHold=guestHold=-1;
+        pressIndex=vm.touchIndex();
         vm.contact(x=a,y=b,true);
         pressed=true;
         while(vm.ticks-down<second*15 && vm.steps-steps<6000*million) {

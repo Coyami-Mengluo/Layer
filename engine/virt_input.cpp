@@ -72,6 +72,15 @@ bool VirtInput::active() const {
            queues[0].enabled;
 }
 
+int VirtInput::reportIndex(std::span<const u8> mem) const {
+    const auto& q=queues[0];
+    if(keys || !active() || !pending.empty() || q.avail<ramBase ||
+       !range(mem,q.avail-ramBase,4) || !q.size || q.size>capacity)
+        return -1;
+    u16 available=le16(mem.data()+(q.avail-ramBase)+2);
+    return u16(available-q.last)<=q.size ? int(available) : -1;
+}
+
 void VirtInput::configData(u8* out) const {
     out[0] = select;
     out[1] = subselect;
