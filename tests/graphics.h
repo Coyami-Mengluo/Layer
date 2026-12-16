@@ -88,6 +88,14 @@ inline void checkGraphicsQueue(){
            le32(ram.data()+replies+11*32)==0x1205 && le32(ram.data()+replies+12*32)==0x1100 &&
            le64(ram.data()+replies+13*32+8)==fence+13,"deferred ordering, errors and fence");
     for(u8 i=0;i<16;++i)ensure(ram[pixels+i]==71+i,"async DMA snapshot");
+#ifdef LAYER_PROFILE
+    auto sample=gpu.renderer()->stats();
+    ensure(gpu.control.fenced==count-3 && gpu.control.grouped==1 &&
+           gpu.control.submits==6 && gpu.control.transfers==2 &&
+           sample.queued==3 && sample.handoffs==3,"GPU profile command accounting");
+    ensure(sample.render.jobNs>=sample.render.asyncNs && sample.render.asyncNs &&
+           sample.render.handoffNs && gpu.control.groupNs,"GPU profile worker timing");
+#endif
     add(0x207);add(0x207);
     put16(ram.data()+32*(count-1)+14,2*(count-1)); // cyclic descriptor
     kick();

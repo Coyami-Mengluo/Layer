@@ -1,0 +1,33 @@
+# 在 Android 上定位桌面停顿
+
+`python tools/build.py --profile --abi arm64-v8a` 生成单独命名的诊断 APK，沿用同一应用 ID 和签名。安装前先正常关闭来宾系统，覆盖安装会结束当前进程。常规构建不编译 `LAYER_PROFILE` 代码，也不输出每秒统计。诊断构建仅输出计数、尺寸和耗时，不记录按键内容、坐标、文件名或像素。
+
+## 采集
+
+1. 用 Android NDK 为手机编译 [android_stamp.c](../tests/android_stamp.c)，文件名为 `stamp`。例如 ARM64 使用 `clang --target=aarch64-linux-android29 -fPIE -pie -Wl,-z,max-page-size=16384 tests/android_stamp.c -o stamp`。
+2. 把它和 [android_profile.sh](../tests/android_profile.sh) 放入手机上单独创建的 shell 测试目录。在该目录执行 `chmod 700 stamp`。手机解锁、屏幕实际亮起，Layer 处于前台。确认 `wm size`、触摸坐标和当前窗口位置，每次换屏都要重新检查。
+3. 例如在设备 shell 中运行 `LAYER_SIZE=1672x2364 sh android_profile.sh idle4 8 rest` 观测静止窗口。将 `rest` 换成 `swipe X Y U V 8000` 可以拖动标题栏 8 秒，换成 `tap X Y` 可以测最大化。坐标均以当前方向的物理像素计。每次指定不同的文件名前缀。最大化建议采集至少 35 秒，以覆盖可能的停顿。
+4. 取回同名前缀的 `.ns`、`.sf` 和 `.perf` 文件。在项目目录执行 `python tests/android_profile.py 目录/前缀 --csv 结果.csv`。拖动时加 `--drag`，只统计输入命令持续时间。输出含每秒计数和相对呈现时间。脚本要求系统支持对应的 SurfaceFlinger 层名及延迟查询。
+
+## 如何读数据
+
+- 计时统一用 Android 单调时钟。每秒在虚拟 CPU 停下的调度边界采样，跨度以 `spanNs` 为准。只统计完全落在操作内的秒段。长时间暂停、缺样或核心数变化应检查原始日志。额外计时本身也有开销，各档需使用同一构建。
+- `surfaceFPS` 用有效呈现间隔数除以首末时间差。`windowFPS` 用窗口内呈现数除以整段观测时间，包含首尾空档。时间戳来自 SurfaceFlinger 第二列，并按时间戳去重。绘制相同像素也可能产生新缓冲区。没有足够的有效时间戳时不推算帧率。
+- `guestMsSec` 基于每个虚拟秒 19090912 个 tick，包含因空闲跳过的时钟。对照 `touch`（传给虚拟指针设备的次数）、`flushes`（选中资源刷新）和 `displays`（直连显示调用）可检查输入和合成节奏。
+- `rounds` 只统计有活跃核心的调度轮，`parallel` 表示实际并发轮，`long` 表示超过 32768 条指令的切片。`limited` 计多核均分剩余预算后不超过 32768 的轮次，`timerClip` 计时钟截止点进一步压缩预算的轮次。两者可能重叠。`serialize` 是实际总线保留请求，等待和让出总线的时间按线程相加，可能超过一秒。
+- `nativeLinks` 只统计机器码块间直接跳转，`parallelLinks` 是实际并发时的子集。短切片可依次执行，配置了多核也可能在独占路径上直跳。
+- `glNs` 计 EGL 线程处理工作的墙钟时间，包含驱动调用、分组队列解析和显示。除以显示调用次数得到平均每次显示分摊的 EGL 工作。它不能测量 GPU 硬件忙碌时间。`handoffNs` 计调用方同步交接的墙钟耗时，`waitNs` 计等待异步命令完成的时间。单条栅栏和批量处理耗时是其中的细分，不能重复累加。
+- `resizes` 计 scanout 宽高变化，`fboChanges` 计渲染或拷贝目标尺寸切换。窗口合成时可以频繁切换离屏纹理，单凭次数无法认定驱动出错。
+
+## 复测小块回读
+
+用 NDK 交叉编译 [mobile_readback.cpp](../tests/mobile_readback.cpp)，在手机独立目录运行，不需要启动虚拟机。下面的命令以已在 PATH 中的 NDK 编译器为例。
+
+```sh
+clang++ --target=aarch64-linux-android29 -std=c++20 -O3 -flto=thin -fPIE -pie -static-libstdc++ \
+  -Iengine -Wl,-z,max-page-size=16384 tests/mobile_readback.cpp engine/gles.cpp engine/shader.cpp \
+  engine/scene.cpp engine/scene_draw.cpp engine/scene_memory.cpp engine/scene_commands.cpp \
+  -ldl -landroid -o mobile_readback
+```
+
+测量段包含每块内容核对、CPU 修改、上传及末尾的 GL 完成等待。完整画面校验在计时之外。该探针不需要来宾镜像，不能代替 GNOME 实测。

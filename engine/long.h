@@ -1,6 +1,7 @@
 #pragma once
 #include "media.h"
 #include "native.h"
+#include "profile.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -41,6 +42,9 @@ class LongCpu : private Registers {
     void fault(int number, int code, u64 savedFlags, u64 savedSp);
     void fail(const std::string& reason);
     std::atomic<u32>* gate = nullptr;
+#ifdef LAYER_PROFILE
+    profile::Lane samples;
+#endif
     bool reserved = false;
     void reserve();
     void release();

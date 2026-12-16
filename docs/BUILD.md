@@ -25,6 +25,7 @@ python -B tools/build.py
 | --- | --- |
 | `python -B tools/build.py` | `dist/Layer.apk` 和 SHA-256 文件，含 arm64-v8a 与 x86_64 |
 | `python -B tools/build.py --abi arm64-v8a` | `dist/Layer-arm64-v8a.apk` |
+| `python -B tools/build.py --profile --abi arm64-v8a` | `dist/Layer-profile-arm64-v8a.apk`，含[每秒性能计数](PROFILING.md) |
 | `python -B tools/build.py --abi x86_64` | `dist/Layer-x86_64.apk` |
 | `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img`、`build/labarm.img` 和 `build/graphics.img`，只需 NDK |
 | `python -B tools/build.py --unsigned` | `build/Layer-unsigned.apk`，留作独立签名 |

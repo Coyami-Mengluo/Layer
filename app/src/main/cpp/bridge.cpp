@@ -3,6 +3,10 @@
 #include <climits>
 #include <jni.h>
 #include <memory>
+#ifdef LAYER_PROFILE
+#include <android/log.h>
+#include <sstream>
+#endif
 
 using namespace layer;
 
@@ -23,6 +27,77 @@ void fail(JNIEnv* env, const char* msg) {
         env->ThrowNew(env->FindClass("java/io/IOException"), msg);
 }
 
+#ifdef LAYER_PROFILE
+// One monotonic interval per record. No guest addresses, paths, input
+// contents or pixel data. Read lane counters only between calls to run().
+struct PerformanceLog {
+    u64 last=0, steps=0, ticks=0, errors=0, requests=0, damage=0;
+    u64 calls=0, budget=0, largest=0, atCap=0, runNs=0, worst=0;
+    u64 touches=0, idleTicks=0, sleeps=0;
+    TranslationStats jit{};
+    gfx::Statistics gfxStats{};
+    profile::Control previous{};
+    void record(Machine& v, unsigned issued, u64 start, bool idle) {
+        auto end=profile::now();
+        if(!last)last=start;
+        ++calls;
+        budget+=issued;
+        atCap+=issued==480000;
+        largest=std::max<u64>(largest,issued);
+        runNs+=end-start;
+        worst=std::max(worst,end-start);
+        idleTicks+=v.idleTicks;
+        sleeps+=idle;
+        if(end-last<1000000000)return;
+        auto& gpu=v.gpu();
+        auto cpu=v.collectLanes();
+        auto& d=v.dispatchStats;
+        auto t=v.translationStats();
+        auto g=gpu.renderer()?gpu.renderer()->stats():gfx::Statistics{};
+        auto& c=gpu.control;
+        auto delta=[](u64 n,u64 prev){return n>=prev?n-prev:n;};
+        std::ostringstream out;
+        auto add=[&](const char* key,u64 n){out<<key<<'='<<n<<' ';};
+        add("endNs",end);add("spanNs",end-last);add("online",v.online());
+        add("retired",delta(v.steps,steps));add("ticks",delta(v.ticks,ticks));
+        add("idleTicks",idleTicks);add("idle",sleeps);add("touch",touches);
+        add("calls",calls);add("budget",budget);add("maxBudget",largest);add("cap",atCap);
+        add("runNs",runNs);add("maxRunNs",worst);
+        add("jit",delta(t.instructions,jit.instructions));add("blocks",delta(t.entries,jit.entries));
+        add("nativeLinks",delta(t.nativeLinks,jit.nativeLinks));add("compiled",delta(t.compiled,jit.compiled));
+        add("parallelBlocks",cpu.parallelBlocks);add("parallelLinks",cpu.parallelLinks);
+        add("rounds",d.rounds);add("lanes",d.lanes);add("offered",d.offered);
+        add("parallel",d.parallel);add("parallelSteps",d.parallelSteps);add("parallelNs",d.parallelNs);
+        add("small",d.small);add("long",d.extended);add("early",d.early);
+        add("limited",d.limited);add("timerClip",d.clipped);
+        add("serialize",cpu.serialize);add("reserveNs",cpu.waitNs);add("faults",cpu.faults);
+        add("checkpoints",cpu.checkpoints);add("parkNs",cpu.parkNs);
+        add("requests",delta(gpu.requests(),requests));add("damage",delta(gpu.frameCount(),damage));
+        add("graphicsErrors",delta(gpu.errors(),errors));
+        add("grouped",delta(c.grouped,previous.grouped));add("groupNs",delta(c.groupNs,previous.groupNs));
+        add("fenced",delta(c.fenced,previous.fenced));add("fenceNs",delta(c.fenceNs,previous.fenceNs));
+        add("waits",delta(c.waits,previous.waits));add("waitNs",delta(c.waitNs,previous.waitNs));
+        add("submits",delta(c.submits,previous.submits));add("transfers",delta(c.transfers,previous.transfers));
+        add("flushes",delta(c.flushes,previous.flushes));add("scanout",delta(c.selections,previous.selections));
+        add("resizes",delta(c.resizes,previous.resizes));add("width",c.width);add("height",c.height);
+        add("draws",delta(g.draws,gfxStats.draws));add("glErrors",delta(g.errors,gfxStats.errors));
+        add("readbacks",delta(g.readbacks,gfxStats.readbacks));
+        add("readbackBytes",delta(g.readbackBytes,gfxStats.readbackBytes));
+        add("queued",delta(g.queued,gfxStats.queued));add("handoffs",delta(g.handoffs,gfxStats.handoffs));
+        auto& r=g.render;auto& old=gfxStats.render;
+        add("glNs",delta(r.jobNs,old.jobNs));add("asyncNs",delta(r.asyncNs,old.asyncNs));
+        add("handoffNs",delta(r.handoffNs,old.handoffNs));
+        add("displays",delta(r.displays,old.displays));add("displayNs",delta(r.displayNs,old.displayNs));
+        add("fboChanges",delta(r.targetChanges,old.targetChanges));add("fboW",r.w);add("fboH",r.h);
+        __android_log_write(ANDROID_LOG_INFO,"LayerPerf",out.str().c_str());
+        last=end;steps=v.steps;ticks=v.ticks;jit=t;gfxStats=g;previous=c;
+        errors=gpu.errors();requests=gpu.requests();damage=gpu.frameCount();
+        d={};
+        calls=budget=largest=atCap=runNs=worst=touches=idleTicks=sleeps=0;
+    }
+};
+#endif
+
 // Every Session belongs to one worker. Pausing and input are messages to that
 // worker; the UI never retains a pointer to RAM, disks, or the interpreter.
 struct Session {
@@ -35,6 +110,9 @@ struct Session {
     // The EGL surface in vm is destroyed before this native reference.
     std::unique_ptr<ANativeWindow,decltype(&ANativeWindow_release)> window{nullptr,ANativeWindow_release};
     Machine vm;
+#ifdef LAYER_PROFILE
+    PerformanceLog log;
+#endif
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
                      const std::string& cmd, int width, int height, bool screenFirst, int target,
@@ -178,10 +256,17 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
         auto& v = handle(key).vm;
         v.idleTicks = 0;
         v.setIdleScale(unsigned(speed));
-        v.run(unsigned(std::clamp<int>(count, 0, 500000)));
+        const unsigned budget=unsigned(std::clamp<int>(count, 0, 500000));
+#ifdef LAYER_PROFILE
+        const auto start=profile::now();
+#endif
+        v.run(budget);
         if (!v.error.empty())
             throw Error(v.error);
         int status = v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;
+#ifdef LAYER_PROFILE
+        handle(key).log.record(v,budget,start,status==1);
+#endif
         // Sample after the vCPUs have stopped. No extra JNI call per slice.
         return status | (v.graphics3D && v.display.dirty() && !v.gpu().cursorOnly() ? 4 : 0);
     } catch (const std::exception& x) {
@@ -227,6 +312,9 @@ JNIEXPORT void JNICALL Java_dev_layer_vm_Core_contact(JNIEnv* e, jclass, jlong k
         if (vm.pointerMode() != (relative ? Pointer::Relative : Pointer::Absolute))
             return;
         int bias = relative ? 1024 : 0;
+#ifdef LAYER_PROFILE
+        ++handle(key).log.touches;
+#endif
         vm.contact((event & 2047) - bias, ((u32(event) >> 11) & 2047) - bias, event & (1 << 22));
     } catch (const std::exception& x) {
         fail(e, x.what());

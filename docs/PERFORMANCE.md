@@ -1,5 +1,6 @@
 # Layer 性能记录
 
+- [Ubuntu 桌面核数对照与最大化停顿](DIAGNOSIS-PHONE.md) · [诊断工具使用说明](PROFILING.md)
 - [0.8.6 在手机上的机器码跳转、GPU 提交和 Ubuntu 桌面测试](PHONE-086.md)
 - [0.8.4 和 0.8.5 在手机上的实时帧数、触摸延迟与多核调度](FRAMES-PHONE.md)
 - [0.8.3 在手机上运行独立 Ubuntu 系统盘](UBUNTU-PHONE.md)

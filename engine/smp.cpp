@@ -229,6 +229,9 @@ void CpuCluster::run(unsigned budget) {
             // permit it. Never enlarge a host input or display budget.
             unsigned limit=vm.translateBlocks?(n>1?131072u:32768u):8192u;
             unsigned slice=std::min(budget/std::max(1u,n),limit);
+#ifdef LAYER_PROFILE
+            const unsigned requested=slice;
+#endif
             if(deadline<=vm.ticks)slice=1;
             if(n && deadline>vm.ticks && deadline-vm.ticks<slice){
                 u64 remaining=slice;
@@ -248,6 +251,21 @@ void CpuCluster::run(unsigned budget) {
             const bool small = n>1 && vm.translateBlocks && slice<=1024;
             interrupted=false;
             extended=slice>32768;
+#ifdef LAYER_PROFILE
+            auto& stats=vm.dispatchStats;
+            const bool concurrent=n>1 && !small;
+            if(n){
+                ++stats.rounds;
+                stats.parallel+=concurrent;
+                stats.small+=small;
+                stats.extended+=extended;
+                stats.limited+=n>1 && budget/n<=32768;
+                stats.clipped+=slice<requested;
+                stats.lanes+=n;
+                stats.offered+=u64(slice)*n;
+            }
+            const auto startNs=concurrent?profile::now():0;
+#endif
             if(small){
                 for(unsigned i=0;i<n && !vm.stopped;++i){
                     const unsigned id=active[i];
@@ -256,6 +274,10 @@ void CpuCluster::run(unsigned budget) {
             }else{
                 dispatch(active,n,std::max(1u,slice));
             }
+#ifdef LAYER_PROFILE
+            if(concurrent)stats.parallelNs+=profile::now()-startNs;
+            stats.early+=interrupted;
+#endif
             extended=false;
             for (unsigned i=0;i<n;i++) {
                 auto& c=*cores[active[i]];
@@ -263,6 +285,9 @@ void CpuCluster::run(unsigned budget) {
                 elapsed=std::max(elapsed,c.currentTick-vm.ticks);
             }
             if(n>1 && !small)parallelSteps+=used;
+#ifdef LAYER_PROFILE
+            if(concurrent)stats.parallelSteps+=used;
+#endif
             accounted+=used;
             vm.steps+=used;
             vm.ticks+=elapsed;

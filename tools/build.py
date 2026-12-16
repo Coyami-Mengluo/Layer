@@ -88,9 +88,9 @@ def generate_guest(ndk):
     (BUILD / "graphics.img").write_bytes(image((BUILD/"graphics.bin").read_bytes()))
 
 
-def engine(ndk, abi):
+def engine(ndk, abi, profile=False):
     compiler = ndk / "toolchains/llvm/prebuilt" / HOST / "bin" / ("clang++" + EXE)
-    dst = BUILD / abi / "liblayer.so"
+    dst = BUILD / (abi + ("-profile" if profile else "")) / "liblayer.so"
     dst.parent.mkdir(exist_ok=True)
     sources = sorted((ROOT / "engine").glob("*.cpp")) + [APP / "cpp/bridge.cpp"]
     # Each translation unit is compiled to ThinLTO bitcode. Invalidate on
@@ -100,6 +100,8 @@ def engine(ndk, abi):
         prefix.update(path.name.encode())
         prefix.update(hashlib.sha256(path.read_bytes()).digest())
     common = [compiler, "--target="+TARGETS[abi]+"-linux-android29","-O3","-flto=thin"]
+    if profile:
+        common.append("-DLAYER_PROFILE")
     cache=dst.parent/"objects"
     cache.mkdir(exist_ok=True)
     def compile_unit(source):
@@ -125,7 +127,8 @@ def engine(ndk, abi):
     if not dst.is_file() or not stamp.is_file() or stamp.read_text("ascii")!=key:
         partial=dst.with_suffix(".tmp")
         run(*common, "-shared","-static-libstdc++",*(o for o,_ in units),
-            "-ldl","-landroid","-Wl,-z,max-page-size=16384","-Wl,-z,relro,-z,now",
+            "-ldl","-landroid",*(["-llog"] if profile else []),
+            "-Wl,-z,max-page-size=16384","-Wl,-z,relro,-z,now",
             "-Wl,--gc-sections","-Wl,-soname,liblayer.so","-Wl,--no-undefined","-Wl,-s",
             "-o",partial)
         partial.replace(dst)
@@ -137,6 +140,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--abi", choices=tuple(TARGETS) + ("both",), default="both")
     parser.add_argument("--unsigned", action="store_true")
+    parser.add_argument("--profile", action="store_true",
+                        help="Diagnostic APK with aggregate per-second LayerPerf counters")
     parser.add_argument("--guest-only", action="store_true")
     args = parser.parse_args()
     ndk = Path(os.environ["ANDROID_NDK"]).resolve()
@@ -150,7 +155,7 @@ def main():
     api = sdk / "platforms/android-35/android.jar"
     aapt = tools / ("aapt2" + EXE)
     abis = list(TARGETS) if args.abi == "both" else [args.abi]
-    libs = [(abi, engine(ndk, abi)) for abi in abis]
+    libs = [(abi, engine(ndk, abi, args.profile)) for abi in abis]
     OUT.mkdir(exist_ok=True)
     from tempfile import TemporaryDirectory
 
@@ -158,6 +163,13 @@ def main():
         tmp = Path(tmp)
         classes = tmp / "classes"
         classes.mkdir()
+        manifest = APP / "AndroidManifest.xml"
+        if args.profile:
+            data = manifest.read_text("utf-8")
+            start = data.index('android:versionName="') + len('android:versionName="')
+            end = data.index('"', start)
+            manifest = tmp / "AndroidManifest.xml"
+            manifest.write_text(data[:end] + "-profile" + data[end:], encoding="utf-8")
         run(aapt, "compile", "--dir", APP / "res", "-o", tmp / "res.zip")
         run(
             aapt,
@@ -165,7 +177,7 @@ def main():
             "-I",
             api,
             "--manifest",
-            APP / "AndroidManifest.xml",
+            manifest,
             "-o",
             tmp / "bundle.apk",
             "--java",
@@ -219,7 +231,7 @@ def main():
             )
             for abi, path in libs:
                 z.write(path, "lib/" + abi + "/liblayer.so", zipfile.ZIP_STORED)
-        unsigned = BUILD / "Layer-unsigned.apk"
+        unsigned = BUILD / ("Layer-profile-unsigned.apk" if args.profile else "Layer-unsigned.apk")
         run(tools / ("zipalign" + EXE), "-f", "-P", "16", "4", tmp / "bundle.apk", unsigned)
     if args.unsigned:
         print(unsigned)
@@ -254,7 +266,7 @@ def main():
     if not store.exists() or not password.exists():
         raise RuntimeError("Local signing pair incomplete")
     signer = [java / ("java" + EXE), "-jar", tools / "lib/apksigner.jar"]
-    apk = OUT / ("Layer" + ("" if args.abi == "both" else "-" + args.abi) + ".apk")
+    apk = OUT / ("Layer" + ("-profile" if args.profile else "") + ("" if args.abi == "both" else "-" + args.abi) + ".apk")
     run(
         *signer,
         "sign",

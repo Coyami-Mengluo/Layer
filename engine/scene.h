@@ -1,5 +1,6 @@
 #pragma once
 #include "media.h"
+#include "profile.h"
 #include <atomic>
 #include <memory>
 #include <functional>
@@ -24,6 +25,9 @@ struct Statistics {
     u64 bufferedDraws=0,bufferBytes=0;
     u64 textureBytes=0,subImageBytes=0,readbackBytes=0;
     u64 handoffs=0,queued=0;
+#ifdef LAYER_PROFILE
+    profile::Render render;
+#endif
 };
 
 // The EGL worker never owns guest RAM, descriptors or interrupt state.

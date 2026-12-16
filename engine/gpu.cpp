@@ -376,12 +376,20 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
             return response(ok);
         case 0x103:
             if(!object.fits(r) || !sync(id,object,r,true))return response(invalid);
+#ifdef LAYER_PROFILE
+            ++control.selections;
+            control.resizes+=control.width!=r.w || control.height!=r.h;
+            control.width=r.w;control.height=r.h;
+#endif
             selected=id;region=r;
             present(region);
             return response(ok);
         case 0x104:
             if(!object.fits(r))return response(invalid);
             if(id==selected){
+#ifdef LAYER_PROFILE
+                ++control.flushes;
+#endif
                 if(!sync(id,object,r,true))return response(invalid);
                 present(r);
             }

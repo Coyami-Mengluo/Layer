@@ -103,6 +103,10 @@ class Machine {
     bool virtioGpu=false,graphics3D=false;
     bool translateBlocks=false;
     TranslationStats translationStats() const;
+#ifdef LAYER_PROFILE
+    profile::Dispatch dispatchStats;
+    profile::Lane collectLanes();
+#endif
     VirtGpu& gpu() {return blocks.gpu;}
     const VirtGpu& gpu() const {return blocks.gpu;}
     Pointer pointer;

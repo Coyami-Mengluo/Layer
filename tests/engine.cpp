@@ -989,6 +989,18 @@ void checkSmp() {
                 "atomic bit ops and sign extension");
         require(!le32(result+40) && le32(result+44)==128*cpus,"XCHG mutual exclusion");
         require(le32(result+63)==3*cpus && le32(result+4095)==cpus,"split bus lock");
+#ifdef LAYER_PROFILE
+        auto d=vm->dispatchStats;
+        auto counters=vm->collectLanes();
+        require(d.rounds && d.lanes>=d.rounds && d.rounds>=d.parallel+d.small &&
+                d.offered>=vm->steps && d.parallelSteps<=vm->steps && d.extended<=d.parallel,
+                "invalid slice accounting");
+        require(!counters.parallelLinks && counters.parallelBlocks<=vm->translationStats().entries,
+                "invalid concurrent translation counters");
+        auto again=vm->collectLanes();
+        require(!again.serialize && !again.parallelBlocks && !again.checkpoints,
+                "sampling repeated a previous interval");
+#endif
     }
     std::cout<<"xAPIC, 2..8-core startup, LOCK and SMP restore OK\n";
 }

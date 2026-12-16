@@ -136,6 +136,9 @@ void Pipeline::target(Context& ctx,Batch& b){
         depthTexture=z.texture;
     }
     attachDraw(color.texture,0,depthTexture);
+#ifdef LAYER_PROFILE
+    stats.render.target(color.levels[0].w,color.levels[0].h);
+#endif
     clip(gl,b,color);
 }
 
@@ -426,6 +429,9 @@ void Pipeline::blit(Context& ctx,Words p,bool copy){
     storage(src);storage(dst);
     gl.Disable(scissorTest);
     attachDraw(dst.texture,to,0);
+#ifdef LAYER_PROFILE
+    stats.render.target(dst.levels[to].w,dst.levels[to].h);
+#endif
     attachRead(src.texture,from);
     gl.BlitFramebuffer(a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],rgba,!copy && (p[0]&256)?linear:nearest);
     check("blit");

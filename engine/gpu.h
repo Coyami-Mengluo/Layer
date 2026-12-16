@@ -93,6 +93,9 @@ class VirtGpu {
     u64 frameCount() const {return frames;}
     u64 requests() const {return submitted;}
     u64 errors() const {return rejected;}
+#ifdef LAYER_PROFILE
+    profile::Control control;
+#endif
     bool mapped(u32 address) const {
         return output && (command&2) && bar>=0xc0000000 && bar<0xe0000000 && address-bar<4096;
     }

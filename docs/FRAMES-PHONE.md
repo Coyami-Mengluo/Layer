@@ -38,7 +38,7 @@ Mali 上预热后运行 `tests/mobile_graphics.cpp`。100 次索引绘制的 GL 
 
 ### 亮屏拖动窗口
 
-在手机内屏亮起、Layer 保持前台时，往返拖动已取消最大化的 GNOME 麻将窗口。每次用 Android `input swipe` 拖动标题栏 8 秒。内屏分辨率为 1168 × 1712，新版两端坐标为 (525, 747) 和 (361, 616)。两版之间按正常流程关机并重启了 Ubuntu。只对比相同动作，温度、调度和后台工作量没有锁定。
+在手机外屏亮起、Layer 保持前台时，往返拖动已取消最大化的 GNOME 麻将窗口。每次用 Android `input swipe` 拖动标题栏 8 秒。外屏分辨率为 1168 × 1712，新版两端坐标为 (525, 747) 和 (361, 616)。两版之间按正常流程关机并重启了 Ubuntu。只对比相同动作，温度、调度和后台工作量没有锁定。
 
 每隔两秒取一次 Layer 虚拟机画面所在 SurfaceView 的 `dumpsys SurfaceFlinger --latency`，松手后再补采一次。按第一列剔除动作前的旧记录，去重后取第二列有效的实际呈现时间。帧率等于相邻间隔数除以首尾呈现时间差，包含拖动后的收尾更新。P95 按间隔从小到大排列，取 95% 位置向上取整。列含义见 [Android FrameTracker 的 dumpStats](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/surfaceflinger/FrameTracker.cpp#169)。
 
@@ -64,7 +64,7 @@ Mali 上预热后运行 `tests/mobile_graphics.cpp`。100 次索引绘制的 GL 
 |0.8.3|8/8|468|684|
 |0.8.4|16/16|467|4050|
 |0.8.5 初测|16/16|440|1791|
-|0.8.5 确认内屏亮起后复测|8/8|427|553|
+|0.8.5 确认外屏亮起后复测|8/8|427|553|
 
 不同版本的中位数差异小于采样间隔，暂时不能认定点按延迟有明显改善。
 

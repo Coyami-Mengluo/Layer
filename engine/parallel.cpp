@@ -67,6 +67,10 @@ void LongCpu::sharedWrite(u8* p,int n,u64 v) {
 // bus. Split LOCK/XCHG, DMA, MMIO and port accesses use this protocol.
 // Locked operations inside a single word use a full-barrier CAS instead.
 void LongCpu::reserve() {
+#ifdef LAYER_PROFILE
+    ++samples.serialize;
+    profile::Timer waiting{samples.waitNs};
+#endif
     const u32 bit=1u<<core;
     gate->fetch_add(busRequest-bit);
     unsigned n=0;
@@ -84,6 +88,10 @@ void LongCpu::release() {
 }
 
 void LongCpu::checkpoint() {
+#ifdef LAYER_PROFILE
+    ++samples.checkpoints;
+    profile::Timer parked{samples.parkNs};
+#endif
     const u32 bit=1u<<core;
     gate->fetch_sub(bit);
     unsigned n=0;
@@ -106,6 +114,23 @@ void CpuCluster::work(unsigned id,unsigned instructions) noexcept {
     c.gate=nullptr;
     gate.fetch_sub(1u<<id);
 }
+
+#ifdef LAYER_PROFILE
+profile::Lane Machine::collectLanes(){
+    profile::Lane sum{};
+    auto collect=[&](LongCpu* c) {
+        if(!c)return;
+        auto& s=c->samples;
+        sum.serialize+=s.serialize;sum.waitNs+=s.waitNs;sum.faults+=s.faults;
+        sum.checkpoints+=s.checkpoints;sum.parkNs+=s.parkNs;
+        sum.parallelBlocks+=s.parallelBlocks;sum.parallelLinks+=s.parallelLinks;
+        s={};
+    };
+    collect(longCpu.get());
+    if(cluster)for(unsigned i=1;i<cluster->count;++i)collect(cluster->cores[i]);
+    return sum;
+}
+#endif
 
 void CpuCluster::worker(unsigned id) {
     auto& command=lanes[id].order;

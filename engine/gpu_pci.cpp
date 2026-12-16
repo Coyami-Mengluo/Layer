@@ -151,7 +151,13 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
     // The bus is held throughout. Keep descriptor fetch, DMA, fence reply
     // and used-ring publication in order, even when guest buffers alias.
     // Only a multi-request VirGL control kick can amortize an EGL handoff.
-    if(!which && count>1 && scene && (accepted[0]&virgl))scene->drain(drain);
+    if(!which && count>1 && scene && (accepted[0]&virgl)){
+#ifdef LAYER_PROFILE
+        ++control.grouped;
+        profile::Timer timer{control.groupNs};
+#endif
+        scene->drain(drain);
+    }
     else drain();
 }
 
@@ -171,6 +177,10 @@ bool VirtGpu::poll(std::span<u8> ram,bool wait){
         auto& slot=pending[first];
         if(!slot.work->done.load(std::memory_order_acquire)){
             if(!wait)break;
+#ifdef LAYER_PROFILE
+            ++control.waits;
+            profile::Timer timer{control.waitNs};
+#endif
             scene->wait(*slot.work);
         }
         auto& q=rings[0];
@@ -277,6 +287,16 @@ bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& pack
         head=le16(d+14);
     }
     if(packet.size()<24 || (!pointer && room<24))return false;
+#ifdef LAYER_PROFILE
+    const u32 opcode=le32(packet.data());
+    const bool fenced=!pointer && (le32(packet.data()+4)&1);
+    control.submits+=opcode==0x207;
+    control.transfers+=opcode==0x105 || opcode==0x205;
+    control.fenced+=fenced;
+    // A fence in a grouped kick runs inside the group timer. Count
+    // only standalone fence waits here so the two costs are disjoint.
+    const u64 startNs=fenced && defer?profile::now():0;
+#endif
     if(defer){
         if(auto work=snapshot(packet,ram)){
             auto& slot=pending[(first+waiting)%pending.size()];
@@ -296,6 +316,9 @@ bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& pack
         if(waiting)poll(ram,true);
     }
     Bytes answer=execute(packet,pointer,ram);
+#ifdef LAYER_PROFILE
+    if(startNs)control.fenceNs+=profile::now()-startNs;
+#endif
     if(answer.size()>room)return false;
     u32 bytes=0;
     for(unsigned i=0;i<buffers && bytes<answer.size();++i){

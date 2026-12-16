@@ -40,6 +40,9 @@ struct Scene::Owner {
     bool running=false,quit=false,ok=false;
     std::string renderer,message;
     Statistics stats;
+#ifdef LAYER_PROFILE
+    u64 handoffNs=0;
+#endif
     Pipeline* active=nullptr; // Only accessed on the EGL thread.
     std::thread worker;
 
@@ -92,12 +95,20 @@ struct Scene::Owner {
                     --count;
                     lock.unlock();
                     ++pipeline.stats.queued;
+#ifdef LAYER_PROFILE
+                    const auto start=profile::now();
+#endif
                     work->ok=execute([&](Pipeline& p){
                         if(work->upload){
                             Segment src{0,u32(work->data.size())};
                             p.transfer(work->id,work->box,{&src,1},work->data,true);
                         }else p.submit(work->id,work->data);
                     });
+#ifdef LAYER_PROFILE
+                    auto duration=profile::now()-start;
+                    pipeline.stats.render.asyncNs+=duration;
+                    pipeline.stats.render.jobNs+=duration;
+#endif
                     lock.lock();
                     stats=pipeline.stats;
                     work->done.store(true,std::memory_order_release);
@@ -108,7 +119,13 @@ struct Scene::Owner {
                 auto* current=loan;
                 lock.unlock();
                 ++pipeline.stats.handoffs;
+#ifdef LAYER_PROFILE
+                const auto start=profile::now();
+#endif
                 ok=execute(*current);
+#ifdef LAYER_PROFILE
+                pipeline.stats.render.jobNs+=profile::now()-start;
+#endif
                 lock.lock();
                 stats=pipeline.stats;
                 loan=nullptr;
@@ -124,11 +141,17 @@ struct Scene::Owner {
         // A control-queue drain is already running on the only EGL owner.
         // Do not enqueue a request to ourselves or overwrite the outer loan.
         if(std::this_thread::get_id()==worker.get_id())return execute(job);
+#ifdef LAYER_PROFILE
+        const auto start=profile::now();
+#endif
         std::unique_lock lock(mutex);
         if(exception)std::rethrow_exception(exception);
         loan=&job;
         wake.notify_one();
         finished.wait(lock,[&]{return !loan || exception;});
+#ifdef LAYER_PROFILE
+        handoffNs+=profile::now()-start;
+#endif
         if(exception)std::rethrow_exception(exception);
         return ok;
     }
@@ -181,6 +204,10 @@ bool Scene::window(void* nativeWindow){
 bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
     bool sent=false;
     return owner->call([&](Pipeline& p){
+#ifdef LAYER_PROFILE
+        profile::Timer display{p.stats.render.displayNs};
+        ++p.stats.render.displays;
+#endif
         auto& image=p.find(id);
         ensure(image.color() && image.valid({x,y,0,w,h,1,0,0,0,0}),"scanout bounds");
         auto& gl=p.gl;
@@ -199,7 +226,14 @@ bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
 bool Scene::submit(u32 id,std::span<const u8> packet){
     return owner->call([&](Pipeline& p){p.submit(id,packet);});
 }
-Statistics Scene::stats()const{std::lock_guard lock(owner->mutex);return owner->stats;}
+Statistics Scene::stats()const{
+    std::lock_guard lock(owner->mutex);
+    auto snapshot=owner->stats;
+#ifdef LAYER_PROFILE
+    snapshot.render.handoffNs=owner->handoffNs;
+#endif
+    return snapshot;
+}
 std::string Scene::message()const{std::lock_guard lock(owner->mutex);return owner->message;}
 const std::string& Scene::device()const{return owner->renderer;}
 } // namespace layer::gfx

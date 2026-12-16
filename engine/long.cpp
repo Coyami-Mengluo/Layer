@@ -1655,6 +1655,9 @@ void LongCpu::fault(int number, int code, u64 savedFlags, u64 savedSp) {
 void LongCpu::slice(unsigned budget) {
     enableTranslation();
     bool fastBlocks=blocks && bus.translateBlocks && !bus.debug;
+#ifdef LAYER_PROFILE
+    const auto before=translationStats();
+#endif
     if (delivery>=0) {
         try {
             interrupt(delivery);
@@ -1699,6 +1702,9 @@ void LongCpu::slice(unsigned budget) {
             if (repeats && start==previousFault && cr3==previousRoot)
                 repeats=0;
         } catch(Fault f){
+#ifdef LAYER_PROFILE
+            ++samples.faults;
+#endif
             fault(f.number,f.code,oldFlags,oldSp);
         } catch(const Error& e) {
             fail(e.what());
@@ -1709,5 +1715,12 @@ void LongCpu::slice(unsigned budget) {
             if (stop) break;
         }
     }
+#ifdef LAYER_PROFILE
+    if(gate){
+        const auto after=translationStats();
+        samples.parallelBlocks+=after.entries-before.entries;
+        samples.parallelLinks+=after.nativeLinks-before.nativeLinks;
+    }
+#endif
 }
 } // namespace layer
