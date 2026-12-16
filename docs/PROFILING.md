@@ -16,6 +16,9 @@
 - `guestMsSec` 基于每个虚拟秒 19090912 个 tick，包含因空闲跳过的时钟。对照 `touch`（传给虚拟指针设备的次数）、`flushes`（选中资源刷新）和 `displays`（直连显示调用）可检查输入和合成节奏。
 - `rounds` 只统计有活跃核心的调度轮，`parallel` 表示实际并发轮，`long` 表示超过 32768 条指令的切片。`limited` 计多核均分剩余预算后不超过 32768 的轮次，`timerClip` 计时钟截止点进一步压缩预算的轮次。两者可能重叠。`serialize` 是实际总线保留请求，等待和让出总线的时间按线程相加，可能超过一秒。
 - `nativeLinks` 只统计机器码块间直接跳转，`parallelLinks` 是实际并发时的子集。短切片可依次执行，配置了多核也可能在独占路径上直跳。
+- 0.8.7 起用 `parallelLinks / parallelBlocks` 统计并发块入口中由 ARM64 直接跳转进入的比例。分母包含没有可链接出口的块，这个比例不等于分支预测命中率。`extraTicks` 只计交互时补入的 tick，已包含在 `ticks` 内。
+- `reads3d` 计来宾发出的有效 0x206 读取，`readPixels3d` 为请求面积之和，`small3d` 计面积不超过 4096 像素的请求。`readW/H` 和 `sourceW/H` 记录最近一次小块和对应纹理层的尺寸。只在该秒 `small3d` 非零时使用。`sameImage` 计与前一次读取使用相同资源编号的请求，资源释放后编号可复用。`bgra/bgrx/rgba/rgbx` 分别对应格式 1、2、67、134。
+- `readbacks` 只计实际 GLES 回读，其中 `scanReads` 来自扫描输出。`prefetch` 计小块读取触发整片受损区域回读的次数。比较 `readbackBytes` 和 `reads3d` 时要分清 GLES 与来宾请求两层。
 - `glNs` 计 EGL 线程处理工作的墙钟时间，包含驱动调用、分组队列解析和显示。除以显示调用次数得到平均每次显示分摊的 EGL 工作。它不能测量 GPU 硬件忙碌时间。`handoffNs` 计调用方同步交接的墙钟耗时，`waitNs` 计等待异步命令完成的时间。单条栅栏和批量处理耗时是其中的细分，不能重复累加。
 - `resizes` 计 scanout 宽高变化，`fboChanges` 计渲染或拷贝目标尺寸切换。窗口合成时可以频繁切换离屏纹理，单凭次数无法认定驱动出错。
 
@@ -30,4 +33,4 @@ clang++ --target=aarch64-linux-android29 -std=c++20 -O3 -flto=thin -fPIE -pie -s
   -ldl -landroid -o mobile_readback
 ```
 
-测量段包含每块内容核对、CPU 修改、上传及末尾的 GL 完成等待。完整画面校验在计时之外。该探针不需要来宾镜像，不能代替 GNOME 实测。
+测量段包含每块内容核对、CPU 修改、上传及末尾的 GL 完成等待。完整画面校验在计时之外。0.8.7 起 `prefetch=0` 使用实际自适应策略，`prefetch=32` 在第 32 块强制读回全层。该探针不需要来宾镜像，不能代替 GNOME 实测。

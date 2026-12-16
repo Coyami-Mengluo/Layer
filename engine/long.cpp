@@ -22,11 +22,15 @@ LongCpu::LongCpu(Machine& b, u64 entry, u64 params, u32 mask)
     }
 }
 
+void LongCpu::invalidateFast(){
+    stamp+=2;
+    if(stamp>=4096){fast.fill({});stamp=2;}
+}
+
 void LongCpu::reset() {
     codeTag = ~0ULL;
     entering=true;
-    stamp+=2;
-    if(stamp>=4096){fast.fill({});stamp=2;}
+    invalidateFast();
     // A CR3 write can happen on every syscall. Invalidate in O(1), including
     // entries for huge pages, and clear the table once per generation wrap.
     if (!++epoch) {
@@ -73,6 +77,8 @@ void LongCpu::storePhysical(u32 addr, int n, u64 value) {
         return;
     }
     auto* p = bus.ram.data() + addr;
+    beforeWrite(addr);
+    if((addr&4095)+unsigned(n)>4096)beforeWrite(addr+n-1);
     if (gate) return sharedWrite(p,n,value);
     switch (n) {
         case 1:
@@ -118,6 +124,7 @@ u32 LongCpu::walk(u64 addr, bool write, bool user, bool exec) {
         u64 touched = v | 32 | (write && leaf ? 64 : 0);
         if (v != touched) {
             if (gate) {
+                beforeWrite(u32(loc));
                 auto* entry = reinterpret_cast<u64*>(bus.ram.data()+loc);
                 u64 prior = v;
                 if (!__atomic_compare_exchange_n(entry, &prior, touched, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -164,6 +171,18 @@ u64 LongCpu::fetchSlow(int n, u64 tag) {
     return result;
 }
 
+// Only write misses and physical writers need this check. A thread that
+// parks in reserve() has already left accelerate(), including all links.
+// A second writer can invalidate the same page while this one waits.
+void LongCpu::beforeWrite(u32 physical){
+    if(!group)return;
+    auto& generation=group->codePages[physical>>12];
+    if(generation&1){
+        serialize();
+        generation+=generation&1;
+    }
+}
+
 // Fast data entries never cover MMIO, page boundaries or instruction fetches.
 // The full walk remains authoritative for access, dirty and user/supervisor bits.
 u8* LongCpu::ramPage(u64 addr,bool writing){
@@ -172,6 +191,7 @@ u8* LongCpu::ramPage(u64 addr,bool writing){
     if(slot.match!=tag) [[unlikely]] {
         u32 pa=translate(addr,writing)&~4095u;
         if(pa>bus.ram.size()-4096)return nullptr;
+        if(writing)beforeWrite(pa);
         slot={tag,bus.ram.data()+pa};
     }
     return slot.host+(addr&4095);
@@ -421,6 +441,7 @@ void LongCpu::strings(u8 op, const Pref& p) {
                 if (dst <= bus.ram.size() - bytes &&
                     (!move || src + bytes <= dst || dst + bytes <= src)) {
                     auto* out = bus.ram.data() + dst;
+                    beforeWrite(dst);
                     if (gate) {
                         // Copy in atomic bus words, with a final partial word.
                         u64 pat = reg(AX,n);

@@ -527,6 +527,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             int batch = pacer.batch(serialInput && !screenRequested);
             int lastMode = restored ? -2 : -1, lastPointer = -1;
             boolean queueSeen = false;
+            final boolean paceDesktop = guest.gpuMode() == 2 && guest.current != null
+                    && guest.current.desktop() && guest.maxMips == 0;
+            long inputUntil = 0;
             while (!quit || saving) {
                 if (saving) {
                     try {
@@ -547,6 +550,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 if (!foreground || paused) {
                     if (hints != null) hints.close();
                     pacer.reset();
+                    inputUntil = 0;
                     meter.pause();
                     gate.await(() -> !quit && !saving && (!foreground || paused));
                     batch = Math.min(batch, pacer.batch(directBoot && !screenRequested));
@@ -561,7 +565,9 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 long start = System.nanoTime();
                 int budget = pacer.budget(batch, start, activity);
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
-                int runState = Core.run(handle, budget, guest.idleScale);
+                if (paceDesktop && activity && draws > 0)
+                    inputUntil = start + 160_000_000L;
+                int runState = Core.run(handle, budget, guest.idleScale, inputUntil != 0 && start < inputUntil);
                 int result = runState & Core.RUN_STATUS;
                 long finished = System.nanoTime();
                 int source = directBoot ? 1 : Core.display(handle);

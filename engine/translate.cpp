@@ -380,6 +380,7 @@ bool Translator::Plan::decode(unsigned available){
                 link.target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
                 link.charge=u64(found->count)-(1ULL<<32);
                 link.outcome=&chain->outcome;
+                link.gate=c.gate;
             }else link.target=nullptr;
             chain->valid|=1ULL<<pos;
         }
@@ -388,7 +389,7 @@ bool Translator::Plan::decode(unsigned available){
     if(chain){
         if(found->condition&Entry::edgeBit){
             edge=&chain->links[pos];
-            if(chain->prior && chain->prior!=edge)chain->prior->next=edge;
+            if(chain->prior)chain->prior->next=edge;
             chain->outcome.last=nullptr;
         }
         chain->prior=nullptr;
@@ -506,11 +507,24 @@ unsigned LongCpu::accelerate(unsigned budget){
     const u64 token=stamp|unsigned(bool(cs&3));
     auto* const cache=blocks.get();
     auto* const activeGate=gate;
-    auto* const links=activeGate?nullptr:&chain;
+    // Even with a protected physical page, every new visit still validates
+    // the whole source. DMA can run only outside dispatch or under reserve,
+    // both of which end every visit before any device can touch guest RAM.
+    u32 physical=0;
+    auto pageLinks=[&]() -> BlockCache::Chain* {
+        if(!activeGate)return &chain;
+        if(!group)return nullptr;
+        physical=u32((code-bus.ram.data())>>12);
+        return group->codePages[physical]&1 ? &chain : nullptr;
+    };
+    auto* links=pageLinks();
     u64 page=ip>>12;
     for(;;){
         unsigned n=cache->execute(*this,budget,links,token);
         if(!n){entering=false;break;}
+        if(!links && group && pendingCount<pendingCode.size() &&
+           (!pendingCount || pendingCode[pendingCount-1]!=physical))
+            pendingCode[pendingCount++]=physical;
         total+=n;
         budget-=n;
         if(budget<Translator::limit || !entering || unavailable ||
@@ -520,6 +534,7 @@ unsigned LongCpu::accelerate(unsigned budget){
         if((ip>>12)!=page){
             chain.clear();
             if(!selectCodePage())break;
+            links=pageLinks();
             page=ip>>12;
         }
     }

@@ -157,6 +157,21 @@ CpuCluster::~CpuCluster() {
     }
 }
 
+void CpuCluster::publishCodePages(){
+    bool added=false;
+    for(unsigned id=0;id<count;++id){
+        auto& c=*cores[id];
+        for(unsigned i=0;i<c.pendingCount;++i){
+            auto& gen=codePages[c.pendingCode[i]];
+            if(!(gen&1)){++gen;added=true;}
+        }
+        c.pendingCount=0;
+    }
+    // Revoke stale aliases, including dormant CPUs, before waking workers.
+    // No change to the architectural TLB or its execute/permission checks.
+    if(added)for(unsigned id=0;id<count;++id)cores[id]->invalidateFast();
+}
+
 void CpuCluster::dispatch(const std::array<unsigned,maxCores>& active, unsigned n,unsigned instructions) {
     if(!n)return;
     if(n==1) {
@@ -171,6 +186,7 @@ void CpuCluster::dispatch(const std::array<unsigned,maxCores>& active, unsigned 
         if(i && !lanes[id].thread.joinable())
             lanes[id].thread=std::thread(&CpuCluster::worker,this,id);
     }
+    publishCodePages();
     gate.store(bits);
     for(unsigned i=1;i<n;++i){
         auto& order=lanes[active[i]].order;

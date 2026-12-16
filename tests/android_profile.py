@@ -50,6 +50,10 @@ def read(prefix, drag):
         "nativeLinks", "parallelLinks", "draws", "glErrors", "graphicsErrors", "readbacks",
         "readbackBytes", "queued", "handoffs", "grouped", "fenced", "displays", "resizes",
         "fboChanges", "flushes", "faults", "calls", "cap", "early")}
+    for k in ("extraTicks", "reads3d", "small3d", "readPixels3d", "scanReads", "prefetch",
+              "bgra", "bgrx", "rgba", "rgbx", "sameImage"):
+        if k in rows[0]:
+            counts[k] = total(k)
     timing = {k[:-2] + "MsSec": round(1000 * total(k) / span, 3) for k in (
         "runNs", "glNs", "handoffNs", "waitNs", "groupNs", "fenceNs", "displayNs",
         "reserveNs", "parkNs", "parallelNs")}

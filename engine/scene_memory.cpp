@@ -41,6 +41,7 @@ void ImageData::renderedArea(unsigned level,Rect rect){
            std::max(a.right,rect.right),std::max(a.bottom,rect.bottom)};
     }
     d.downloaded={};
+    d.smallReads=0;
     rendered|=bit;
 }
 void ImageData::dirty(size_t offset,size_t length){
@@ -248,7 +249,23 @@ void Pipeline::transfer(u32 id,const Upload& r,std::span<const Segment> pages,
         extent+=size;
     }
     ensure(r.offset<=extent && u64(stride)*(r.height-1)+bytes<=extent-r.offset,"transfer extent");
-    if(!toHost)download(image,r);
+    if(!toHost){
+#ifdef LAYER_PROFILE
+        auto& log=stats.render;
+        ++log.reads3d;
+        log.readPixels3d+=u64(r.width)*r.height;
+        log.sameImage+=id==log.lastId;
+        log.lastId=id;
+        log.bgra+=image.format==1;log.bgrx+=image.format==2;
+        log.rgba+=image.format==67;log.rgbx+=image.format==134;
+        if(u64(r.width)*r.height<=4096){
+            ++log.small3d;
+            log.readW=r.width;log.readH=r.height;
+            log.sourceW=level.w;log.sourceH=level.h;
+        }
+#endif
+        download(image,r);
+    }
     u64 start=0;
     size_t index=0;
     for(u32 y=0;y<r.height;++y){
@@ -387,6 +404,18 @@ void Pipeline::download(ImageData& image,const Upload& r){
     ImageData::Rect crop{std::max(r.x,area.x),std::max(r.y,area.y),
                          std::min(r.x+r.width,area.right),std::min(r.y+r.height,area.bottom)};
     if(crop.empty() || d.downloaded.contains(crop))return;
+    // Dense CPU read/modify/upload sequences on one rendered mip would
+    // otherwise synchronize GL once per patch. Promote only a sustained
+    // burst, and never read more than 2 MiB speculatively. Partial uploads
+    // update both copies; any GL draw invalidates the shadow again.
+    const u64 pixels=u64(crop.right-crop.x)*(crop.bottom-crop.y);
+    const u64 dirty=u64(area.right-area.x)*(area.bottom-area.y);
+    if(pixels<=4096 && dirty<=512*1024 && !crop.contains(area) && ++d.smallReads>=96){
+        crop=area;
+#ifdef LAYER_PROFILE
+        ++stats.render.prefetched;
+#endif
+    }
     attachRead(image.texture,r.level);
     u32 width=crop.right-crop.x,height=crop.bottom-crop.y;
     size_t bytes=size_t(width)*4;
@@ -413,7 +442,13 @@ void Pipeline::scan(u32 id,Bytes& output,u32 x,u32 y,u32 w,u32 h){
     ensure(image.color() && image.valid({x,y,0,w,h,1,0,0,0,0}),"unsupported scanout");
     auto pitch=image.rowBytes(0);
     ensure(output.size()==pitch*image.levels[0].h,"scanout size");
+#ifdef LAYER_PROFILE
+    const u64 before=stats.readbacks;
+#endif
     download(image,{x,y,0,w,h,1,0,0,0,0});
+#ifdef LAYER_PROFILE
+    stats.render.scanReads+=stats.readbacks-before;
+#endif
     for(unsigned j=0;j<h;++j){
         size_t at=(y+j)*pitch+x*4;
         auto* dst=output.data()+at;

@@ -995,7 +995,9 @@ void checkSmp() {
         require(d.rounds && d.lanes>=d.rounds && d.rounds>=d.parallel+d.small &&
                 d.offered>=vm->steps && d.parallelSteps<=vm->steps && d.extended<=d.parallel,
                 "invalid slice accounting");
-        require(!counters.parallelLinks && counters.parallelBlocks<=vm->translationStats().entries,
+        require(counters.parallelLinks<=counters.parallelBlocks &&
+                counters.parallelLinks<=vm->translationStats().nativeLinks &&
+                counters.parallelBlocks<=vm->translationStats().entries,
                 "invalid concurrent translation counters");
         auto again=vm->collectLanes();
         require(!again.serialize && !again.parallelBlocks && !again.checkpoints,

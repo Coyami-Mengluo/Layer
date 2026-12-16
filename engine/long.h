@@ -68,6 +68,12 @@ class LongCpu : private Registers {
     bool entering=true,unavailable=false;
     std::array<FastPage,fastPages*2> fast{};
     unsigned stamp=2;
+    // A lossy queue of physical page hints. A missed hint just keeps the
+    // source-checked dispatch path for one more round.
+    std::array<u32,64> pendingCode{};
+    unsigned pendingCount=0;
+    void invalidateFast();
+    void beforeWrite(u32 physical);
     void enableTranslation();
     unsigned accelerate(unsigned budget);
     u8* ramPage(u64 addr,bool writing);

@@ -1,6 +1,7 @@
 #pragma once
 #include "media.h"
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 
@@ -43,7 +44,7 @@ struct TranslationStats {
     bool unavailable=false;
 };
 
-// Host-only, scoped to one uninterrupted, exclusive fetch page. No pointer
+// Host-only, scoped to one uninterrupted, write-protected fetch page. No pointer
 // survives a code publication, a page change or a return to the interpreter.
 struct NativeEdge {
     struct Exit {NativeEdge* last;u64 balance;};
@@ -52,6 +53,7 @@ struct NativeEdge {
     u64 charge;
     NativeEdge* next;
     Exit* outcome;
+    const std::atomic<u32>* gate;
 };
 
 // One arena per virtual CPU. Only this CPU publishes or executes its blocks.
@@ -94,7 +96,7 @@ class BlockCache {
     static constexpr unsigned slots=65536;
     std::array<Entry,slots> blocks{};
     CodeArena arena;
-    // Only valid within one exclusive, uninterrupted code page. Valid bits
+    // Only valid within one protected, uninterrupted code page. Valid bits
     // are reset before publishing or changing pages; no persistent RAM tags
     // or host branch destinations are ever exposed to the guest.
     struct Chain {

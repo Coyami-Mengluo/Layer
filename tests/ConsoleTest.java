@@ -442,7 +442,7 @@ public final class ConsoleTest {
                 "only latest position after report wrap");
         require(stream.offer(press | 15) && !stream.pending(), "ignore identical absolute coordinates");
         stream.offer(press | 16);
-        require(stream.poll(318201, 147, 4) == GuestInput.EMPTY && stream.poll(318202, 148, 4) == (press | 16),
+        require(stream.poll(318201, 94, 4) == GuestInput.EMPTY && stream.poll(318202, 95, 4) == (press | 16),
                 "bounded movement stall");
         stream.offer(press | 17);
         stream.offer(up | 17);

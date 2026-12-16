@@ -86,6 +86,7 @@ class Machine {
     friend class CpuCluster;
     friend class WinCpu;
     friend struct SseOperation;
+    friend struct TranslationTest;
     std::unique_ptr<LongCpu> longCpu;
     std::unique_ptr<CpuCluster> cluster;
     unsigned requestedCores = 1;
@@ -113,6 +114,8 @@ class Machine {
     u64 steps = 0, ticks = 0;
     // The phone can yield an idle vCPU without slowing host-side regression runs.
     bool cooperative = false;
+    // A foreground input hint, never checkpointed or used during boot.
+    bool desktopInput = false;
     u64 idleTicks = 0;
     // A scale factor only extends the idle time skipped before yielding
     // to the host. The timer still interrupts at each programmed tick.

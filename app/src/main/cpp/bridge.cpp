@@ -89,6 +89,14 @@ struct PerformanceLog {
         add("handoffNs",delta(r.handoffNs,old.handoffNs));
         add("displays",delta(r.displays,old.displays));add("displayNs",delta(r.displayNs,old.displayNs));
         add("fboChanges",delta(r.targetChanges,old.targetChanges));add("fboW",r.w);add("fboH",r.h);
+        add("extraTicks",d.extraTicks);
+        add("reads3d",delta(r.reads3d,old.reads3d));add("small3d",delta(r.small3d,old.small3d));
+        add("readPixels3d",delta(r.readPixels3d,old.readPixels3d));
+        add("scanReads",delta(r.scanReads,old.scanReads));add("prefetch",delta(r.prefetched,old.prefetched));
+        add("bgra",delta(r.bgra,old.bgra));add("bgrx",delta(r.bgrx,old.bgrx));
+        add("rgba",delta(r.rgba,old.rgba));add("rgbx",delta(r.rgbx,old.rgbx));
+        add("sameImage",delta(r.sameImage,old.sameImage));
+        add("readW",r.readW);add("readH",r.readH);add("sourceW",r.sourceW);add("sourceH",r.sourceH);
         __android_log_write(ANDROID_LOG_INFO,"LayerPerf",out.str().c_str());
         last=end;steps=v.steps;ticks=v.ticks;jit=t;gfxStats=g;previous=c;
         errors=gpu.errors();requests=gpu.requests();damage=gpu.frameCount();
@@ -251,11 +259,13 @@ JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_restore(JNIEnv* e, jclass, j
     }
 }
 
-JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count, jint speed) {
+JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count, jint speed,
+                                                 jboolean interactive) {
     try {
         auto& v = handle(key).vm;
         v.idleTicks = 0;
         v.setIdleScale(unsigned(speed));
+        v.desktopInput=interactive;
         const unsigned budget=unsigned(std::clamp<int>(count, 0, 500000));
 #ifdef LAYER_PROFILE
         const auto start=profile::now();

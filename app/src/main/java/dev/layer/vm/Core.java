@@ -16,7 +16,7 @@ final class Core {
     static native void save(long handle, String path, byte[] identity, byte[] console, long allowance)
             throws IOException;
     static native byte[] restore(long handle, String path, byte[] identity) throws IOException;
-    static native int run(long handle, int budget, int idleScale) throws IOException;
+    static native int run(long handle, int budget, int idleScale, boolean interactive) throws IOException;
     static native long idleTicks(long handle);
     static native void key(long handle, int scan, int ascii, boolean down) throws IOException;
     static native int display(long handle);

@@ -49,6 +49,10 @@ Sample run(Pipeline& p, unsigned n, unsigned prefetch) {
     auto reads=p.stats.readbacks-before.readbacks,bytes=p.stats.readbackBytes-before.readbackBytes;
     // Force a GPU read independently of the cached shadow. The next run
     // starts with another full draw so stale data cannot cross samples.
+    ensure(valid,"incorrect shadow after partial uploads");
+    if(!prefetch && n>=128)
+        ensure(reads==96 && !dst.rendered && dst.pixels==expected,"bounded mip prefetch");
+    if(!prefetch && n<=32)ensure(reads==n,"speculative read for short burst");
     dst.renderedArea(0,{0,0,width,height});
     p.download(dst,{0,0,0,width,height,1,0,0,0,0});
     ensure(valid && dst.pixels==expected,"pixel mismatch in repeated read/modify/upload");

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <exception>
 #include <thread>
+#include <vector>
 
 namespace layer {
 class Machine;
@@ -38,8 +39,14 @@ class CpuCluster {
     friend class LongCpu;
     friend class Machine;
     friend struct ClusterTest;
+    friend struct TranslationTest;
     Machine& vm;
     unsigned count;
+    // Odd generations have no writable fast mapping on ANY core. Only
+    // publish protection between dispatches. Writers drop it with the bus
+    // reserved, after the last possible native edge has gone out of scope.
+    std::vector<u32> codePages;
+    void publishCodePages();
     std::array<std::unique_ptr<LongCpu>, maxCores-1> secondary;
     std::array<LongCpu*, maxCores> cores{};
     std::array<LocalApic, maxCores> local{};
@@ -66,6 +73,7 @@ class CpuCluster {
     void start(unsigned index);
     void send(unsigned from, u32 command);
     void prepare(unsigned index);
+    static u64 interactiveAdvance(u64 elapsed,u64 ns,u64 remaining);
     bool idle();
 
   public:

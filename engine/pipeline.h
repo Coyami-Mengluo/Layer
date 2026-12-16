@@ -38,7 +38,10 @@ struct ImageData {
             return x<=r.x && y<=r.y && right>=r.right && bottom>=r.bottom;
         }
     };
-    struct Damage {Rect pending,downloaded;};
+    struct Damage {
+        Rect pending,downloaded;
+        unsigned smallReads=0;
+    };
     std::array<Damage,13> damage{};
     void renderedArea(unsigned level,Rect rect);
     std::vector<Level> levels;

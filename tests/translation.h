@@ -21,7 +21,8 @@ struct TranslationTest {
         if(!ok)throw std::runtime_error(what);
     }
 
-    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false,unsigned credit=0){
+    u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false,
+            unsigned credit=0,unsigned requestAt=0){
         Translator::Buffer binary;
         // The modeled guest CPU is ARMv8.0. Exercise LDAXR/STLXR here
         // (including lost reservations), and the actual host path in verify.
@@ -40,11 +41,30 @@ struct TranslationTest {
         sim.x[2]=2;
         sim.x[3]=credit;
         sim.x[4]=0; // standalone native call, no linked successor
+        // Exercise the emitted bus poll deterministically. Connect a
+        // self-edge in modeled RAM and post a request after N native BRs.
+        constexpr u32 edge=armFile+1024,gate=edge+128,exit=edge+256;
+        const u64 target=Arm64::base+armCode+Translator::Buffer::edgeOffset;
+        if(requestAt){
+            check(binary.edge && p.shared,"missing shared tail");
+            sim.x[4]=Arm64::base+edge;
+            put64(ram+edge+offsetof(NativeEdge,ip),initial.ip);
+            put64(ram+edge+offsetof(NativeEdge,target),target);
+            put64(ram+edge+offsetof(NativeEdge,charge),u64(p.count)-(1ull<<32));
+            put64(ram+edge+offsetof(NativeEdge,next),sim.x[4]);
+            put64(ram+edge+offsetof(NativeEdge,outcome),Arm64::base+exit);
+            put64(ram+edge+offsetof(NativeEdge,gate),Arm64::base+gate);
+            put32(ram+gate,3);
+            put64(ram+exit,0);put64(ram+exit+8,0);
+        }
+        unsigned entries=0;
         sim.x[30]=0;
         sim.pc=Arm64::base+armCode;
         for(unsigned i=0;sim.pc && i<2400;++i){
             u64 offset=sim.pc-(Arm64::base+armCode);
             check(offset<binary.used && !(offset&3),"A64 branch out of range");
+            if(requestAt && sim.pc==target && ++entries==requestAt+1)
+                put32(ram+gate,busRequest+1);
             sim.last=le32(ram+armCode+offset);
             if(lose && (sim.last&0x3fe0fc00)==0x0800fc00)sim.exclusive=~0ULL;
             sim.here=sim.pc;
@@ -52,6 +72,11 @@ struct TranslationTest {
             sim.step(sim.last);
         }
         check(!sim.pc,"A64 block did not return");
+        if(requestAt){
+            check(entries==requestAt+1 && le64(ram+exit)==Arm64::base+edge &&
+                  le64(ram+exit+8)==(u64(requestAt)<<32)+credit-requestAt*p.count,
+                  "native tail missed bus request or charged its successor");
+        }
         return u32(sim.x[0]);
     }
 
@@ -1022,6 +1047,123 @@ struct TranslationTest {
         check(cpu.accelerate(512)==2 && cpu.ip==guest+48,"bus request ignored");
         cpu.gate=nullptr;
     }
+    void concurrentChain(){
+        Translator::Plan loop;
+        loop.shared=true;
+        loop.source={0x48,0xff,0xc0,0xeb,0xfb}; // inc rax / jmp -5
+        Registers state{};
+        state.ip=guest;
+        check(loop.decode(32) && loop.count==2 && (arm(loop,state,0,false,100,3)&127)==2 &&
+              le64(m3->ram.data()+armFile+AX*8)==4,"in-flight A64 bus poll");
+        check(CpuCluster::interactiveAdvance(0,500000,5000)==0 &&
+              CpuCluster::interactiveAdvance(100,500000,5000)==400 &&
+              CpuCluster::interactiveAdvance(100,500000,155)==155 &&
+              CpuCluster::interactiveAdvance(10000,500000000,50000)==29090 &&
+              CpuCluster::interactiveAdvance(200,50,50)==200,"desktop clock bounds");
+        auto m=std::make_unique<Machine>(4);
+        m->translateBlocks=true;
+        m->longCpu=std::make_unique<LongCpu>(*m,guest,0);
+        CpuCluster cluster(*m,2);
+        auto& a=*cluster.cores[0];
+        auto& b=*cluster.cores[1];
+        auto* ram=m->ram.data();
+        const u8 first[]={0x48,0xff,0xc0,0xe9,40,0,0,0};
+        const u8 second[]={0x48,0xff,0xc0,0x90,0x90,0xe9,0xc6,0xff,0xff,0xff};
+        std::memcpy(ram+guest,first,sizeof(first));
+        std::memcpy(ram+guest+48,second,sizeof(second));
+        // A second writable 2 MiB mapping of the same guest frame.
+        constexpr u32 alias=guest+0x200000;
+        put64(ram+0x3008,0x83);
+        check(b.ramPage(alias,true)==ram+guest,"physical write alias");
+        unsigned stamp=b.stamp;
+        a.enableTranslation();
+        (void)a.translate(guest,false,false,true);
+        check(a.selectCodePage(),"concurrent execute mapping");
+        cluster.gate=1;
+        a.gate=&cluster.gate;
+        for(unsigned i=0;i<350;++i){
+            a.ip=guest+(i%2)*48;
+            a.blocks->execute(a,24);
+        }
+        auto run=[&](){
+            a.ip=guest;a.entering=true;a.q[AX]=0;
+            return a.accelerate(1025);
+        };
+        check(run()>=1001 && a.pendingCount && !a.translationStats().linked,"unprotected edge");
+        a.gate=nullptr;
+        cluster.gate=0;
+        cluster.publishCodePages();
+        auto& version=cluster.codePages[guest>>12];
+        check((version&1) && b.stamp!=stamp,"stale writable alias");
+        cluster.gate=1;
+        a.gate=&cluster.gate;
+        auto used=run();
+        check(used>=1001 && used<=1025 && a.translationStats().linked>250 &&
+              a.q[AX]==2*(used/6)+(used%6!=0),"protected linked count");
+#if defined(__aarch64__)
+        check(a.translationStats().nativeLinks>250,"concurrent BR not taken");
+#endif
+        cluster.gate=busRequest+1;
+        check(run()==2 && a.ip==guest+48,"protected chain ignored bus request");
+        a.gate=nullptr;
+        cluster.gate=2;
+        b.gate=&cluster.gate;
+        b.store(alias+57,1,0);
+        check(b.reserved && !(version&1) && !ram[guest+57],"alias failed to stop chain");
+        b.release();
+        b.gate=nullptr;
+        cluster.gate=1;
+        a.gate=&cluster.gate;
+        check(run()==2 && a.ip==guest+48,"cross-core suffix edit");
+        a.gate=nullptr;
+        cluster.gate=0;
+        cluster.publishCodePages();
+        check(version&1,"failed to protect again");
+        // A parked device may edit a page without clearing protection.
+        // Both the key and bytes beyond it must be rechecked on re-entry.
+        ram[guest+2]=0xc1;
+        a.gate=&cluster.gate;
+        cluster.gate=1;
+        check(!run(),"device edit reused native chain");
+        a.gate=nullptr;
+        cluster.gate=0;
+        auto protect=[&](){
+            b.gate=nullptr;
+            cluster.gate=0;
+            a.pendingCode[0]=guest>>12;a.pendingCount=1;
+            cluster.publishCodePages();
+            check(version&1,"write test missing guard");
+            cluster.gate=2;
+            b.gate=&cluster.gate;
+        };
+        protect();
+        auto old=b.lockedUpdate({-1,alias+2},1,[](u64 x){return x-1;});
+        check(old==0xc1 && ram[guest+2]==0xc0 && b.reserved && !(version&1),
+              "locked write skipped page invalidation");
+        b.release();
+        protect();
+        b.q[DI]=alias;b.q[CX]=24;b.q[AX]=0x91;
+        LongCpu::Pref pref;
+        pref.rep=3;
+        b.strings(0xaa,pref);
+        check(b.reserved && !(version&1) && !b.q[CX] && ram[guest+23]==0x91,
+              "REP write skipped page invalidation");
+        b.release();
+        protect();
+        b.store((alias&~4095u)-1,2,0x1234);
+        check(b.reserved && !(version&1) && ram[guest&~4095u]==0x12,
+              "split store skipped page invalidation");
+        b.release();
+        protect();
+        put64(ram+0x3008,0x81);
+        b.cr0|=0x10000;
+        b.reset();
+        bool fault=false;
+        try{b.store(alias,1,0);}catch(Fault f){fault=f.number==14 && (f.code&3)==3;}
+        check(fault && (version&1) && !b.reserved && ram[guest]==0x91,"write ignored CR0.WP");
+        b.gate=nullptr;
+        cluster.gate=0;
+    }
     void linkedGuard(){
         auto machine=std::make_unique<Machine>(4);
         machine->translateBlocks=true;
@@ -1123,7 +1265,7 @@ struct TranslationTest {
         loop();
         forwardJumps();
         arenaPages();
-        shortNearTrace();pageChain();linkedGuard();
+        shortNearTrace();pageChain();concurrentChain();linkedGuard();
         sourceValidation(false);sourceValidation(true);
         m2->translateBlocks=true;
         native.enableTranslation();

@@ -1,11 +1,12 @@
 #include "vm.h"
+#include <chrono>
 #include <sstream>
 
 namespace layer {
 LongCpu::LongCpu(Machine& b, unsigned id, CpuCluster* g, u32 mask)
     : bus(b), group(g), core(id), userTickMask(mask), tickMask(mask==liveTickMask?mask:0) {}
 
-CpuCluster::CpuCluster(Machine& m, unsigned n) : vm(m),count(n) {
+CpuCluster::CpuCluster(Machine& m, unsigned n) : vm(m),count(n),codePages(m.ram.size()>>12) {
     if (!m.longCpu || n<2 || n>maxCores)
         throw Error("无效的多核配置");
     cores[0]=m.longCpu.get();
@@ -189,10 +190,22 @@ bool CpuCluster::idle() {
     return vm.idleTicks<vm.idleQuantum;
 }
 
+// Derive a floor from time *inside* this dispatch. Do not queue debt across
+// suspend, HLT, disk waits or frame presentation. Target half real time,
+// with a 4x bound relative to retired work and at most 1 ms of extra time.
+u64 CpuCluster::interactiveAdvance(u64 elapsed,u64 ns,u64 remaining){
+    if(!elapsed || remaining<=elapsed)return elapsed;
+    const u64 wall=std::min<u64>(ns,1000000000)*19090912/2000000000;
+    return std::max(elapsed,std::min({wall,elapsed*4,elapsed+19090,remaining}));
+}
+
 void CpuCluster::run(unsigned budget) {
     vm.halted=false;
     try {
         unsigned jumps=0;
+        const bool pace=vm.desktopInput && vm.cooperative && vm.graphics3D &&
+            cores[0]->userTickMask==LongCpu::liveTickMask;
+        using Clock=std::chrono::steady_clock;
         while (budget && !vm.stopped) {
             vm.clocks();
             for(unsigned i=1;i<count;i++)
@@ -251,6 +264,7 @@ void CpuCluster::run(unsigned budget) {
             const bool small = n>1 && vm.translateBlocks && slice<=1024;
             interrupted=false;
             extended=slice>32768;
+            const auto begin=pace && n ? Clock::now() : Clock::time_point{};
 #ifdef LAYER_PROFILE
             auto& stats=vm.dispatchStats;
             const bool concurrent=n>1 && !small;
@@ -290,6 +304,23 @@ void CpuCluster::run(unsigned budget) {
 #endif
             accounted+=used;
             vm.steps+=used;
+            if(pace && used && elapsed && deadline>vm.ticks && !interrupted && !vm.stopped){
+                // An APIC write or PIT reprogramming may have introduced
+                // an earlier deadline during the slice. Never skip it.
+                deadline=std::min(deadline,vm.nextTick);
+                for(unsigned id=0;id<count;++id)
+                    if(state[id]==2 && local[id].enabled && !(local[id].lvt[0]&65536))
+                        deadline=std::min(deadline,local[id].deadline);
+                if(vm.cmos[11]&64)deadline=std::min<u64>(deadline,(vm.ticks|0x3fffu)+1);
+                auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-begin).count();
+                if(deadline>vm.ticks && ns>0){
+                    u64 advance=interactiveAdvance(elapsed,u64(ns),deadline-vm.ticks);
+#ifdef LAYER_PROFILE
+                    stats.extraTicks+=advance-elapsed;
+#endif
+                    elapsed=advance;
+                }
+            }
             vm.ticks+=elapsed;
             budget-=std::min(budget,used);
             if(!used && (++jumps>128 || !idle())){

@@ -107,7 +107,10 @@ final class GuestInput {
                             && ticks >= pressTicks && ms >= pressMs) {
                         long age = ms - pressMs;
                         boolean recycling = ((index - pressIndex) & 0xffff) < 4;
-                        if ((age < 16 && recycling) || (age < 108 && ticks - pressTicks < SECOND / 60))
+                        // Once the driver has consumed the previous event,
+                        // bound latency even on a very slow guest clock.
+                        if ((age < 16 && recycling) || (age < (recycling ? 108 : 55)
+                                && ticks - pressTicks < SECOND / 60))
                             return EMPTY;
                     }
                     lastContact = value;

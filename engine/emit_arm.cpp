@@ -224,6 +224,16 @@ struct A64 {
         miss[0]=out.used;emit(0); // no link table for standalone calls
         load(ptr,edge,offsetof(NativeEdge,next));
         miss[1]=out.used;emit(0);
+        unsigned stop=0;
+        if(shared){
+            // A writer must never wait for a full translated loop. Return
+            // the completed predecessor, without charging its successor.
+            static_assert(busRequest<4096 && std::atomic<u32>::is_always_lock_free);
+            load(v,edge,offsetof(NativeEdge,gate));
+            emit(0x88dffc00|(v<<5)|v); // LDAR W9,[X9]
+            emit(0x7100001f|(busRequest<<10)|(v<<5)); // CMP W9,#busRequest
+            stop=out.used;emit(0);
+        }
         emit(0xa9400000|(u<<10)|(ptr<<5)|tmp); // LDP X7,X8,[X6]
         load(a,file,offsetof(Registers,ip));
         auto advance=[&](i64 delta){
@@ -258,6 +268,7 @@ struct A64 {
         const u32 ops[]={0xb4000000|edge,0xb4000000|ptr,0x54000001,0xb4000000|u,0x54000003};
         for(unsigned i=0;i<miss.size();++i)
             out.patch(miss[i],ops[i]|(((out.used-miss[i])/4)<<5));
+        if(shared)out.patch(stop,0x54000002|(((out.used-stop)/4)<<5)); // B.HS
     }
     void address(const Node& node,unsigned i) {
         auto& t=node.insn;
@@ -915,7 +926,7 @@ struct A64 {
         repeat=!shared && p.count>=2 && p.jump==-i32(p.length) &&
                (p.nodes[p.count-1].insn.kind==Op::Cond ||
                 p.nodes[p.count-1].insn.kind==Op::Jump);
-        out.edge=!shared && !repeat && p.condition && p.count>=2;
+        out.edge=!repeat && p.condition && p.count>=2;
         if(out.edge){
             freeRegs&=~((1u<<edge)|(1u<<balance));
             binary(0xaa000000,edge,zr,4);
