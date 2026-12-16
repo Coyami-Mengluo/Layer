@@ -430,6 +430,17 @@ public final class ConsoleTest {
         int press = Integer.MIN_VALUE | Touch.CONTACT;
         int up = Integer.MIN_VALUE;
         require(Pacer.Desktop.restore("unknown") == Pacer.Desktop.DEFAULT, "desktop fallback");
+        String arm = "arm64-v8a";
+        require(Pacer.Desktop.canChoose(true, 2, 0, true, arm)
+                && !Pacer.Desktop.canChoose(false, 2, 0, true, arm)
+                && !Pacer.Desktop.canChoose(true, 4, 0, true, arm)
+                && !Pacer.Desktop.canChoose(true, 2, 500, true, arm)
+                && !Pacer.Desktop.canChoose(true, 2, 0, false, arm)
+                && !Pacer.Desktop.canChoose(true, 2, 0, true, "x86_64"), "schedule eligibility");
+        Pacer.Desktop initial = Pacer.Desktop.schedule("");
+        require(initial == Pacer.Desktop.SERIAL && Pacer.Desktop.schedule("TURNS") == initial
+                && Pacer.Desktop.schedule(initial.otherSchedule().name()) == Pacer.Desktop.CLOCK
+                && initial.otherSchedule().otherSchedule() == initial, "saved dual-core schedule");
         for (var choice : Pacer.Desktop.values()) {
             require(Pacer.Desktop.restore(choice.name()) == choice && choice.next() != choice,
                     "desktop choice");

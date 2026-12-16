@@ -27,6 +27,17 @@ final class Pacer {
                 if (d.name().equals(value)) return d;
             return DEFAULT;
         }
+        // The installed desktop was measured on ARM64 with two translated
+        // vCPUs. Don't silently serialize other guests or CPU configurations.
+        static boolean canChoose(boolean installed3D, int cores, int maxMips, boolean jit, String abi) {
+            return installed3D && cores == 2 && maxMips == 0 && jit && "arm64-v8a".equals(abi);
+        }
+        static Desktop schedule(String value) {
+            return CLOCK.name().equals(value) ? CLOCK : SERIAL;
+        }
+        Desktop otherSchedule() {
+            return this == SERIAL ? CLOCK : SERIAL;
+        }
         Desktop next() {
             Desktop[] list = values();
             return list[(ordinal() + 1) % list.length];

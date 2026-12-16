@@ -17,7 +17,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private volatile long draws,graphicsErrors,readbacks;
     private final GuestInput input = new GuestInput();
     private volatile Pacer.Desktop strategy = Pacer.Desktop.DEFAULT;
-    private boolean tune;
+    private boolean tune, chooseSchedule;
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Pacer.Meter meter = new Pacer.Meter();
     private final Pacer.Gate gate = new Pacer.Gate();
@@ -66,6 +66,13 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 && guest.current != null && guest.current.desktop() && Core.profiling();
         if (tune)
             strategy = Pacer.Desktop.restore(getSharedPreferences("desktop-tests", MODE_PRIVATE)
+                    .getString(guest.id, ""));
+        chooseSchedule = !tune && Pacer.Desktop.canChoose(guest.gpuMode() == 2
+                        && guest.current != null && guest.current.installedDesktop(),
+                guest.runningCores(), guest.maxMips, guest.canTranslate() && guest.translate,
+                Build.SUPPORTED_64_BIT_ABIS.length == 0 ? "" : Build.SUPPORTED_64_BIT_ABIS[0]);
+        if (chooseSchedule)
+            strategy = Pacer.Desktop.schedule(getSharedPreferences("desktop-schedule", MODE_PRIVATE)
                     .getString(guest.id, ""));
         root();
         sky.setVisibility(View.GONE);
@@ -394,6 +401,15 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             wasPaused = !wasPaused;
             closePanel();
         }), MATCH, 48);
+        if (chooseSchedule && ready) {
+            gap(inner, 9);
+            add(inner, button(null, strategy.turns ? "切换到双核并行" : "切换到双核轮转", false, () -> {
+                strategy = strategy.otherSchedule();
+                getSharedPreferences("desktop-schedule", MODE_PRIVATE)
+                        .edit().putString(guest.id, strategy.name()).apply();
+                closePanel();
+            }), MATCH, 48);
+        }
         if (guest.hasDisplay()) {
             gap(inner, 9);
             String action = screenRequested ? "切换到串口" : "切换到虚拟屏幕";
