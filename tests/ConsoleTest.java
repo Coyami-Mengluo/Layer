@@ -437,15 +437,28 @@ public final class ConsoleTest {
             stream.offer(press | i);
             require(stream.poll(i, i, 65535) == GuestInput.EMPTY, "wait for complete motion report");
         }
-        require(stream.poll(16, 15, 0) == (press | 15) && !stream.pending(),
+        require(stream.poll(16, 15, 0) == GuestInput.EMPTY && stream.poll(318181, 40, 0) == (press | 15)
+                        && !stream.pending(),
                 "only latest position after report wrap");
+        require(stream.offer(press | 15) && !stream.pending(), "ignore identical absolute coordinates");
         stream.offer(press | 16);
-        require(stream.poll(20, 30, 0) == GuestInput.EMPTY && stream.poll(21, 31, 0) == (press | 16),
+        require(stream.poll(318201, 147, 4) == GuestInput.EMPTY && stream.poll(318202, 148, 4) == (press | 16),
                 "bounded movement stall");
         stream.offer(press | 17);
         stream.offer(up | 17);
-        require(stream.poll(21, 31, 0) == (press | 17) && stream.poll(21, 31, 0) == (up | 17),
+        require(stream.poll(318203, 150, 4) == (press | 17) && stream.poll(318203, 150, 4) == (up | 17),
                 "release never waits on coalesced movement");
+        stream.offer(press);
+        stream.offer(press | 1);
+        require(stream.poll(0, 0, 5) == press && stream.poll(1, 1, 9) == (press | 1), "start fresh drag");
+        stream.offer(press | 2);
+        require(stream.poll(318182, 14, 9) == GuestInput.EMPTY && stream.poll(318182, 17, 9) == (press | 2),
+                "short host guard when the driver has not recycled");
+        stream.offer(press | 3);
+        stream.offer(30);
+        stream.offer(up | 3);
+        require(stream.poll(318183, 18, 9) == (press | 3) && stream.poll() == 30 && stream.poll() == (up | 3),
+                "motion never delays a queued key");
         stream.offer(press);
         stream.offer(up);
         require(stream.poll(0, 0, 65534) == press && stream.poll(477271, 33, 2) == GuestInput.EMPTY

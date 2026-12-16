@@ -114,7 +114,7 @@ void Pipeline::account(size_t bytes){
     traffic-=bytes;
 }
 
-void Pipeline::submit(u32 id,std::span<const u8> input){
+void Pipeline::submit(u32 id,std::span<const u8> input) try {
     auto it=contexts.find(id);
     ensure(it!=contexts.end() && !(input.size()&3) && input.size()<=512*1024,"invalid submit");
     ++stats.batches;
@@ -149,6 +149,15 @@ void Pipeline::submit(u32 id,std::span<const u8> input){
         pendingGpu=false;
     }
     check("batch");
+}catch(const Error&){
+    // A later malformed command may abort a batch that already drew.
+    // Keep GL failures and cache invalidation in the originating request.
+    if(pendingGpu){
+        gl.Flush();
+        pendingGpu=false;
+        check("aborted batch");
+    }
+    throw;
 }
 
 void Pipeline::command(Context& ctx,unsigned op,unsigned type,Words p){

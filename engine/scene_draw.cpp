@@ -360,6 +360,7 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
         gl.BufferData(arrayBuffer,ptrdiff_t(vertices.size()*4),vertices.data(),0x88e0);
         stats.bufferBytes+=vertices.size()*4;
     }
+    bool checkInputs=trace || !buffered || enabledAttributes!=attr;
     while(enabledAttributes>attr)gl.DisableVertexAttribArray(--enabledAttributes);
     while(enabledAttributes<attr)gl.EnableVertexAttribArray(enabledAttributes++);
     for(unsigned i=0;i<attr;++i){
@@ -377,17 +378,20 @@ void Pipeline::draw(Context& ctx,Batch& b,Words p){
             next.buffer=v.image->buffer;
         }
         if(trace || current!=next){
+            checkInputs=true;
             gl.VertexAttribPointer(i,int(next.components),next.type,next.type==0x1401,
                                    int(next.stride),reinterpret_cast<const void*>(next.offset));
             current=next;
         }
     }
-    check("draw state");
+    // Never issue a draw with a failed stream upload or changed input
+    // layout. Stable draws share the error boundary of their SUBMIT.
+    if(checkInputs)check("draw state");
     if(buffered && indices){
         const Id type=indexStride==4?0x1405:indexStride==2?0x1403:0x1401;
         gl.DrawElements(mode,count,type,reinterpret_cast<const void*>(first));
     }else gl.DrawArrays(mode,0,count);
-    check("draw");
+    if(trace)check("draw");
     pendingGpu=true;
     if(buffered)++stats.bufferedDraws;
     ++stats.draws;stats.vertices+=count;

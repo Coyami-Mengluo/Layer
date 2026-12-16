@@ -9,6 +9,7 @@ final class GuestInput {
     private volatile int count;
     private boolean delivered, tap;
     private int pressIndex;
+    private int lastContact;
     private long pressTicks, pressMs, lastTicks, progressMs;
     private static final long SECOND = 19_090_912L;
 
@@ -49,6 +50,8 @@ final class GuestInput {
 
     synchronized boolean offer(int event) {
         int next = (first + count) % events.length;
+        if (count == 0 && delivered && event == lastContact && absoluteDown(event))
+            return true;
         // Keep the original contact and the latest position. An intervening
         // release, key or relative delta must retain its place in the stream.
         if (count >= 1 && absoluteDown(event)) {
@@ -96,12 +99,18 @@ final class GuestInput {
                 if (down) {
                     // Deliver the origin and the first drag position immediately.
                     // During a drag the host can outrun the virtual touchscreen.
-                    // Keep one replaceable position while Linux is recycling the
-                    // previous report. Never defer a release or a queued key.
+                    // The kernel can recycle the report well before the desktop
+                    // handles it. Keep only the latest position for one virtual
+                    // refresh, bounded in host time even if guest time stalls.
+                    // A following release, key or save always drains it now.
                     if (delivered && !tap && count == 1 && pressIndex >= 0 && index >= 0
-                            && ticks >= pressTicks && ms >= pressMs && ms - pressMs < 16
-                            && ((index - pressIndex) & 0xffff) < 4)
-                        return EMPTY;
+                            && ticks >= pressTicks && ms >= pressMs) {
+                        long age = ms - pressMs;
+                        boolean recycling = ((index - pressIndex) & 0xffff) < 4;
+                        if ((age < 16 && recycling) || (age < 108 && ticks - pressTicks < SECOND / 60))
+                            return EMPTY;
+                    }
+                    lastContact = value;
                     tap = ticks >= 0 && !delivered;
                     pressIndex = index;
                     lastTicks = pressTicks = ticks;

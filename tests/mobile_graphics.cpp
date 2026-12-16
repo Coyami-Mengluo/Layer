@@ -151,6 +151,23 @@ static void graphics(const Bytes& bytes){
     u64 hash=14695981039346656037ULL;
     for(auto b:img){hash^=b;hash*=1099511628211ULL;}
     std::printf("frame FNV-1a=%016llx\n",(unsigned long long)hash);
+    // A deferred GL error still belongs to this SUBMIT. In particular a
+    // subsequent malformed command must not leak the error into the next one.
+    Bytes broken(frame.begin(),frame.end());
+    broken.insert(broken.end(),{0,0,1,0});
+    for(auto packet:{frame,std::span<const u8>(broken)}){
+        static bool inject=false;
+        inject=true;
+        gl.GetError=[](){
+            if(inject){inject=false;return Id(0x502);}
+            return error();
+        };
+        bool failed=false;
+        try{p.submit(1,packet);}catch(const Error&){failed=true;}
+        gl.GetError=error;
+        ensure(failed && !inject,"lost GL error at submission boundary");
+        p.submit(1,frame);
+    }
     const u32 params[]={9,2,67,0,640,480,1,1,0,0,0};
     p.create(reinterpret_cast<const u8*>(params));p.reference(1,9,true);
     const u32 copy[]={9,0,0,0,0,1,0,0,0,0,32,24,1};
