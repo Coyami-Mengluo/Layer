@@ -90,6 +90,10 @@ final class GuestInput {
     }
 
     int poll(long ticks, long ms, int index) {
+        return poll(ticks, ms, index, 55);
+    }
+
+    int poll(long ticks, long ms, int index, int moveMs) {
         if (count == 0)
             return EMPTY;
         synchronized (this) {
@@ -109,7 +113,7 @@ final class GuestInput {
                         boolean recycling = ((index - pressIndex) & 0xffff) < 4;
                         // Once the driver has consumed the previous event,
                         // bound latency even on a very slow guest clock.
-                        if ((age < 16 && recycling) || (age < (recycling ? 108 : 55)
+                        if ((age < 16 && recycling) || (age < (recycling ? 108 : moveMs)
                                 && ticks - pressTicks < SECOND / 60))
                             return EMPTY;
                     }

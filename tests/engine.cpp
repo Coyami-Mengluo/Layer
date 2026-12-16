@@ -968,14 +968,19 @@ void checkSmp() {
     auto lockProfile=inspect(locked);
     // Exercise the small-slice path, worker handoff and both JIT modes
     // with the same guest locks and unaligned memory accesses.
-    for(unsigned cpus:{2u,3u,4u,8u})for(bool shortSlices:{false,true}){
+    for(unsigned cpus:{2u,3u,4u,8u})for(unsigned mode:{0u,1u,2u,3u}){
+        if(mode>=2 && cpus!=2)continue;
+        const bool shortSlices=mode==1 || mode==3;
         auto vm=std::make_unique<Machine>(64);
         vm->setCores(cpus);
         vm->translateBlocks=(cpus!=3);
+        vm->desktopTurns=mode==2;
         vm->boot(locked,shared,lockProfile);
         if(shortSlices){
-            for(unsigned i=0;!vm->stopped && !vm->halted && i<20000 && vm->steps<10000000;++i)
+            for(unsigned i=0;!vm->stopped && !vm->halted && i<20000 && vm->steps<10000000;++i){
+                if(mode==3)vm->desktopTurns=bool(i%2);
                 vm->run(i%7==0 ? 32768u*cpus : (i%2==0 ? 1024u*cpus : 507u));
+            }
         }else vm->run(10000000);
         auto* result=vm->ram.data()+0x40000;
         const u32 total=2049*cpus, bits=(1u<<cpus)-1;
@@ -992,6 +997,7 @@ void checkSmp() {
 #ifdef LAYER_PROFILE
         auto d=vm->dispatchStats;
         auto counters=vm->collectLanes();
+        if(mode==2)require(!d.parallel && d.small && !counters.parallelBlocks,"turn-based scheduling");
         require(d.rounds && d.lanes>=d.rounds && d.rounds>=d.parallel+d.small &&
                 d.offered>=vm->steps && d.parallelSteps<=vm->steps && d.extended<=d.parallel,
                 "invalid slice accounting");

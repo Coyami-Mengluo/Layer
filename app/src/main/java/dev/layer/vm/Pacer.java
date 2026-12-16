@@ -2,6 +2,36 @@ package dev.layer.vm;
 
 /** Instruction cap, accounted in the same units as Core.count(). No catch-up after a pause. */
 final class Pacer {
+    // Front-end tuning is per guest. None of these choices changes the
+    // number of online processors, the PIT frequency or the disk format.
+    enum Desktop {
+        BASE("原速", 0, 108, false),
+        CLOCK("时钟", 4, 108, false),
+        DIRECT("跟手", 4, 55, false),
+        BOOST("加速", 8, 55, false),
+        TURNS("交替", 8, 55, true),
+        SERIAL("轮转", 0, 108, true);
+
+        static final Desktop DEFAULT = DIRECT;
+        final String label;
+        final int boost, moveMs;
+        final boolean turns;
+        Desktop(String label, int boost, int moveMs, boolean turns) {
+            this.label = label;
+            this.boost = boost;
+            this.moveMs = moveMs;
+            this.turns = turns;
+        }
+        static Desktop restore(String value) {
+            for (Desktop d : values())
+                if (d.name().equals(value)) return d;
+            return DEFAULT;
+        }
+        Desktop next() {
+            Desktop[] list = values();
+            return list[(ordinal() + 1) % list.length];
+        }
+    }
     private static final long VIDEO_FRAME = 16_666_667L;
     private static final long INTERACTIVE = 1_600_000L, QUIET = 4_000_000L;
     private static final int MIN_BATCH = 1024, MAX_BATCH = 480000;

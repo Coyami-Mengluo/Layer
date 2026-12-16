@@ -429,6 +429,19 @@ public final class ConsoleTest {
         GuestInput stream = new GuestInput();
         int press = Integer.MIN_VALUE | Touch.CONTACT;
         int up = Integer.MIN_VALUE;
+        require(Pacer.Desktop.restore("unknown") == Pacer.Desktop.DEFAULT, "desktop fallback");
+        for (var choice : Pacer.Desktop.values()) {
+            require(Pacer.Desktop.restore(choice.name()) == choice && choice.next() != choice,
+                    "desktop choice");
+            GuestInput moves = new GuestInput();
+            moves.offer(press);
+            require(moves.poll(0, 0, 5, choice.moveMs) == press, "initial contact");
+            moves.offer(press | 1);
+            require(moves.poll(0, 0, 9, choice.moveMs) == (press | 1), "first motion");
+            moves.offer(press | 2);
+            require(moves.poll(100, choice.moveMs-1, 13, choice.moveMs) == GuestInput.EMPTY
+                    && moves.poll(101, choice.moveMs, 13, choice.moveMs) == (press | 2), "motion cap");
+        }
         stream.offer(press);
         require(stream.poll(0, 0, 65528) == press, "deliver origin");
         stream.offer(press | 1);

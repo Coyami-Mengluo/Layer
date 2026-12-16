@@ -192,19 +192,20 @@ bool CpuCluster::idle() {
 
 // Derive a floor from time *inside* this dispatch. Do not queue debt across
 // suspend, HLT, disk waits or frame presentation. Target half real time,
-// with a 4x bound relative to retired work and at most 1 ms of extra time.
-u64 CpuCluster::interactiveAdvance(u64 elapsed,u64 ns,u64 remaining){
-    if(!elapsed || remaining<=elapsed)return elapsed;
+// with a bound relative to retired work and at most 1 ms of extra time.
+u64 CpuCluster::interactiveAdvance(u64 elapsed,u64 ns,u64 remaining,unsigned boost){
+    if(!elapsed || remaining<=elapsed || (boost!=4 && boost!=8))return elapsed;
     const u64 wall=std::min<u64>(ns,1000000000)*19090912/2000000000;
-    return std::max(elapsed,std::min({wall,elapsed*4,elapsed+19090,remaining}));
+    return std::max(elapsed,std::min({wall,elapsed*boost,elapsed+19090,remaining}));
 }
 
 void CpuCluster::run(unsigned budget) {
     vm.halted=false;
     try {
         unsigned jumps=0;
-        const bool pace=vm.desktopInput && vm.cooperative && vm.graphics3D &&
+        const bool pace=vm.desktopBoost && vm.cooperative && vm.graphics3D &&
             cores[0]->userTickMask==LongCpu::liveTickMask;
+        const bool turns=vm.desktopTurns && vm.translateBlocks && count==2;
         using Clock=std::chrono::steady_clock;
         while (budget && !vm.stopped) {
             vm.clocks();
@@ -241,6 +242,10 @@ void CpuCluster::run(unsigned budget) {
             // Only amortize a rendezvous if the caller and all timers
             // permit it. Never enlarge a host input or display budget.
             unsigned limit=vm.translateBlocks?(n>1?131072u:32768u):8192u;
+            // In the two-vCPU experiment, reuse short sequential slices.
+            // Workers are parked between run() calls. Bound each quantum
+            // when both cores are runnable so a spin lock can make progress.
+            if(turns && n>1)limit=4096;
             unsigned slice=std::min(budget/std::max(1u,n),limit);
 #ifdef LAYER_PROFILE
             const unsigned requested=slice;
@@ -261,7 +266,7 @@ void CpuCluster::run(unsigned budget) {
             // Run these short slices consecutively while all lanes are parked.
             // Preserve each CPU's budget, interrupt and clock. A preceding
             // CPU can send INIT to a sibling before it takes its turn.
-            const bool small = n>1 && vm.translateBlocks && slice<=1024;
+            const bool small = n>1 && vm.translateBlocks && (turns || slice<=1024);
             interrupted=false;
             extended=slice>32768;
             const auto begin=pace && n ? Clock::now() : Clock::time_point{};
@@ -314,7 +319,7 @@ void CpuCluster::run(unsigned budget) {
                 if(vm.cmos[11]&64)deadline=std::min<u64>(deadline,(vm.ticks|0x3fffu)+1);
                 auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-begin).count();
                 if(deadline>vm.ticks && ns>0){
-                    u64 advance=interactiveAdvance(elapsed,u64(ns),deadline-vm.ticks);
+                    u64 advance=interactiveAdvance(elapsed,u64(ns),deadline-vm.ticks,vm.desktopBoost);
 #ifdef LAYER_PROFILE
                     stats.extraTicks+=advance-elapsed;
 #endif

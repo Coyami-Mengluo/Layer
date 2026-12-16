@@ -73,7 +73,7 @@ class CpuCluster {
     void start(unsigned index);
     void send(unsigned from, u32 command);
     void prepare(unsigned index);
-    static u64 interactiveAdvance(u64 elapsed,u64 ns,u64 remaining);
+    static u64 interactiveAdvance(u64 elapsed,u64 ns,u64 remaining,unsigned boost);
     bool idle();
 
   public:

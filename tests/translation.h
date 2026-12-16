@@ -1055,11 +1055,13 @@ struct TranslationTest {
         state.ip=guest;
         check(loop.decode(32) && loop.count==2 && (arm(loop,state,0,false,100,3)&127)==2 &&
               le64(m3->ram.data()+armFile+AX*8)==4,"in-flight A64 bus poll");
-        check(CpuCluster::interactiveAdvance(0,500000,5000)==0 &&
-              CpuCluster::interactiveAdvance(100,500000,5000)==400 &&
-              CpuCluster::interactiveAdvance(100,500000,155)==155 &&
-              CpuCluster::interactiveAdvance(10000,500000000,50000)==29090 &&
-              CpuCluster::interactiveAdvance(200,50,50)==200,"desktop clock bounds");
+        check(CpuCluster::interactiveAdvance(0,500000,5000,4)==0 &&
+              CpuCluster::interactiveAdvance(100,500000,5000,0)==100 &&
+              CpuCluster::interactiveAdvance(100,500000,5000,4)==400 &&
+              CpuCluster::interactiveAdvance(100,500000,5000,8)==800 &&
+              CpuCluster::interactiveAdvance(100,500000,155,8)==155 &&
+              CpuCluster::interactiveAdvance(10000,500000000,50000,4)==29090 &&
+              CpuCluster::interactiveAdvance(200,50,50,4)==200,"desktop clock bounds");
         auto m=std::make_unique<Machine>(4);
         m->translateBlocks=true;
         m->longCpu=std::make_unique<LongCpu>(*m,guest,0);

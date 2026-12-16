@@ -16,6 +16,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private volatile long translated;
     private volatile long draws,graphicsErrors,readbacks;
     private final GuestInput input = new GuestInput();
+    private volatile Pacer.Desktop strategy = Pacer.Desktop.DEFAULT;
+    private boolean tune;
     private final AtomicBoolean posted = new AtomicBoolean();
     private final Pacer.Meter meter = new Pacer.Meter();
     private final Pacer.Gate gate = new Pacer.Gate();
@@ -60,6 +62,11 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             finish();
             return;
         }
+        tune = guest.gpuMode() == 2 && guest.runningCores() == 2 && guest.maxMips == 0
+                && guest.current != null && guest.current.desktop() && Core.profiling();
+        if (tune)
+            strategy = Pacer.Desktop.restore(getSharedPreferences("desktop-tests", MODE_PRIVATE)
+                    .getString(guest.id, ""));
         root();
         sky.setVisibility(View.GONE);
         canvas.setBackgroundColor(0xff03060d);
@@ -147,6 +154,19 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             state.setEllipsize(android.text.TextUtils.TruncateAt.END);
             add(labels, state, MATCH, WRAP);
             status();
+            if (tune) {
+                TextView mode = center(strategy.label + " ›", 13, 600, PAPER);
+                mode.setBackground(fill(0xff182338, 12));
+                click(mode, "切换桌面测试策略", () -> {
+                    if (!ready || ended || display.touchActive()) return;
+                    strategy = strategy.next();
+                    mode.setText(strategy.label + " ›");
+                    getSharedPreferences("desktop-tests", MODE_PRIVATE)
+                            .edit().putString(guest.id, strategy.name()).apply();
+                });
+                add(bar, mode, 67, 37);
+                gap(bar, 4);
+            }
             add(bar, small("keyboard", "键盘", display::keyboard), 43, 44);
             add(bar, small("screen", "全屏", () -> setFull(true)), 43, 44);
             add(bar, small("more", "控制", this::menu), 43, 44);
@@ -440,7 +460,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     }
 
     // Report activity even if the queue drains or a tap release must wait.
-    private boolean sendPending(long handle, int limit) throws IOException {
+    private boolean sendPending(long handle, int limit, int moveMs) throws IOException {
         if (!input.pending())
             return false;
         boolean pace = !saving && guest.gpuMode() == 2 && guest.current != null && guest.current.desktop();
@@ -448,7 +468,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         int index = pace ? Core.touchIndex(handle) : -1;
         long ms = pace ? SystemClock.uptimeMillis() : 0;
         for (int i = 0; i < limit; ++i) {
-            int code = input.poll(ticks, ms, index);
+            int code = input.poll(ticks, ms, index, moveMs);
             if (code == GuestInput.EMPTY)
                 break;
             if (code < 0) {
@@ -533,7 +553,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             while (!quit || saving) {
                 if (saving) {
                     try {
-                        sendPending(handle, 1024);
+                        sendPending(handle, 1024, 108);
                         Hibernation.save(guest, handle, serial.freeze(screenRequested, seenScreen));
                         break;
                     } catch (IOException e) {
@@ -560,14 +580,16 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     Hibernation.consume(guest);
                     restored = false;
                 }
-                boolean activity = sendPending(handle, guest.direct() || serialInput ? 128 : 8)
+                Pacer.Desktop policy = paceDesktop && draws > 0 ? strategy : Pacer.Desktop.BASE;
+                boolean activity = sendPending(handle, guest.direct() || serialInput ? 128 : 8, policy.moveMs)
                         || display.touchActive();
                 long start = System.nanoTime();
                 int budget = pacer.budget(batch, start, activity);
                 long count = guest.maxMips > 0 ? Core.count(handle) : 0;
                 if (paceDesktop && activity && draws > 0)
                     inputUntil = start + 160_000_000L;
-                int runState = Core.run(handle, budget, guest.idleScale, inputUntil != 0 && start < inputUntil);
+                int boost = inputUntil != 0 && start < inputUntil ? policy.boost : 0;
+                int runState = Core.run(handle, budget, guest.idleScale, boost, policy.turns, policy.moveMs);
                 int result = runState & Core.RUN_STATUS;
                 long finished = System.nanoTime();
                 int source = directBoot ? 1 : Core.display(handle);

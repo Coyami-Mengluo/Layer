@@ -115,7 +115,8 @@ class Machine {
     // The phone can yield an idle vCPU without slowing host-side regression runs.
     bool cooperative = false;
     // A foreground input hint, never checkpointed or used during boot.
-    bool desktopInput = false;
+    unsigned desktopBoost = 0;
+    bool desktopTurns = false;
     u64 idleTicks = 0;
     // A scale factor only extends the idle time skipped before yielding
     // to the host. The timer still interrupts at each programmed tick.

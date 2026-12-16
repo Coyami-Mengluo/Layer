@@ -37,7 +37,7 @@ struct PerformanceLog {
     TranslationStats jit{};
     gfx::Statistics gfxStats{};
     profile::Control previous{};
-    void record(Machine& v, unsigned issued, u64 start, bool idle) {
+    void record(Machine& v, unsigned issued, u64 start, bool idle, unsigned moveMs) {
         auto end=profile::now();
         if(!last)last=start;
         ++calls;
@@ -97,6 +97,7 @@ struct PerformanceLog {
         add("rgba",delta(r.rgba,old.rgba));add("rgbx",delta(r.rgbx,old.rgbx));
         add("sameImage",delta(r.sameImage,old.sameImage));
         add("readW",r.readW);add("readH",r.readH);add("sourceW",r.sourceW);add("sourceH",r.sourceH);
+        add("boost",v.desktopBoost);add("turns",v.desktopTurns);add("moveMs",moveMs);
         __android_log_write(ANDROID_LOG_INFO,"LayerPerf",out.str().c_str());
         last=end;steps=v.steps;ticks=v.ticks;jit=t;gfxStats=g;previous=c;
         errors=gpu.errors();requests=gpu.requests();damage=gpu.frameCount();
@@ -259,13 +260,22 @@ JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_restore(JNIEnv* e, jclass, j
     }
 }
 
+JNIEXPORT jboolean JNICALL Java_dev_layer_vm_Core_profiling(JNIEnv*, jclass) {
+#ifdef LAYER_PROFILE
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
 JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count, jint speed,
-                                                 jboolean interactive) {
+                                                 jint boost, jboolean turns, [[maybe_unused]] jint moveMs) {
     try {
         auto& v = handle(key).vm;
         v.idleTicks = 0;
         v.setIdleScale(unsigned(speed));
-        v.desktopInput=interactive;
+        v.desktopBoost=boost==4 || boost==8 ? unsigned(boost) : 0;
+        v.desktopTurns=turns;
         const unsigned budget=unsigned(std::clamp<int>(count, 0, 500000));
 #ifdef LAYER_PROFILE
         const auto start=profile::now();
@@ -275,7 +285,7 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
             throw Error(v.error);
         int status = v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;
 #ifdef LAYER_PROFILE
-        handle(key).log.record(v,budget,start,status==1);
+        handle(key).log.record(v,budget,start,status==1,unsigned(moveMs));
 #endif
         // Sample after the vCPUs have stopped. No extra JNI call per slice.
         return status | (v.graphics3D && v.display.dirty() && !v.gpu().cursorOnly() ? 4 : 0);
