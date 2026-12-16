@@ -20,6 +20,15 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private final Pacer.Meter meter = new Pacer.Meter();
     private final Pacer.Gate gate = new Pacer.Gate();
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable refreshRate = new Runnable() {
+        @Override public void run() {
+            if (!foreground || quit || ended)
+                return;
+            if (!immersive && !paused && screenShown)
+                status();
+            ui.postDelayed(this, 500);
+        }
+    };
     private volatile boolean foreground, paused, quit, ended;
     private volatile boolean saving;
     private boolean restoring;
@@ -76,6 +85,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         super.onResume();
         if(gpu!=null)gpu.onResume();
         foreground = true;
+        if (gpu != null && guest.gpuMode() == 2) {
+            gpu.resetRates();
+            ui.post(refreshRate);
+        }
         gate.signal();
     }
 
@@ -84,6 +97,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         if (display != null)
             display.cancelContact();
         foreground = false;
+        ui.removeCallbacks(refreshRate);
         if(gpu!=null)gpu.onPause();
         super.onPause();
     }
@@ -129,6 +143,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             stretch(bar, labels, 0, WRAP);
             add(labels, label(guest.name, 16, 650, PAPER), MATCH, WRAP);
             state = label("", 11, 500, MIST);
+            state.setSingleLine(true);
+            state.setEllipsize(android.text.TextUtils.TruncateAt.END);
             add(labels, state, MATCH, WRAP);
             status();
             add(bar, small("keyboard", "键盘", display::keyboard), 43, 44);
@@ -259,13 +275,20 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     : ready     ? "正在运行"
                     : restoring ? "正在恢复…"
                                 : "正在启动…";
+            boolean showRate = screenShown && ready && !ended && !paused && !saving
+                    && gpu != null && gpu.direct();
+            if (showRate) {
+                int frames = gpu.drawn(SystemClock.uptimeMillis());
+                text = frames == 0 ? "1 秒无新帧" : frames + " 帧/秒";
+            }
             if (guest.hasDisplay() && ready && !ended)
                 text += screenShown ? "  ·  " + guest.screenWidth + "×" + guest.screenHeight : "  ·  串口";
             if (screenShown && pointer != Touch.NONE && !ended)
                 text += pointer == Touch.DIRECT   ? "  ·  直接触摸"
                         : pointer == Touch.TABLET ? "  ·  触摸"
                                                   : "  ·  触控板";
-            state.setText(text);
+            if (!text.contentEquals(state.getText()))
+                state.setText(text);
         }
     }
 
@@ -274,6 +297,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             return;
         canvas.removeView(panel);
         panel = null;
+        if (gpu != null)
+            gpu.resetRates();
         paused = wasPaused;
         gate.signal();
         status();
@@ -297,6 +322,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         display.cancelContact();
         wasPaused = paused;
         paused = true;
+        long sampleTime = SystemClock.uptimeMillis();
         status();
         getSystemService(android.view.inputmethod.InputMethodManager.class)
                 .hideSoftInputFromWindow(canvas.getWindowToken(), 0);
@@ -320,8 +346,14 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             gap(inner,5);
             String draw=gpu!=null && gpu.available()?(gpu.device()==null?"OpenGL ES 初始化中":"OpenGL ES"):"兼容显示";
             String card=guest.gpuMode()==2?"VirtIO 3D":guest.useVirtioGpu()?"VirtIO 2D":"帧缓冲";
-            if(gpu!=null && gpu.direct())draw="GPU 直连   ·   "+gpu.fps()+" 帧/秒";
+            boolean stream = gpu!=null && gpu.direct();
+            if(stream)draw="GPU 直连";
             add(inner,label(card+"   ·   "+draw,13,500,MIST),MATCH,WRAP);
+            if (stream && screenShown && !wasPaused) {
+                gap(inner, 5);
+                add(inner, label("暂停前 1 秒   ·   提交 " + gpu.submitted(sampleTime)
+                        + " 帧   ·   绘制 " + gpu.drawn(sampleTime) + " 帧", 13, 500, MIST), MATCH, WRAP);
+            }
             if(guest.gpuMode()==2 && ready) {
                 gap(inner,5);
                 String faults=graphicsErrors>0?"   ·   "+graphicsErrors+" 次请求失败":"";

@@ -1,7 +1,6 @@
 package dev.layer.vm;
 
 import android.graphics.SurfaceTexture;
-import android.os.SystemClock;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -35,10 +34,6 @@ final class FrameStream {
     private final float[] transform=new float[16];
     boolean queued;
     boolean cursorDirty=true;
-    private int samples;
-    private long start;
-    private volatile long last;
-    private volatile int rate;
 
     FrameStream(int width,int height) {
         program=GpuScreen.link(VS,FS);
@@ -75,10 +70,6 @@ final class FrameStream {
         glTexParameteri(type,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
     }
 
-    int fps() {
-        return SystemClock.uptimeMillis()-last<1500?rate:0;
-    }
-
     void draw(float left,float top,float width,float height,FloatBuffer quad) {
         glUseProgram(program);
         glActiveTexture(GL_TEXTURE0);
@@ -87,17 +78,6 @@ final class FrameStream {
             source.updateTexImage();
             source.getTransformMatrix(transform);
             queued=false;
-            long now=SystemClock.uptimeMillis();
-            if(start==0 || now-last>1500){start=now;samples=0;rate=0;}
-            else {
-                ++samples;
-                if(now-start>=1000) {
-                    rate=(int)Math.round(1000.0*samples/(now-start));
-                    samples=0;
-                    start=now;
-                }
-            }
-            last=now;
         }
         glUniformMatrix4fv(image,1,false,transform,0);
         glUniform4f(box,left,top,width,height);

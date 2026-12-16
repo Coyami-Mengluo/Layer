@@ -234,13 +234,27 @@ void CpuCluster::run(unsigned budget) {
                 }
                 slice=unsigned(remaining);
             }
-            dispatch(active,n,std::max(1u,slice));
+            // Timer boundaries and the tail of an input batch can leave only
+            // a few hundred instructions per runnable vCPU. On ARM phones a
+            // worker round trip can cost more than the entire remaining slice.
+            // Run these short slices consecutively while all lanes are parked.
+            // Preserve each CPU's budget, interrupt and clock. A preceding
+            // CPU can send INIT to a sibling before it takes its turn.
+            const bool small = n>1 && vm.translateBlocks && slice<=1024;
+            if(small){
+                for(unsigned i=0;i<n && !vm.stopped;++i){
+                    const unsigned id=active[i];
+                    if(state[id]==2)cores[id]->slice(std::max(1u,slice));
+                }
+            }else{
+                dispatch(active,n,std::max(1u,slice));
+            }
             for (unsigned i=0;i<n;i++) {
                 auto& c=*cores[active[i]];
                 used+=c.completed;
                 elapsed=std::max(elapsed,c.currentTick-vm.ticks);
             }
-            if(n>1)parallelSteps+=used;
+            if(n>1 && !small)parallelSteps+=used;
             accounted+=used;
             vm.steps+=used;
             vm.ticks+=elapsed;

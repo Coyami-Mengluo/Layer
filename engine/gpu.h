@@ -71,6 +71,11 @@ class VirtGpu {
     // kind of direct update. Keep in sync with FrameStream.java.
     enum Publish { Unchanged=0, Frame=1, Staged=2, PointerOnly=3, NewShape=4 };
     int publish(bool refresh,std::span<u8> pointer);
+    // Cursor-only direct updates still get the regular 60 Hz poll. They
+    // need no scanout transfer and must not consume the next damage slot.
+    bool cursorOnly() const {
+        return stream && selected && !streamDirty && objects.at(selected).rendered;
+    }
     u64 frameCount() const {return frames;}
     u64 requests() const {return submitted;}
     u64 errors() const {return rejected;}

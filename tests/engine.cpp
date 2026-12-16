@@ -34,6 +34,7 @@ struct GraphicsTest {
         put32(packet.data(),0x300);put32(packet.data()+40,2);
         put32(packet.data()+44,2);put32(packet.data()+48,3);
         gpu.moveCursor(packet);
+        gfx::ensure(output.dirty() && gpu.cursorOnly(),"cursor can wait for the periodic poll");
         gfx::ensure(gpu.publish(false,pointer)==(VirtGpu::PointerOnly|VirtGpu::NewShape) &&
                     le32(pointer.data())==u32(-2) && le32(pointer.data()+16)==0xff0000ff,
                     "first cursor image");
@@ -51,7 +52,10 @@ struct GraphicsTest {
         gpu.present({5,5,2,2});
         put32(packet.data()+28,40);
         gpu.moveCursor(packet);
-        gfx::ensure(gpu.streamDirty && output.dirty(),"move did not erase pending desktop update");
+        gfx::ensure(gpu.streamDirty && output.dirty() && !gpu.cursorOnly(),
+                    "move did not erase pending desktop update");
+        gpu.disableScanout();
+        gfx::ensure(output.dirty() && !gpu.cursorOnly(),"disabled scanout requests immediate blanking");
     }
 };
 
@@ -962,12 +966,17 @@ void checkSmp() {
     Image locked("directLocks.bin");
     Disk shared(locked);
     auto lockProfile=inspect(locked);
-    for(unsigned cpus:{2u,3u,4u,8u}){
+    // Exercise the small-slice path, worker handoff and both JIT modes
+    // with the same guest locks and unaligned memory accesses.
+    for(unsigned cpus:{2u,3u,4u,8u})for(bool shortSlices:{false,true}){
         auto vm=std::make_unique<Machine>(64);
         vm->setCores(cpus);
         vm->translateBlocks=(cpus!=3);
         vm->boot(locked,shared,lockProfile);
-        vm->run(10000000);
+        if(shortSlices){
+            for(unsigned i=0;!vm->stopped && !vm->halted && i<20000 && vm->steps<10000000;++i)
+                vm->run(i%7==0 ? 32768u*cpus : (i%2==0 ? 1024u*cpus : 507u));
+        }else vm->run(10000000);
         auto* result=vm->ram.data()+0x40000;
         const u32 total=2049*cpus, bits=(1u<<cpus)-1;
         require(vm->halted && vm->error.empty() && vm->online()==cpus,

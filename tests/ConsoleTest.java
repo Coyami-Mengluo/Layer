@@ -430,6 +430,23 @@ public final class ConsoleTest {
         int press = Integer.MIN_VALUE | Touch.CONTACT;
         int up = Integer.MIN_VALUE;
         stream.offer(press);
+        require(stream.poll(0, 0, 65528) == press, "deliver origin");
+        stream.offer(press | 1);
+        require(stream.poll(0, 0, 65532) == (press | 1), "deliver initial movement immediately");
+        for (int i = 2; i < 16; ++i) {
+            stream.offer(press | i);
+            require(stream.poll(i, i, 65535) == GuestInput.EMPTY, "wait for complete motion report");
+        }
+        require(stream.poll(16, 15, 0) == (press | 15) && !stream.pending(),
+                "only latest position after report wrap");
+        stream.offer(press | 16);
+        require(stream.poll(20, 30, 0) == GuestInput.EMPTY && stream.poll(21, 31, 0) == (press | 16),
+                "bounded movement stall");
+        stream.offer(press | 17);
+        stream.offer(up | 17);
+        require(stream.poll(21, 31, 0) == (press | 17) && stream.poll(21, 31, 0) == (up | 17),
+                "release never waits on coalesced movement");
+        stream.offer(press);
         stream.offer(up);
         require(stream.poll(0, 0, 65534) == press && stream.poll(477271, 33, 2) == GuestInput.EMPTY
                         && stream.poll(477272, 34, 1) == GuestInput.EMPTY
@@ -533,6 +550,11 @@ public final class ConsoleTest {
                         && damage.frame(19_266_667, true, false, false, true), "pace successive GPU frames");
         damage.reset();
         require(damage.frame(4, true, false, false, true), "clear old deadline on resume");
+        damage.reset();
+        require(damage.frame(1, true, false, false)
+                        && damage.frame(16_666_668, true, false, false)
+                        && damage.frame(16_766_668, true, false, false, true),
+                "cursor-only polls leave the next desktop update eligible");
         video.reset();
         require(video.frame(1, false, false, false) && !video.frame(16_700_000L, false, false, false)
                         && video.frame(16_700_001L, true, false, false),
@@ -555,6 +577,20 @@ public final class ConsoleTest {
                         && video.idle(40, 40, 0, 1) == 12_000_000L
                         && video.idle(60, 60, Long.MAX_VALUE, 1) == 18_000_000L,
                 "bound idle times");
+        Pacer.Frames history = new Pacer.Frames();
+        require(history.count(0) == 0, "empty frame window");
+        history.record(0);
+        history.record(250);
+        history.record(999);
+        require(history.count(999) == 3 && history.count(1000) == 2
+                        && history.count(1250) == 1 && history.count(1999) == 0,
+                "drop stale frames even if no further frame arrives");
+        for (int i = 0; i < 400; ++i)
+            history.record(2000 + 20L * i);
+        require(history.count(2000 + 20L * 399) == 50 && history.count(2000 + 20L * 398) == 50,
+                "rolling window wraps and ignores a concurrent newer frame");
+        history.reset();
+        require(history.count(10000) == 0, "discard history across pause or context loss");
         Pacer.Meter meter = new Pacer.Meter();
         require(meter.due(500) && meter.mips() == -1, "no throughput estimate before first sample");
         meter.sample(500, 20_000_000_000L);

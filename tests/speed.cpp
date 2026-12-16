@@ -26,11 +26,26 @@ int main(int argc,char** argv) {
     auto b=inspect(img);
     std::array<u32,8> reference{};
     for(unsigned i=0;i<reference.size();++i)reference[i]=expected(i);
+    bool shortRuns=argc==3 && std::string(argv[2])=="--slices";
     for(unsigned cpus:{1u,2u,4u,8u}){
         Machine vm(64);
         vm.translateBlocks=argc<3 || std::string(argv[2])!="--interpret";
         vm.setCores(cpus);
         vm.boot(img,disk,b);
+        if(shortRuns){
+            // Keep all eight checksums and the normal boot path. Time a
+            // bounded subset with small run budgets, as on an input batch.
+            vm.run(1000000);
+            for(unsigned width:{256u,1024u,4096u,16384u}){
+                auto base=vm.steps;
+                auto stamp=std::chrono::steady_clock::now();
+                while(!vm.halted && !vm.stopped && vm.steps-base<6000000)
+                    vm.run(width*cpus);
+                auto dt=std::chrono::duration<double>(std::chrono::steady_clock::now()-stamp).count();
+                if(vm.halted || vm.stopped || vm.online()!=cpus || dt<=0)return 4;
+                std::cout<<cpus<<" vCPU slice="<<width<<" MIPS="<<(vm.steps-base)/dt/1e6<<std::endl;
+            }
+        }
         auto start=std::chrono::steady_clock::now();
         while(!(vm.stopped || vm.halted) && vm.steps<260000000)vm.run(250000);
         auto time=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
@@ -44,6 +59,10 @@ int main(int argc,char** argv) {
             }
         }
         auto stats=vm.translationStats();
+        if(shortRuns){
+            std::cout<<cpus<<" vCPU, 8 checksums OK"<<std::endl;
+            continue;
+        }
         std::cout<<cpus<<" vCPU, "<<vm.steps<<" instructions ("<<stats.instructions<<" translated, "
                  <<stats.compiled<<" blocks, "<<stats.misses<<" partial), "<<time<<" s, "
                  <<vm.steps/time/1e6<<" MIPS, 8 checksums OK"<<std::endl;

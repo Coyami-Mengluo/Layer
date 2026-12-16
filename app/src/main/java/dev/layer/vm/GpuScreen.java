@@ -2,6 +2,7 @@ package dev.layer.vm;
 
 import android.content.Context;
 import android.opengl.GLSurfaceView;
+import android.os.SystemClock;
 import android.util.Log;
 import static android.opengl.GLES20.*;
 import java.nio.ByteBuffer;
@@ -28,6 +29,7 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
     private volatile FrameStream stream;
     private FrameStream bound;
     private volatile boolean direct;
+    private final Pacer.Frames submitted=new Pacer.Frames(), drawn=new Pacer.Frames();
     private boolean refreshAfterLoss;
     private static final String VERTEX =
         "attribute vec2 p;uniform vec4 box;varying vec2 uv;"+
@@ -52,9 +54,11 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
     boolean available(){return !failed;}
     String device(){return renderer;}
     boolean direct(){return direct;}
-    int fps(){
-        FrameStream current=stream;
-        return direct && current!=null ? current.fps():0;
+    int submitted(long now){return submitted.count(now);}
+    int drawn(long now){return drawn.count(now);}
+    void resetRates(){
+        submitted.reset();
+        drawn.reset();
     }
     private void releaseStream() {
         if(stream!=null) {
@@ -62,6 +66,7 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
             stream=null;
         }
         direct=false;
+        resetRates();
         refreshAfterLoss=true;
     }
     @Override protected void onDetachedFromWindow() {
@@ -105,11 +110,17 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
                     if(status==0)return 0;
                     int kind=status&3;
                     if(status>0 && (kind==FrameStream.FRAME || kind==FrameStream.POINTER_ONLY)){
-                        bound.queued|=kind==FrameStream.FRAME;
+                        if(kind==FrameStream.FRAME){
+                            bound.queued=true;
+                            submitted.record(SystemClock.uptimeMillis());
+                        }
                         bound.cursorDirty|=(status&FrameStream.NEW_SHAPE)!=0;
                         direct=true;
                         requestRender();
-                        return height;
+                        // The pointer is a separate overlay. Reporting a full
+                        // video update here would block desktop damage for
+                        // another frame period even after a long idle.
+                        return kind==FrameStream.FRAME ? height : 0;
                     }
                     if(status<0){
                         Log.w("LayerDisplay","GPU stream lost, restoring staged frames");
@@ -118,6 +129,7 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
                         refresh=true;
                     }
                     refresh|=direct;
+                    if(direct)resetRates();
                     direct=false;
                 }
             }
@@ -221,7 +233,10 @@ final class GpuScreen extends GLSurfaceView implements GLSurfaceView.Renderer {
             try{
                 if(direct && stream!=null){
                     try {
+                        boolean fresh=stream.queued;
                         synchronized(layout){stream.draw(x,y,w,h,quad);}
+                        // Exclude cursor-only moves and local viewport redraws.
+                        if(fresh)drawn.record(SystemClock.uptimeMillis());
                     } catch(RuntimeException error){
                         Log.w("LayerDisplay","Returning to staged display",error);
                         releaseStream();

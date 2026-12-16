@@ -183,7 +183,7 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
             throw Error(v.error);
         int status = v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;
         // Sample after the vCPUs have stopped. No extra JNI call per slice.
-        return status | (v.graphics3D && v.display.dirty() ? 4 : 0);
+        return status | (v.graphics3D && v.display.dirty() && !v.gpu().cursorOnly() ? 4 : 0);
     } catch (const std::exception& x) {
         fail(e, x.what());
         return 2;

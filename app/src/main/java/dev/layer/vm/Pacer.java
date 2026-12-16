@@ -138,6 +138,37 @@ final class Pacer {
         }
     }
 
+    // One writer per window (VM or GL thread). Keep the actual timestamps:
+    // a burst followed by silence must age out even without a new frame.
+    // The graphics poll is capped at 60 Hz, with room for forced refreshes.
+    static final class Frames {
+        private final long[] times = new long[128];
+        private int next, size;
+
+        synchronized void record(long ms) {
+            times[next] = ms;
+            next = (next + 1) % times.length;
+            if (size < times.length)
+                ++size;
+        }
+
+        synchronized int count(long now) {
+            int total = 0;
+            for (int i = 1; i <= size; ++i) {
+                long age = now - times[(next + times.length - i) % times.length];
+                if (age >= 1000)
+                    break;
+                if (age >= 0)
+                    ++total;
+            }
+            return total;
+        }
+
+        synchronized void reset() {
+            next = size = 0;
+        }
+    }
+
     /** The counter can start at a saved instruction number on resume. */
     static final class Meter {
         private long last = -1, steps;

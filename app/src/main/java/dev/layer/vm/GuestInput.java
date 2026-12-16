@@ -51,10 +51,10 @@ final class GuestInput {
         int next = (first + count) % events.length;
         // Keep the original contact and the latest position. An intervening
         // release, key or relative delta must retain its place in the stream.
-        if (count >= 2 && absoluteDown(event)) {
+        if (count >= 1 && absoluteDown(event)) {
             int last = (next + events.length - 1) % events.length;
             int before = (next + events.length - 2) % events.length;
-            if (absoluteDown(events[last]) && absoluteDown(events[before])) {
+            if (absoluteDown(events[last]) && (count == 1 ? delivered : absoluteDown(events[before]))) {
                 events[last] = event;
                 return true;
             }
@@ -94,6 +94,14 @@ final class GuestInput {
             if (value < 0) {
                 boolean down = absoluteDown(value);
                 if (down) {
+                    // Deliver the origin and the first drag position immediately.
+                    // During a drag the host can outrun the virtual touchscreen.
+                    // Keep one replaceable position while Linux is recycling the
+                    // previous report. Never defer a release or a queued key.
+                    if (delivered && !tap && count == 1 && pressIndex >= 0 && index >= 0
+                            && ticks >= pressTicks && ms >= pressMs && ms - pressMs < 16
+                            && ((index - pressIndex) & 0xffff) < 4)
+                        return EMPTY;
                     tap = ticks >= 0 && !delivered;
                     pressIndex = index;
                     lastTicks = pressTicks = ticks;
