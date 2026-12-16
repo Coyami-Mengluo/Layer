@@ -17,7 +17,8 @@ final class Core {
             throws IOException;
     static native byte[] restore(long handle, String path, byte[] identity) throws IOException;
     static native boolean profiling();
-    static native int run(long handle, int budget, int idleScale, int boost, boolean turns, int moveMs)
+    static native int run(long handle, int budget, int idleScale, int boost, boolean turns,
+                          int moveMs, boolean fastTurns)
             throws IOException;
     static native long idleTicks(long handle);
     static native void key(long handle, int scan, int ascii, boolean down) throws IOException;

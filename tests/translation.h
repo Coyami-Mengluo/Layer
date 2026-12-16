@@ -328,6 +328,8 @@ struct TranslationTest {
                     sse(0x66,bits==16?0x71:bits==32?0x72:0x73,form,a);
                     unsigned amounts[]={0,1,bits-1,bits,bits+1,255,unsigned(random())%bits};
                     put(amounts[(trial/8)%std::size(amounts)]);
+                }else if(trial<7900){
+                    sse(trial&2?0x66:0,0x14+(trial&1),a,src,mem,16);
                 }else if(trial<9300){
                     constexpr u8 pref[]={0xf2,0xf2,0xf3,0xf3,0xf3,0x66,0x66,0x66};
                     constexpr u8 ops[]={0x10,0x11,0x10,0x11,0x7e,0xd6,0x6e,0x7e};
@@ -1047,6 +1049,111 @@ struct TranslationTest {
         check(cpu.accelerate(512)==2 && cpu.ip==guest+48,"bus request ignored");
         cpu.gate=nullptr;
     }
+    void protectedTurns(){
+        auto m=std::make_unique<Machine>(4);
+        m->translateBlocks=m->desktopTurns=true;
+        m->longCpu=std::make_unique<LongCpu>(*m,guest,0);
+        CpuCluster cluster(*m,2);
+        auto& a=*cluster.cores[0];
+        auto& b=*cluster.cores[1];
+        auto* ram=m->ram.data();
+        constexpr u32 dest=guest+4096,alias=dest+0x200000;
+        constexpr u32 pte=0x9000+8*(guest>>12);
+        const u8 first[]={0x48,0xff,0xc0,0xe9,0xf8,0x0f,0,0};
+        const u8 second[]={0x48,0xff,0xc0,0x90,0x90,0xe9,0xf6,0xef,0xff,0xff};
+        std::memcpy(ram+guest,first,sizeof(first));
+        std::memcpy(ram+dest,second,sizeof(second));
+        put64(ram+0x3000,0x9003);put64(ram+0x3008,0x83);
+        put64(ram+pte,(guest&~4095u)|3);
+        put64(ram+pte+8,(dest&~4095u)|3);
+        a.efer|=0x800;
+        a.enableTranslation();
+        check(b.ramPage(alias,true)==ram+dest,"turns alias");
+        for(unsigned i=0;i<400;++i){
+            a.ip=(i&1)?dest:guest;
+            (void)a.translate(a.ip,false,false,true);
+            check(a.selectCodePage(),"turn execute mapping");
+            a.blocks->execute(a,24);
+        }
+        m->turnCacheActive=true;++m->codeWindow;
+        auto run=[&](unsigned budget=1026){
+            a.ip=guest;a.entering=true;a.q[AX]=0;
+            return a.accelerate(budget);
+        };
+        check(run()>=1002 && a.pendingCount>=2,"missing turn hints");
+        cluster.publishCodePages();
+        auto old=a.translationStats();
+        auto used=run();
+        check(used>=1002 && used<=1026 && a.q[AX]==2*(used/6)+(used%6!=0),
+              "turn charge or register mismatch");
+#if defined(__aarch64__)
+        check(a.translationStats().nativeLinks-old.nativeLinks>=330,"no cross-page BR");
+#ifdef LAYER_PROFILE
+        check(a.translationStats().crossRuns && a.translationStats().turnHits,
+              "no cross-page endpoints or reuses");
+#endif
+#else
+        (void)old;
+#endif
+        check(run(2)==2 && a.ip==dest && a.q[AX]==1,"turns over budget");
+        // An execute permission check must survive an unchanged physical
+        // mapping and byte-for-byte identical source.
+        put64(ram+pte+8,le64(ram+pte+8)|(1ULL<<63));
+        a.reset();(void)a.translate(guest,false,false,true);
+        check(run()==2 && a.ip==dest,"NX target bypassed");
+        bool nx=false;
+        try{a.cached();}catch(Fault f){nx=f.number==14 && (f.code&17)==17;}
+        check(nx,"execute miss did not deliver NX");
+        put64(ram+pte+8,le64(ram+pte+8)&~(1ULL<<63));
+        a.reset();(void)a.translate(guest,false,false,true);
+        (void)a.translate(dest,false,false,true);
+        check(run()>=1002,"rebind after CR3");
+        // Evict the execute slot with a colliding, still-mapped data page.
+        for(u32 i=0;i<4096;++i){
+            const u64 tag=u64(i)<<3;
+            if(&a.pageSlot(tag)!=&a.pageSlot((u64(dest>>12)<<3)|1))continue;
+            if(i>=512)put64(ram+0x3000+(i>>9)*8,0x83);
+            else put64(ram+0x9000+i*8,3);
+            (void)a.translate(u64(i)<<12,false);
+            break;
+        }
+        check(run()==2 && a.ip==dest,"evicted execute slot reused");
+        (void)a.translate(dest,false,false,true);
+        check(run()>=1002,"rebind after eviction");
+        b.store(alias+9,1,0);
+        check(!(cluster.codePages[dest>>12]&1) && run()==2 && a.ip==dest,
+              "turn alias suffix write");
+        b.store(alias+9,1,0xff);
+        a.pendingCode[0]=dest>>12;a.pendingCount=1;cluster.publishCodePages();
+        for(unsigned i=0;i<350;++i)run();
+        check(run()>=1002,"reprotect");
+        // Simulate a device DMA while both workers are parked.
+        m->linuxBoot=true;
+        m->output(0x80,0,1);
+        ram[dest+9]=0;
+        check(run()==2 && a.ip==dest,"device edited protected suffix");
+        m->turnCacheActive=false;
+    }
+    void desktopOps(){
+        auto m=std::make_unique<Machine>(4);
+        LongCpu c{*m,guest,0};
+        auto* p=m->ram.data()+guest;
+        (void)c.translate(guest,false,false,true);
+        check(c.selectCodePage(),"desktop op page");
+        const u8 code[]={0x66,0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0,0x99,0xf7,0xf9};
+        std::memcpy(p,code,sizeof(code));
+        c.q[AX]=u32(-103);c.q[CX]=7;
+        check(c.cached() && c.ip==guest+11 && c.cached() && c.q[DX]==0xffffffff &&
+              c.cached() && c.q[AX]==u32(-14) && c.q[DX]==u32(-5),"padding or CDQ / IDIV");
+        for(int i:{0,1,2}){
+            c.ip=guest+12;c.q[DX]=i==2?0x80000000:0xffffffff;
+            c.q[AX]=i==2?0:0x80000000;c.q[CX]=i?0xffffffff:0;
+            auto lo=c.q[AX],hi=c.q[DX];
+            bool fault=false;
+            try{c.cached();}catch(Fault f){fault=f.number==0;}
+            check(fault && c.q[AX]==lo && c.q[DX]==hi,"imprecise cached IDIV");
+        }
+    }
     void concurrentChain(){
         Translator::Plan loop;
         loop.shared=true;
@@ -1267,7 +1374,7 @@ struct TranslationTest {
         loop();
         forwardJumps();
         arenaPages();
-        shortNearTrace();pageChain();concurrentChain();linkedGuard();
+        shortNearTrace();pageChain();concurrentChain();protectedTurns();desktopOps();linkedGuard();
         sourceValidation(false);sourceValidation(true);
         m2->translateBlocks=true;
         native.enableTranslation();

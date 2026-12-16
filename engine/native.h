@@ -41,11 +41,14 @@ constexpr unsigned fastPages=4096;
 struct TranslationStats {
     u64 instructions=0,entries=0,compiled=0,misses=0;
     u64 linked=0,nativeLinks=0;
+#ifdef LAYER_PROFILE
+    u64 turnProbes=0,turnHits=0,crossRuns=0;
+#endif
     bool unavailable=false;
 };
 
-// Host-only, scoped to one uninterrupted, write-protected fetch page. No pointer
-// survives a code publication, a page change or a return to the interpreter.
+// Host-only. Local edges last one uninterrupted page visit. Rotating vCPUs
+// may also link protected pages within a single validated execute domain.
 struct NativeEdge {
     struct Exit {NativeEdge* last;u64 balance;};
     u64 ip;
@@ -75,6 +78,7 @@ class CodeArena {
     ~CodeArena();
     u64 publish(const u8* bytes,unsigned length);
     bool expired(u64 at) const {return at<oldest;}
+    u64 retirement() const {return oldest;}
     bool ready(u64 at) const {return at<closed && !expired(at);}
     const u8* entry(u64 at) const {return memory+index(at);}
     bool seal();
@@ -88,23 +92,43 @@ class BlockCache {
     struct Entry {
         static constexpr u8 vectorBit=128,sharedBit=64,edgeBit=32,conditionMask=31;
         static constexpr u8 direct=254,slow=255;
-        u64 code=0;
-        u64 key=0;
-        i32 jump=0;
-        u8 length=0,count=0,condition=0,heat=0;
+        u64 code,key;
+        i32 jump;
+        u8 length,count,condition,heat;
     };
     static constexpr unsigned slots=65536;
     std::array<Entry,slots> blocks{};
     CodeArena arena;
-    // Only valid within one protected, uninterrupted code page. Valid bits
-    // are reset before publishing or changing pages; no persistent RAM tags
-    // or host branch destinations are ever exposed to the guest.
+    // The content table is replaceable even on a lookup miss. Links own
+    // their immutable descriptor, never a pointer into a replaceable set.
+    struct Link : NativeEdge {Entry entry;};
+    struct TurnCache {
+        struct Slot : Link {
+            u64 window,domain;
+            u32 physical,generation;
+        };
+        static constexpr unsigned capacity=8192;
+        std::array<Slot,capacity> map{};
+        NativeEdge::Exit outcome;
+        u64 window=0,domain=1;
+        unsigned mode=~0u;
+        // On a domain change no old edge is reachable. Revalidating a
+        // source ALWAYS clears next before it becomes a possible root.
+        void unlink(){++domain;}
+        void select(u64 stamp,unsigned context){
+            if(stamp!=window || mode!=context){
+                window=stamp;mode=context;unlink();
+            }
+        }
+    };
+    std::unique_ptr<TurnCache> turns;
     struct Chain {
-        struct Link : NativeEdge {const Entry* entry;};
         std::array<Link,64> links;
         u64 valid=0;
         Link* prior=nullptr;
         NativeEdge::Exit outcome;
+        TurnCache* hot=nullptr;
+        u32 physical=0,generation=0;
         void clear(){valid=0;prior=nullptr;}
     };
     const Entry* lookup(LongCpu&,unsigned budget,Chain*);

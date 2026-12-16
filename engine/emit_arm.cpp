@@ -216,7 +216,7 @@ struct A64 {
         emit(0xd65f03c0); // RET
     }
     // The edge record is private to this CPU and can only name an entry
-    // validated during this uninterrupted page visit. A direct-mapped slot
+    // validated in this execute domain. A direct-mapped slot
     // may have been repurposed: check both full IP and eligibility again.
     void tail(const Translator::Plan& p){
         static_assert(offsetof(NativeEdge,ip)==0 && offsetof(NativeEdge,target)==8);

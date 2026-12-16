@@ -117,6 +117,7 @@ void CpuCluster::send(unsigned from,u32 icr) {
 // other cores are at a dispatch boundary. Do not assume Linux trampoline offsets.
 void CpuCluster::start(unsigned id) {
     auto& m=vm;
+    ++m.codeWindow;
     selected=id;
     secondary[id-1].reset(new LongCpu(m,id,this,cores[0]->userTickMask));
     LongCpu& c=*(cores[id]=secondary[id-1].get());
@@ -206,6 +207,13 @@ void CpuCluster::run(unsigned budget) {
         const bool pace=vm.desktopBoost && vm.cooperative && vm.graphics3D &&
             cores[0]->userTickMask==LongCpu::liveTickMask;
         const bool turns=vm.desktopTurns && vm.translateBlocks && count==2;
+#if defined(__aarch64__)
+        vm.turnCacheActive=turns && vm.fastTurns;
+        if(vm.turnCacheActive){
+            ++vm.codeWindow;
+            publishCodePages();
+        }
+#endif
         using Clock=std::chrono::steady_clock;
         while (budget && !vm.stopped) {
             vm.clocks();
@@ -336,5 +344,6 @@ void CpuCluster::run(unsigned budget) {
     }catch(const std::exception& e) {
         vm.error=e.what();vm.stopped=true;
     }
+    vm.turnCacheActive=false;
 }
 } // namespace layer

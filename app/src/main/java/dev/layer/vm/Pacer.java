@@ -10,7 +10,8 @@ final class Pacer {
         DIRECT("跟手", 4, 55, false),
         BOOST("加速", 8, 55, false),
         TURNS("交替", 8, 55, true),
-        SERIAL("轮转", 0, 108, true);
+        SERIAL("轮转", 0, 108, true),
+        CONTROL("对照", 0, 108, true);
 
         static final Desktop DEFAULT = DIRECT;
         final String label;

@@ -45,7 +45,11 @@ bool LongCpu::Cached::packed(u8 mandatory,u8 op,bool direct,bool wide,const u8*&
         value=*p++;
         return true;
     }
-    if((!mandatory || mandatory==0x66) && op>=0x54 && op<=0x57){
+    if((!mandatory || mandatory==0x66) && (op==0x14 || op==0x15)){
+        // UNPCKL/HPS and UNPCKL/HPD are exact bit interleaves, including
+        // NaNs. Reuse the dword/qword ZIP paths in both native backends.
+        op=mandatory?(op==0x14?0x6c:0x6d):(op==0x14?0x62:0x6a);
+    }else if((!mandatory || mandatory==0x66) && op>=0x54 && op<=0x57){
         constexpr u8 logic[]={0xdb,0xdf,0xeb,0xef};
         op=logic[op-0x54];
     }else if((!mandatory || mandatory==0x66) &&
@@ -86,6 +90,18 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32, bool native) 
         kind = Nop;
         length = 4;
         return;
+    }
+    // GNU alignment padding. Restrict the extra prefixes to the canonical
+    // eight-byte NOP and the 12 bytes tracked by the decoded cache.
+    if(!compat && (op==0x66 || op==0x2e)){
+        unsigned n=0;
+        while(n<4 && ptr[n]==0x66)++n;
+        if(n<4 && ptr[n]==0x2e)++n;
+        if(le32(ptr+n)==0x00841f0f){
+            kind=Nop;length=u8(n+8);
+            if(length>8)suffix=le32(ptr+8);
+            return;
+        }
     }
     if(!compat && (op==0x64 || op==0x65 || op==0x3e)){
         if(op!=0x3e)segment=op;
@@ -150,6 +166,9 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32, bool native) 
         kind = Return;
     } else if (op == 0x90 && !k) {
         kind = Nop;
+    } else if (op==0x99 && !mandatory){
+        kind=SignPair;
+        width=pref.size();
     } else if (op==0x98 && !mandatory){
         kind=Extend;
         a=b=AX;
@@ -286,6 +305,9 @@ void LongCpu::Cached::parse(const u8* ptr, u64 raw, bool compat32, bool native) 
             value = op == 0x81 ? immediate() : i8(*p++);
         } else if (op == 0x84 || op == 0x85) {
             kind = mod == 3 ? Test : TestMem;
+        } else if (op==0xf7 && fn>=6 && !mandatory){
+            kind=Divide;
+            big=mod==3;
         } else if ((op==0xf6 || op==0xf7) && mod==3 && (fn==2 || fn==3)){
             kind=fn==2?Invert:Negate;
             a=b;

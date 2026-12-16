@@ -328,6 +328,8 @@ class LongCpu : private Registers {
             XmmFloat,
             XmmLowLoad,
             XmmLowStore,
+            SignPair,
+            Divide,
             Nop
         };
 

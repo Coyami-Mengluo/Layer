@@ -92,6 +92,10 @@ class Machine {
     unsigned requestedCores = 1;
     std::unique_ptr<Arm64> arm;
     Memory storage;
+    // A proof never spans a host run boundary. Device writes and SIPI can
+    // also touch RAM without going through the long-mode store helpers.
+    u64 codeWindow=0;
+    bool turnCacheActive=false;
 
   public:
     static constexpr int Columns = 80, Rows = 25;
@@ -120,6 +124,7 @@ class Machine {
     // A foreground input hint, never checkpointed or used during boot.
     unsigned desktopBoost = 0;
     bool desktopTurns = false;
+    bool fastTurns = true;
     u64 idleTicks = 0;
     // A scale factor only extends the idle time skipped before yielding
     // to the host. The timer still interrupts at each programmed tick.

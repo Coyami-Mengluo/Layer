@@ -31,6 +31,7 @@ void LongCpu::reset() {
     LAYER_SCOPE(meter,Flush);
     LAYER_COUNT(meter,flushes++);
     codeTag = ~0ULL;
+    if(blocks && blocks->turns)blocks->turns->unlink();
     entering=true;
     invalidateFast();
     // A CR3 write can happen on every syscall. Invalidate in O(1), including
@@ -164,6 +165,12 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
     auto& t = pageSlot(tag);
     if (t.tag != tag || t.epoch != epoch) {
         u32 phys = walk(addr, write, user, exec);
+        if(bus.turnCacheActive && t.epoch==epoch && (t.tag&1)){
+            // Eviction of an execute translation also ends any proof that
+            // used it, even if the colliding access was a data load.
+            codeTag=~0ULL;
+            if(blocks && blocks->turns)blocks->turns->unlink();
+        }
         t = {tag, phys & ~4095u, epoch};
     }
     return t.base | (addr & 4095);
@@ -191,6 +198,7 @@ void LongCpu::beforeWrite(u32 physical){
     auto& generation=group->codePages[physical>>12];
     if(generation&1){
         serialize();
+        if(bus.turnCacheActive)++bus.codeWindow;
         generation+=generation&1;
     }
 }
@@ -406,7 +414,17 @@ void LongCpu::divide(u64 b, int n, bool sign) {
         throw Fault{0};
     u128 a = n == 1 ? reg(AX, 2) : ((u128(reg(DX, n)) << (8 * n)) | reg(AX, n));
     u64 quotient, rem;
-    if (sign) {
+    if (n==4 && sign) {
+        const i64 num=i64(u64(a)),den=i32(b);
+        if(num==INT64_MIN && den==-1)throw Fault{0};
+        const i64 v=num/den;
+        if(v<INT32_MIN || v>INT32_MAX)throw Fault{0};
+        quotient=u64(v);rem=u64(num%den);
+    } else if(n==4){
+        const u64 v=u64(a)/b;
+        if(v>UINT32_MAX)throw Fault{0};
+        quotient=v;rem=u64(a)%b;
+    } else if (sign) {
         i128 num = n == 8 ? i128(a) : sx(u64(a), n * 2);
         i128 den = sx(b, n);
         if (a == (u128(1) << 127) && den == -1)
@@ -550,8 +568,16 @@ void LongCpu::farCode(u16 selector) {
 bool LongCpu::cached() {
     LAYER_SCOPE(meter,Cached);
     const unsigned offset = ip & 4095;
-    if (codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
-        return false;
+    if (offset > 4096 - 15)return false;
+    const u64 tag=(ip & ~4095ULL) | (cs & 3);
+    if(codeTag!=tag){
+        if(!bus.turnCacheActive || gate || !(cr0&0x80000000))return false;
+        // We are inside the precise instruction fault boundary. Fetch only
+        // its first page, with execute permissions, never a speculative IP.
+        const u32 pa=translate(ip,false,false,true)&~4095u;
+        if(pa>bus.ram.size()-4096)return false;
+        codeTag=tag;code=bus.ram.data()+pa;
+    }
     const u8* p = code + offset;
     const u64 raw = gate ? sharedRead(p,8) : le64(p);
     auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
@@ -772,6 +798,13 @@ bool LongCpu::cached() {
             putreg(a, 4, bits);
             break;
         }
+        case Cached::SignPair:
+            putreg(DX,n,(q[AX]&high(n))?~0ULL:0);
+            break;
+        case Cached::Divide:
+            divide(t.big?reg(b,n):mem(addr(),n),n,t.fn==7);
+            entering=true;
+            break;
         case Cached::Nop:
             break;
         case Cached::XmmPacked:case Cached::XmmShift:

@@ -290,7 +290,9 @@ bool Translator::Plan::decode(unsigned available){
     u64 blob;
     {
         LAYER_SCOPE(c.meter,Arena);
+        const auto before=owner.arena.retirement();
         blob=owner.arena.publish(out.bytes.data(),out.used);
+        if(owner.turns && owner.arena.retirement()!=before)owner.turns->unlink();
     }
     if(blob==UINT64_MAX){
         owner.stats.unavailable=true;
@@ -357,7 +359,7 @@ bool Translator::Plan::decode(unsigned available){
                 LAYER_COUNT(c.meter,rejects+=(e.condition&1));
                 return 0;
             }
-            if(++e.heat<96){LAYER_COUNT(c.meter,cold++);return 0;}
+            if(++e.heat<(chain && chain->hot?32:96)){LAYER_COUNT(c.meter,cold++);return 0;}
             if(chain)chain->clear(); // publishing can retire an arena page
             if(!Translator::compile(c,*this,e)){
                 LAYER_COUNT(c.meter,refused++);
@@ -395,33 +397,69 @@ bool Translator::Plan::decode(unsigned available){
     const unsigned offset=c.ip&4095;
     // Fold the complete page offset onto one 64-bit validity mask.
     const unsigned pos=(offset^(offset>>6))&63;
-    if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
-        found=chain->links[pos].entry;
+    auto* hot=chain?chain->hot:nullptr;
+    Link* link=nullptr;
+    bool bind=false;
+    if(hot){
+        // This page already passed selectCodePage(). A CR3 change kills
+        // branches, but the identical protected physical source may still
+        // supply a descriptor after a fresh execute-permission check.
+        auto& slot=hot->map[(c.ip^(c.ip>>13)^(c.ip>>27))&(TurnCache::capacity-1)];
+        link=&slot;
+#ifdef LAYER_PROFILE
+        ++stats.turnProbes;
+#endif
+        if(slot.ip==c.ip && slot.window==hot->window && slot.physical==chain->physical &&
+           slot.generation==chain->generation &&
+           (slot.entry.heat==Entry::direct || arena.ready(slot.entry.code))){
+            found=&slot.entry;
+            if(found->count>budget || ((found->condition&Entry::vectorBit) && (c.cr0&8)))return 0;
+            bind=slot.domain!=hot->domain;
+            ++stats.linked;
+#ifdef LAYER_PROFILE
+            ++stats.turnHits;
+#endif
+        }else{
+            found=lookup(c,budget,chain);
+            if(!found)return 0;
+            slot.entry=*found;
+            slot.window=hot->window;
+            slot.physical=chain->physical;
+            slot.generation=chain->generation;
+            bind=true;
+        }
+        slot.domain=hot->domain;
+    }else if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
+        link=&chain->links[pos];
+        found=&link->entry;
         if(found->count>budget)return 0;
         ++stats.linked;
     }else{
         found=lookup(c,budget,chain);
         if(!found)return 0;
         if(chain){
-            auto& link=chain->links[pos];
-            link.ip=c.ip;
-            link.entry=found;
-            link.next=nullptr;
-            if(found->condition&Entry::edgeBit){
-                link.target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
-                link.charge=u64(found->count)-(1ULL<<32);
-                link.outcome=&chain->outcome;
-                link.gate=c.gate;
-            }else link.target=nullptr;
+            link=&chain->links[pos];
+            link->entry=*found;
             chain->valid|=1ULL<<pos;
+            bind=true;
         }
     }
-    Chain::Link* edge=nullptr;
+    Link* edge=nullptr;
     if(chain){
+        if(bind){
+            link->ip=c.ip;
+            link->next=nullptr;
+            if(found->condition&Entry::edgeBit){
+                link->target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
+                link->charge=u64(found->count)-(1ULL<<32);
+                link->outcome=hot?&hot->outcome:&chain->outcome;
+                link->gate=c.gate;
+            }else link->target=nullptr;
+        }
         if(found->condition&Entry::edgeBit){
-            edge=&chain->links[pos];
+            edge=link;
             if(chain->prior)chain->prior->next=edge;
-            chain->outcome.last=nullptr;
+            edge->outcome->last=nullptr;
         }
         chain->prior=nullptr;
     }
@@ -446,11 +484,14 @@ bool Translator::Plan::decode(unsigned available){
             LAYER_SCOPE(c.meter,Native);
             result=enter(address,&c,c.fast.data(),token,budget-total-found->count,edge);
         }
-        if(edge && chain->outcome.last){
-            const auto balance=chain->outcome.balance;
+        if(edge && edge->outcome->last){
+            const auto balance=edge->outcome->balance;
             const unsigned hops=unsigned(balance>>32);
-            edge=static_cast<Chain::Link*>(chain->outcome.last);
-            found=edge->entry;
+            edge=static_cast<Link*>(edge->outcome->last);
+            found=&edge->entry;
+#ifdef LAYER_PROFILE
+            if(hops && ((edge->ip^start)>>12))++stats.crossRuns;
+#endif
             total=budget-u32(balance)-found->count;
             stats.entries+=hops;
             stats.instructions+=total;
@@ -542,30 +583,37 @@ unsigned LongCpu::accelerate(unsigned budget){
         (flags&TF) || repeats)return 0;
     if(!selectCodePage()){LAYER_COUNT(meter,fetchMiss++);return 0;}
     unsigned total=0;
-    // Nothing inside a native block can modify the executing physical page,
-    // change CPL/control state or access a device without first side-exiting.
-    // Cache only within that proof: even a temporary jump to a second page
-    // could write the first, so forget the entire chain on every page change.
+    // Local chains cannot revisit another page, which could have been
+    // written through an alias. In rotating mode protected physical pages
+    // have no writable fast entry anywhere; link only those to one another.
     BlockCache::Chain chain;
     const u64 token=stamp|unsigned(bool(cs&3));
     auto* const cache=blocks.get();
     auto* const activeGate=gate;
-    // Even with a protected physical page, every new visit still validates
-    // the whole source. DMA can run only outside dispatch or under reserve,
-    // both of which end every visit before any device can touch guest RAM.
+    const bool rotating=bus.turnCacheActive && !activeGate && group;
+    if(rotating){
+        if(!cache->turns)cache->turns.reset(new(std::nothrow)BlockCache::TurnCache);
+        if(cache->turns)cache->turns->select(bus.codeWindow,(cs&3)|(cr0&8));
+    }
     u32 physical=0;
     auto pageLinks=[&]() -> BlockCache::Chain* {
-        if(!activeGate)return &chain;
+        if(!activeGate && !rotating)return &chain;
         if(!group)return nullptr;
         physical=u32((code-bus.ram.data())>>12);
-        return group->codePages[physical]&1 ? &chain : nullptr;
+        const u32 generation=group->codePages[physical];
+        if(rotating){
+            chain.physical=physical;chain.generation=generation;
+            chain.hot=(generation&1)?cache->turns.get():nullptr;
+            return &chain;
+        }
+        return generation&1 ? &chain : nullptr;
     };
     auto* links=pageLinks();
     u64 page=ip>>12;
     for(;;){
         unsigned n=cache->execute(*this,budget,links,token);
         if(!n){entering=false;break;}
-        if(!links && group && pendingCount<pendingCode.size() &&
+        if((!links || (rotating && !chain.hot)) && group && pendingCount<pendingCode.size() &&
            (!pendingCount || pendingCode[pendingCount-1]!=physical))
             pendingCode[pendingCount++]=physical;
         total+=n;
@@ -576,9 +624,10 @@ unsigned LongCpu::accelerate(unsigned budget){
         // run. Only a page transition requires another execute TLB probe.
         if((ip>>12)!=page){
             LAYER_COUNT(meter,pages++);
-            chain.clear();
+            bool wasHot=chain.hot!=nullptr;
             if(!selectCodePage()){LAYER_COUNT(meter,fetchMiss++);break;}
             links=pageLinks();
+            if(!wasHot || !chain.hot)chain.clear();
             page=ip>>12;
         }
     }
@@ -593,6 +642,9 @@ TranslationStats Machine::translationStats() const{
         auto s=cluster->cores[i]->translationStats();
         t.instructions+=s.instructions;t.entries+=s.entries;
         t.linked+=s.linked;t.nativeLinks+=s.nativeLinks;
+#ifdef LAYER_PROFILE
+        t.turnProbes+=s.turnProbes;t.turnHits+=s.turnHits;t.crossRuns+=s.crossRuns;
+#endif
         t.compiled+=s.compiled;t.misses+=s.misses;t.unavailable|=s.unavailable;
     }
     return t;

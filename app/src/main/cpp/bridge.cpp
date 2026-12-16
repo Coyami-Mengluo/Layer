@@ -131,6 +131,8 @@ struct PerformanceLog {
         add("runNs",runNs);add("maxRunNs",worst);
         add("jit",delta(t.instructions,jit.instructions));add("blocks",delta(t.entries,jit.entries));
         add("nativeLinks",delta(t.nativeLinks,jit.nativeLinks));add("compiled",delta(t.compiled,jit.compiled));
+        add("turnProbes",delta(t.turnProbes,jit.turnProbes));add("turnHits",delta(t.turnHits,jit.turnHits));
+        add("crossRuns",delta(t.crossRuns,jit.crossRuns));
         add("parallelBlocks",cpu.parallelBlocks);add("parallelLinks",cpu.parallelLinks);
         add("rounds",d.rounds);add("lanes",d.lanes);add("offered",d.offered);
         add("parallel",d.parallel);add("parallelSteps",d.parallelSteps);add("parallelNs",d.parallelNs);
@@ -164,6 +166,7 @@ struct PerformanceLog {
         add("sameImage",delta(r.sameImage,old.sameImage));
         add("readW",r.readW);add("readH",r.readH);add("sourceW",r.sourceW);add("sourceH",r.sourceH);
         add("boost",v.desktopBoost);add("turns",v.desktopTurns);add("moveMs",moveMs);
+        add("fastTurns",v.fastTurns);
         __android_log_write(ANDROID_LOG_INFO,"LayerPerf",out.str().c_str());
 #ifdef LAYER_CPU_PROFILE
         cpuObserver.flush(end);
@@ -338,13 +341,15 @@ JNIEXPORT jboolean JNICALL Java_dev_layer_vm_Core_profiling(JNIEnv*, jclass) {
 }
 
 JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, jint count, jint speed,
-                                                 jint boost, jboolean turns, [[maybe_unused]] jint moveMs) {
+                                                 jint boost, jboolean turns, [[maybe_unused]] jint moveMs,
+                                                 jboolean fastTurns) {
     try {
         auto& v = handle(key).vm;
         v.idleTicks = 0;
         v.setIdleScale(unsigned(speed));
         v.desktopBoost=boost==4 || boost==8 ? unsigned(boost) : 0;
         v.desktopTurns=turns;
+        v.fastTurns=fastTurns;
         const unsigned budget=unsigned(std::clamp<int>(count, 0, 500000));
 #ifdef LAYER_PROFILE
         const auto start=profile::now();

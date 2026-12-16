@@ -12,6 +12,7 @@ u64 Machine::ioRead(u32 addr, int n) const {
 
 void Machine::ioWrite(u32 addr, int n, u64 value) {
     if (blocks.gpu.mapped(addr)) {
+        ++codeWindow;
         blocks.gpu.store(addr,n,value,ram);
         if (blocks.gpu.irq()>=0) irq(blocks.gpu.irq());
         return;
@@ -21,6 +22,7 @@ void Machine::ioWrite(u32 addr, int n, u64 value) {
         if (!blocks.gpu.scanning()) display.write(addr, n, value);
         return;
     }
+    ++codeWindow;
     tablet.store(addr, n, value, ram);
     if (tablet.irq() >= 0)
         irq(tablet.irq());
@@ -28,6 +30,7 @@ void Machine::ioWrite(u32 addr, int n, u64 value) {
 
 void Machine::contact(int x, int y, bool down) {
     if (directTouch()) {
+        ++codeWindow;
         auto& tablet = blocks.tablet;
         tablet.contact(x, y, down, ram);
         if (!arm && tablet.irq() >= 0)
@@ -205,8 +208,10 @@ u32 Machine::pitCounter() const {
 }
 
 void Machine::clocks() {
-    if(blocks.gpu.busy() && blocks.gpu.poll(ram) && blocks.gpu.irq()>=0)
-        irq(blocks.gpu.irq());
+    if(blocks.gpu.busy()){
+        ++codeWindow;
+        if(blocks.gpu.poll(ram) && blocks.gpu.irq()>=0)irq(blocks.gpu.irq());
+    }
     if (ticks >= nextTick) {
         irq(0);
         if (pitMode == 2 || pitMode == 3)
@@ -357,6 +362,7 @@ u32 Machine::input(u16 port, int n) {
 
 void Machine::output(u16 port, u32 value, int n) {
     int line;
+    if(linuxBoot)++codeWindow;
     if (linuxBoot && blocks.output(port, n, value, line, ram)) {
         if (line >= 0)
             irq(line);

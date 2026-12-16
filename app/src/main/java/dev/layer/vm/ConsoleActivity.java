@@ -605,7 +605,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 if (paceDesktop && activity && draws > 0)
                     inputUntil = start + 160_000_000L;
                 int boost = inputUntil != 0 && start < inputUntil ? policy.boost : 0;
-                int runState = Core.run(handle, budget, guest.idleScale, boost, policy.turns, policy.moveMs);
+                int runState = Core.run(handle, budget, guest.idleScale, boost, policy.turns,
+                        policy.moveMs, policy != Pacer.Desktop.CONTROL);
                 int result = runState & Core.RUN_STATUS;
                 long finished = System.nanoTime();
                 int source = directBoot ? 1 : Core.display(handle);

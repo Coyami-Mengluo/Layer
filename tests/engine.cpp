@@ -145,13 +145,26 @@ struct DecodeTest {
             ref.q[SP] = trial.q[SP] = 0x50000 + (random() & 0x3ff);
             trial.codeTag = 0x10000;
             trial.code = fast.ram.data() + 0x10000;
-            if (!trial.cached()) {
+            // F7 /6 and /7 can raise #DE even with valid memory. Require
+            // identical exceptions, IP, flags, registers and RAM.
+            bool handled=true,fastDivideFault=false;
+            try{handled=trial.cached();}
+            catch(Fault f){
+                if(op!=0xf7 || f.number!=0 || f.code!=-1)throw;
+                fastDivideFault=true;
+            }
+            if (!handled) {
                 if (trial.ip != addr || ref.flags != trial.flags)
                     throw std::runtime_error("fallback changed CPU state");
             } else {
                 ++checked;
-                ref.step();
-                if (trial.ip != ref.ip || ref.flags != trial.flags ||
+                bool refDivideFault=false;
+                try{ref.step();}
+                catch(Fault f){
+                    if(op!=0xf7 || f.number!=0 || f.code!=-1)throw;
+                    refDivideFault=true;
+                }
+                if (refDivideFault!=fastDivideFault || trial.ip != ref.ip || ref.flags != trial.flags ||
                     std::memcmp(ref.q, trial.q, sizeof(ref.q)))
                     throw std::runtime_error("decoder mismatch at round " + std::to_string(round) +
                                              " op " + std::to_string(op));
