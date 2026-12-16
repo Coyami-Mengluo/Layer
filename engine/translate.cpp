@@ -238,6 +238,7 @@ bool Translator::Plan::decode(unsigned available){
 
 // Keep the large decoder and code generator out of a hot cache lookup.
 [[gnu::noinline]] bool Translator::compile(LongCpu& c,BlockCache& owner,BlockCache::Entry& e){
+    LAYER_SCOPE(c.meter,Compile);
     Plan p;
     p.shared=c.gate!=nullptr;
     const u8 mode=p.shared?BlockCache::Entry::sharedBit:0;
@@ -251,7 +252,15 @@ bool Translator::Plan::decode(unsigned available){
         for(;i<available;++i)p.source[i]=u8(LongCpu::sharedRead(src+i,1));
     }
     // Another core could have touched the first word since the lookup.
-    if(le64(p.source.data())!=e.key || !p.decode(available))return false;
+    if(le64(p.source.data())!=e.key)return false;
+    if(!p.decode(available)){
+#ifdef LAYER_CPU_PROFILE
+        // Distinguish an unsupported first opcode from a one-op trace
+        // below the admission threshold. Only used for negative entries.
+        if(!p.count)e.condition|=1;
+#endif
+        return false;
+    }
     if(p.count==1 && p.length<=8){
         // The full instruction fits in the validated key. A relative jump
         // or JMP register needs neither an executable allocation nor an
@@ -278,7 +287,11 @@ bool Translator::Plan::decode(unsigned available){
     return false;
 #endif
     if(!out.good || out.used<=base)return false;
-    auto blob=owner.arena.publish(out.bytes.data(),out.used);
+    u64 blob;
+    {
+        LAYER_SCOPE(c.meter,Arena);
+        blob=owner.arena.publish(out.bytes.data(),out.used);
+    }
     if(blob==UINT64_MAX){
         owner.stats.unavailable=true;
         c.unavailable=true;
@@ -294,6 +307,8 @@ bool Translator::Plan::decode(unsigned available){
 // Keep the same frame across the dispatch loop. Otherwise ARM64 saves
 // and restores two sets of callee-saved registers per short guest block.
 [[gnu::always_inline]] const BlockCache::Entry* BlockCache::lookup(LongCpu& c,unsigned budget,Chain* chain){
+    LAYER_SCOPE(c.meter,Lookup);
+    LAYER_COUNT(c.meter,attempts++);
     // These blocks relocate, including RIP-relative operands. Match code
     // across address spaces but always validate every byte before calling.
     unsigned offset=c.ip&4095;
@@ -321,6 +336,7 @@ bool Translator::Plan::decode(unsigned available){
                 hit=other;
             else if(!hit->code && !other->code && hit->heat>other->heat && other->heat!=Entry::slow)
                 hit=other;
+            LAYER_COUNT(c.meter,cold++);
             *hit={};hit->key=key;hit->condition=mode;hit->heat=1;return 0;
         }
         hit=other;
@@ -330,14 +346,24 @@ bool Translator::Plan::decode(unsigned available){
     // short-lived entries, sometimes in both dispatch modes. Compiling
     // those early displaces hotter code from the fixed-size arena.
     if(e.code && arena.expired(e.code)){
+        LAYER_COUNT(c.meter,expired++);
         e.code=0;
         e.heat=64;
     }
     if(!e.code){
         if(e.heat!=Entry::direct){
-            if(e.heat==Entry::slow || ++e.heat<96)return 0;
+            if(e.heat==Entry::slow){
+                LAYER_COUNT(c.meter,refused++);
+                LAYER_COUNT(c.meter,rejects+=(e.condition&1));
+                return 0;
+            }
+            if(++e.heat<96){LAYER_COUNT(c.meter,cold++);return 0;}
             if(chain)chain->clear(); // publishing can retire an arena page
-            if(!Translator::compile(c,*this,e)){e.heat=Entry::slow;return 0;}
+            if(!Translator::compile(c,*this,e)){
+                LAYER_COUNT(c.meter,refused++);
+                LAYER_COUNT(c.meter,rejects+=(e.condition&1));
+                e.heat=Entry::slow;return 0;
+            }
         }
         if(e.heat==Entry::direct)return budget?&e:nullptr;
     }
@@ -346,15 +372,20 @@ bool Translator::Plan::decode(unsigned available){
     // of the device-not-available exception to the precise interpreter.
     if((e.condition&Entry::vectorBit) && (c.cr0&8))return 0;
     if(!arena.ready(e.code)){
-        if(++e.heat<32)return 0;
+        if(++e.heat<32){LAYER_COUNT(c.meter,cold++);return 0;}
+        LAYER_SCOPE(c.meter,Arena);
+        LAYER_COUNT(c.meter,seals++);
         if(!arena.seal()){c.unavailable=true;stats.unavailable=true;return 0;}
     }
     const auto* address=arena.entry(e.code);
     auto* expected=address-e.length;
-    bool valid=e.length<=8 || (c.gate?orderedSuffix(input,expected,e.length):
-                               privateSuffix(input,expected,e.length));
-    if(!valid){
-        e.code=0;e.heat=1;return 0;
+    if(e.length>8){
+        LAYER_SCOPE(c.meter,Verify);
+        LAYER_COUNT(c.meter,verified++);
+        if(!(c.gate?orderedSuffix(input,expected,e.length):privateSuffix(input,expected,e.length))){
+            LAYER_COUNT(c.meter,changed++);
+            e.code=0;e.heat=1;return 0;
+        }
     }
     return &e;
 }
@@ -395,6 +426,7 @@ bool Translator::Plan::decode(unsigned available){
         chain->prior=nullptr;
     }
     if(found->heat==Entry::direct){
+        LAYER_COUNT(c.meter,direct++);
         const unsigned condition=found->condition&Entry::conditionMask;
         if(condition==18)c.ip=c.q[found->jump];
         else {
@@ -408,7 +440,12 @@ bool Translator::Plan::decode(unsigned available){
     const u64 start=c.ip;
     unsigned total=0;
     do{
-        const u64 result=enter(address,&c,c.fast.data(),token,budget-total-found->count,edge);
+        u64 result;
+        LAYER_COUNT(c.meter,calls++);
+        {
+            LAYER_SCOPE(c.meter,Native);
+            result=enter(address,&c,c.fast.data(),token,budget-total-found->count,edge);
+        }
         if(edge && chain->outcome.last){
             const auto balance=chain->outcome.balance;
             const unsigned hops=unsigned(balance>>32);
@@ -428,7 +465,11 @@ bool Translator::Plan::decode(unsigned available){
         const unsigned retired=done+repeats*e.count;
         stats.entries+=1+repeats;
         stats.instructions+=retired;
-        if(!branch && done!=e.count)++stats.misses;
+        if(!branch && done!=e.count){
+            ++stats.misses;
+            LAYER_COUNT(c.meter,prefix+=done);
+            LAYER_COUNT(c.meter,guards[(result>>28)&7]++);
+        }
         total+=retired;
         // A guard can stop at instruction zero of the next iteration.
         // Registers and flags from completed iterations are still visible.
@@ -496,8 +537,10 @@ bool LongCpu::selectCodePage() {
 }
 
 unsigned LongCpu::accelerate(unsigned budget){
+    LAYER_SCOPE(meter,DispatchLoop);
     if(!entering || budget<2 || unavailable || compat32 || !(cr0&0x80000000) ||
-        (flags&TF) || repeats || !selectCodePage())return 0;
+        (flags&TF) || repeats)return 0;
+    if(!selectCodePage()){LAYER_COUNT(meter,fetchMiss++);return 0;}
     unsigned total=0;
     // Nothing inside a native block can modify the executing physical page,
     // change CPL/control state or access a device without first side-exiting.
@@ -532,8 +575,9 @@ unsigned LongCpu::accelerate(unsigned budget){
         // The CPL, generation and mode are fixed for this uninterrupted
         // run. Only a page transition requires another execute TLB probe.
         if((ip>>12)!=page){
+            LAYER_COUNT(meter,pages++);
             chain.clear();
-            if(!selectCodePage())break;
+            if(!selectCodePage()){LAYER_COUNT(meter,fetchMiss++);break;}
             links=pageLinks();
             page=ip>>12;
         }

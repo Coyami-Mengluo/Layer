@@ -229,6 +229,9 @@ void LongCpu::vector(u8 op, Pref& p) {
         throw Fault{7};
     const bool packed = op == 0x38 || op == 0x3a;
     const u8 sub = packed ? byte() : 0;
+#ifdef LAYER_CPU_PROFILE
+    if(meter && packed)meter->opcode(op==0x38?2:3,p.pp(),sub);
+#endif
     u8 m = byte();
     bool extra = op == 0x3a || hasImmediate(op);
     auto o = decode(m, p, extra);
@@ -264,6 +267,9 @@ void LongCpu::vex(u8 escape,Pref& p){
     const int n=p.size();
     rex=true;
     u8 op=byte();
+#ifdef LAYER_CPU_PROFILE
+    if(meter && map>=1 && map<=3)meter->opcode(4+map,pp,op);
+#endif
     if(map==2 && op==0xf2 && !pp && !wide) { // ANDN
         u8 m=byte();
         auto value=~reg(src,n)&read(decode(m,p),n);

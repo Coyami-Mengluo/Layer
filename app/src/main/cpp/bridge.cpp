@@ -7,6 +7,9 @@
 #include <android/log.h>
 #include <sstream>
 #endif
+#ifdef LAYER_CPU_PROFILE
+#include <thread>
+#endif
 
 using namespace layer;
 
@@ -30,7 +33,70 @@ void fail(JNIEnv* env, const char* msg) {
 #ifdef LAYER_PROFILE
 // One monotonic interval per record. No guest addresses, paths, input
 // contents or pixel data. Read lane counters only between calls to run().
+#ifdef LAYER_CPU_PROFILE
+// A randomized wall-time observer avoids two clocks around each 5-op
+// block. A parked thread, GPU wait or scheduler preemption can contribute
+// to the phase sampled; this is not hardware cycle accounting.
+struct CpuObserver {
+    profile::CpuMeter meter;
+    std::array<std::atomic<u64>,profile::PhaseCount> samples{};
+    std::atomic<bool> stop{false};
+    std::thread observer;
+    ~CpuObserver(){
+        stop.store(true,std::memory_order_relaxed);
+        if(observer.joinable())observer.join();
+    }
+    void begin(Machine& vm){
+        vm.meter=nullptr;
+        if(!vm.desktopTurns)return;
+        if(!observer.joinable())observer=std::thread([this]{
+            u32 s=0x472735d;
+            while(!stop.load(std::memory_order_relaxed)){
+                unsigned stage=meter.phase.load(std::memory_order_relaxed);
+                if(stage!=profile::Idle)samples[stage].fetch_add(1,std::memory_order_relaxed);
+                s^=s<<13;s^=s>>17;s^=s<<5;
+                std::this_thread::sleep_for(std::chrono::microseconds(130+(s&255)));
+            }
+        });
+        vm.meter=&meter;
+    }
+    void flush(u64 end){
+        if(!observer.joinable())return;
+        auto& c=meter.count;
+        std::ostringstream line;
+        line<<"endNs="<<end;
+        const char* names[]={"idle","schedule","dispatch","lookup","verify","native","compile",
+            "arena","cached","step","walk","flush","unwind","irq","io"};
+        static_assert(std::size(names)==profile::PhaseCount);
+        for(unsigned i=1;i<profile::PhaseCount;++i)
+            line<<" s_"<<names[i]<<"="<<samples[i].exchange(0,std::memory_order_relaxed);
+#define FIELD(f) line<<" " #f "="<<c.f
+        FIELD(direct);FIELD(cached);FIELD(slow);FIELD(prefix);FIELD(calls);
+        FIELD(attempts);FIELD(cold);FIELD(refused);FIELD(rejects);FIELD(expired);FIELD(seals);
+        FIELD(verified);FIELD(changed);FIELD(pages);FIELD(fetchMiss);FIELD(walks);FIELD(flushes);
+        FIELD(cr3);FIELD(faults);FIELD(throwNs);FIELD(irq);FIELD(io);FIELD(cacheDecode);
+#undef FIELD
+        for(unsigned i=0;i<8;++i)line<<" exit"<<i<<"="<<c.guards[i];
+        unsigned chunks=0;
+        for(unsigned i=0;i<c.ops.size();){
+            std::ostringstream ops;
+            unsigned used=0;
+            ops<<"endNs="<<end<<" part="<<chunks;
+            for(;i<c.ops.size() && used<120;++i)if(c.ops[i]){
+                ops<<" o"<<i<<"="<<c.ops[i];++used;
+            }
+            if(used){++chunks;__android_log_write(ANDROID_LOG_INFO,"LayerOps",ops.str().c_str());}
+        }
+        line<<" parts="<<chunks;
+        __android_log_write(ANDROID_LOG_INFO,"LayerCPU",line.str().c_str());
+        c={};
+    }
+};
+#endif
 struct PerformanceLog {
+#ifdef LAYER_CPU_PROFILE
+    CpuObserver cpuObserver;
+#endif
     u64 last=0, steps=0, ticks=0, errors=0, requests=0, damage=0;
     u64 calls=0, budget=0, largest=0, atCap=0, runNs=0, worst=0;
     u64 touches=0, idleTicks=0, sleeps=0;
@@ -99,6 +165,9 @@ struct PerformanceLog {
         add("readW",r.readW);add("readH",r.readH);add("sourceW",r.sourceW);add("sourceH",r.sourceH);
         add("boost",v.desktopBoost);add("turns",v.desktopTurns);add("moveMs",moveMs);
         __android_log_write(ANDROID_LOG_INFO,"LayerPerf",out.str().c_str());
+#ifdef LAYER_CPU_PROFILE
+        cpuObserver.flush(end);
+#endif
         last=end;steps=v.steps;ticks=v.ticks;jit=t;gfxStats=g;previous=c;
         errors=gpu.errors();requests=gpu.requests();damage=gpu.frameCount();
         d={};
@@ -280,7 +349,15 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
 #ifdef LAYER_PROFILE
         const auto start=profile::now();
 #endif
+#ifdef LAYER_CPU_PROFILE
+        handle(key).log.cpuObserver.begin(v);
+        {
+            LAYER_SCOPE(v.meter,Schedule);
+            v.run(budget);
+        }
+#else
         v.run(budget);
+#endif
         if (!v.error.empty())
             throw Error(v.error);
         int status = v.stopped ? (v.reboot ? 3 : 2) : v.waiting || v.halted ? 1 : 0;

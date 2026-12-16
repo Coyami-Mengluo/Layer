@@ -108,6 +108,9 @@ class Machine {
     profile::Dispatch dispatchStats;
     profile::Lane collectLanes();
 #endif
+#ifdef LAYER_CPU_PROFILE
+    profile::CpuMeter* meter=nullptr;
+#endif
     VirtGpu& gpu() {return blocks.gpu;}
     const VirtGpu& gpu() const {return blocks.gpu;}
     Pointer pointer;

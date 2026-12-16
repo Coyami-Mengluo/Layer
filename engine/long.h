@@ -45,6 +45,9 @@ class LongCpu : private Registers {
 #ifdef LAYER_PROFILE
     profile::Lane samples;
 #endif
+#ifdef LAYER_CPU_PROFILE
+    profile::CpuMeter* meter=nullptr;
+#endif
     bool reserved = false;
     void reserve();
     void release();
@@ -126,6 +129,9 @@ class LongCpu : private Registers {
         int B() const { return (rex & 1) << 3; }
 
         int reg(u8 m) const { return ((m >> 3) & 7) | R(); }
+#ifdef LAYER_CPU_PROFILE
+        unsigned pp() const {return rep==0xf3?2:rep==0xf2?3:opsize?1:0;}
+#endif
     };
 
     struct Arg {

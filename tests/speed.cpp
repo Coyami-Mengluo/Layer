@@ -27,11 +27,18 @@ int main(int argc,char** argv) {
     std::array<u32,8> reference{};
     for(unsigned i=0;i<reference.size();++i)reference[i]=expected(i);
     bool shortRuns=argc==3 && std::string(argv[2])=="--slices";
+    bool turns=argc==3 && std::string(argv[2])=="--turns";
     for(unsigned cpus:{1u,2u,4u,8u}){
+        if(turns && cpus!=2)continue;
         Machine vm(64);
         vm.translateBlocks=argc<3 || std::string(argv[2])!="--interpret";
         vm.setCores(cpus);
         vm.boot(img,disk,b);
+        vm.desktopTurns=turns;
+#ifdef LAYER_CPU_PROFILE
+        profile::CpuMeter meter;
+        if(turns)vm.meter=&meter;
+#endif
         if(shortRuns){
             // Keep all eight checksums and the normal boot path. Time a
             // bounded subset with small run budgets, as on an input batch.
@@ -59,6 +66,18 @@ int main(int argc,char** argv) {
             }
         }
         auto stats=vm.translationStats();
+        if(turns){
+            std::cout<<"Alternating: entries="<<stats.entries<<" nativeLinks="<<stats.nativeLinks;
+#ifdef LAYER_CPU_PROFILE
+            auto& c=meter.count;
+            u64 exits=0;
+            for(auto n:c.guards)exits+=n;
+            if(stats.instructions+c.cached+c.slow+c.direct!=vm.steps || exits!=stats.misses)return 5;
+            std::cout<<" calls="<<c.calls<<" cached="<<c.cached<<" slow="<<c.slow
+                     <<" direct="<<c.direct<<" partialPrefix="<<c.prefix;
+#endif
+            std::cout<<std::endl;
+        }
         if(shortRuns){
             std::cout<<cpus<<" vCPU, 8 checksums OK"<<std::endl;
             continue;

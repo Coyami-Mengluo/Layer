@@ -88,9 +88,9 @@ def generate_guest(ndk):
     (BUILD / "graphics.img").write_bytes(image((BUILD/"graphics.bin").read_bytes()))
 
 
-def engine(ndk, abi, profile=False):
+def engine(ndk, abi, profile=False, cpu_profile=False):
     compiler = ndk / "toolchains/llvm/prebuilt" / HOST / "bin" / ("clang++" + EXE)
-    dst = BUILD / (abi + ("-profile" if profile else "")) / "liblayer.so"
+    dst = BUILD / (abi + ("-cpu" if cpu_profile else "-profile" if profile else "")) / "liblayer.so"
     dst.parent.mkdir(exist_ok=True)
     sources = sorted((ROOT / "engine").glob("*.cpp")) + [APP / "cpp/bridge.cpp"]
     # Each translation unit is compiled to ThinLTO bitcode. Invalidate on
@@ -102,6 +102,8 @@ def engine(ndk, abi, profile=False):
     common = [compiler, "--target="+TARGETS[abi]+"-linux-android29","-O3","-flto=thin"]
     if profile:
         common.append("-DLAYER_PROFILE")
+    if cpu_profile:
+        common.append("-DLAYER_CPU_PROFILE")
     cache=dst.parent/"objects"
     cache.mkdir(exist_ok=True)
     def compile_unit(source):
@@ -143,7 +145,13 @@ def main():
     parser.add_argument("--profile", action="store_true",
                         help="Diagnostic APK with aggregate per-second LayerPerf counters")
     parser.add_argument("--guest-only", action="store_true")
+    parser.add_argument("--cpu-profile", action="store_true",
+                        help="Measure two-vCPU alternating slices on ARM64 (implies --profile)")
     args = parser.parse_args()
+    if args.cpu_profile:
+        if args.abi != "arm64-v8a":
+            parser.error("--cpu-profile requires --abi arm64-v8a")
+        args.profile = True
     ndk = Path(os.environ["ANDROID_NDK"]).resolve()
     BUILD.mkdir(exist_ok=True)
     generate_guest(ndk)
@@ -155,7 +163,7 @@ def main():
     api = sdk / "platforms/android-35/android.jar"
     aapt = tools / ("aapt2" + EXE)
     abis = list(TARGETS) if args.abi == "both" else [args.abi]
-    libs = [(abi, engine(ndk, abi, args.profile)) for abi in abis]
+    libs = [(abi, engine(ndk, abi, args.profile, args.cpu_profile)) for abi in abis]
     OUT.mkdir(exist_ok=True)
     from tempfile import TemporaryDirectory
 
@@ -169,7 +177,8 @@ def main():
             start = data.index('android:versionName="') + len('android:versionName="')
             end = data.index('"', start)
             manifest = tmp / "AndroidManifest.xml"
-            manifest.write_text(data[:end] + "-profile" + data[end:], encoding="utf-8")
+            suffix = "-cpu" if args.cpu_profile else "-profile"
+            manifest.write_text(data[:end] + suffix + data[end:], encoding="utf-8")
         run(aapt, "compile", "--dir", APP / "res", "-o", tmp / "res.zip")
         run(
             aapt,
@@ -266,7 +275,7 @@ def main():
     if not store.exists() or not password.exists():
         raise RuntimeError("Local signing pair incomplete")
     signer = [java / ("java" + EXE), "-jar", tools / "lib/apksigner.jar"]
-    apk = OUT / ("Layer" + ("-profile" if args.profile else "") + ("" if args.abi == "both" else "-" + args.abi) + ".apk")
+    apk = OUT / ("Layer" + ("-cpu" if args.cpu_profile else "-profile" if args.profile else "") + ("" if args.abi == "both" else "-" + args.abi) + ".apk")
     run(
         *signer,
         "sign",

@@ -23,7 +23,7 @@ struct A64 {
     static constexpr unsigned file=0,table=1,token=2,a=3,b=4,result=5,ptr=6,
         tmp=7,u=8,v=9,status=13,zr=31;
     Translator::Buffer& out;
-    struct Exit {unsigned at,count,offset,condition;};
+    struct Exit {unsigned at,count,offset,condition,reason;};
     std::array<Exit,4*Translator::limit> exits{};
     unsigned nExit=0;
     // The guard and branch stubs execute at most once per block. Save
@@ -197,9 +197,9 @@ struct A64 {
     void cset(unsigned d,unsigned condition){
         emit(0x1a9f07e0|((condition^1)<<12)|d);
     }
-    void bail(unsigned condition,unsigned count,unsigned offset){
+    void bail(unsigned condition,unsigned count,unsigned offset,unsigned reason=0){
         if(nExit>=exits.size()){out.good=false;return;}
-        exits[nExit++]={out.used,count,offset,condition};
+        exits[nExit++]={out.used,count,offset,condition,reason};
         emit(0);
     }
     void finish(unsigned count,unsigned offset){
@@ -320,7 +320,7 @@ struct A64 {
         if(alignment>1){
             unsigned bits=std::countr_zero(alignment);
             emit(0xf240001f|((bits-1)<<10)|(logical<<5)); // TST address, #(width-1)
-            bail(1,i,node.at);
+            bail(1,i,node.at,2);
         }
         extract(tmp,logical,12,std::countr_zero(fastPages));
         binary(0x8b000000,tmp,table,tmp,4);
@@ -332,11 +332,11 @@ struct A64 {
         extract(u,logical,12,52);
         binary(0xaa000000,u,token,u,12);
         binary(0xeb000000,zr,tmp,u);
-        bail(1,i,node.at);
+        bail(1,i,node.at,1);
         if(node.write){
             load(u,file,offsetof(Registers,code));
             binary(0xeb000000,zr,v,u);
-            bail(0,i,node.at);
+            bail(0,i,node.at,3);
         }
         extract(ptr,logical,0,12);
         if(node.extent || t.width>alignment){
@@ -347,12 +347,12 @@ struct A64 {
             }
             unsigned bytes=node.extent?node.extent:t.width;
             emit(0xf100001f|((4096-bytes)<<10)|(off<<5));
-            bail(8,i,node.at);
+            bail(8,i,node.at,4);
         }
         if(node.span>1){
             unsigned bound=node.write?8*(node.span-1):4096-8*node.span;
             emit(0xf100001f|(bound<<10)|(ptr<<5));
-            bail(node.write?3:8,i,node.at);
+            bail(node.write?3:8,i,node.at,4);
         }
         binary(0x8b000000,ptr,v,ptr);
     }
@@ -658,7 +658,7 @@ struct A64 {
             }
             emit(0x0800fc00|size(n)|(v<<16)|(ptr<<5)|(add||compare?result:b)); // STLXR
             binary(0x6b000000,zr,v,zr);
-            bail(1,i,node.at);
+            bail(1,i,node.at,5);
         }
         emit(0xd5033bbf);
         if(compare){
@@ -984,7 +984,19 @@ struct A64 {
                 spill();
                 finish(e.count,e.offset);
             }
-            out.patch(e.at,0x54000000|(((target-e.at)/4)<<5)|e.condition);
+            unsigned entryPoint=target;
+#ifdef LAYER_CPU_PROFILE
+            // Cold failure veneers only. Overwrite W13 bits 12..14,
+            // outside mathFlags, preserving the terminal Jcc bit and
+            // repeat credit. The regular build keeps shared stubs.
+            if(e.reason){
+                entryPoint=out.used;
+                literal(tmp,e.reason);
+                emit(0x33140800|(tmp<<5)|status); // BFI W13,W7,#12,#3
+                emit(0x14000000|(((target-out.used)>>2)&0x03ffffff));
+            }
+#endif
+            out.patch(e.at,0x54000000|(((entryPoint-e.at)/4)<<5)|e.condition);
         }
         for(unsigned i=0;i<nRead && out.good;++i)fixup(reads[i]);
     }

@@ -3,6 +3,9 @@
 namespace layer {
 void LongCpu::extended(Pref& p) {
     u8 op = byte();
+#ifdef LAYER_CPU_PROFILE
+    if(meter)meter->opcode(1,p.pp(),op);
+#endif
     int n = p.size();
     if (p.locked && op != 0xab && op != 0xb0 && op != 0xb1 && op != 0xb3 && op != 0xba &&
         op != 0xbb && op != 0xc0 && op != 0xc1 && op != 0xc7)
@@ -184,6 +187,7 @@ void LongCpu::extended(Pref& p) {
                 throw Fault{6};
             if (op & 2) {
                 *ptr = q[r];
+                if(ptr==&cr3)LAYER_COUNT(meter,cr3++);
                 if (!(op & 1))
                     reset();
                 if (ptr == &cr0) {

@@ -28,6 +28,8 @@ void LongCpu::invalidateFast(){
 }
 
 void LongCpu::reset() {
+    LAYER_SCOPE(meter,Flush);
+    LAYER_COUNT(meter,flushes++);
     codeTag = ~0ULL;
     entering=true;
     invalidateFast();
@@ -44,8 +46,11 @@ u64 LongCpu::loadPhysical(u32 addr, int n) {
     if (addr>bus.ram.size()-n) serialize();
     if (group && (addr & ~4095u) == LocalApic::base && n == 4)
         return group->local[core].read(core,addr & 4095,clock());
-    if (addr > bus.ram.size() - n)
+    if (addr > bus.ram.size() - n) {
+        LAYER_SCOPE(meter,Io);
+        LAYER_COUNT(meter,io++);
         return bus.ioRead(addr, n) & mask(n);
+    }
     const auto* p = bus.ram.data() + addr;
     if (gate) return sharedRead(p,n);
     switch (n) {
@@ -73,6 +78,8 @@ void LongCpu::storePhysical(u32 addr, int n, u64 value) {
         return;
     }
     if (addr > bus.ram.size() - n) {
+        LAYER_SCOPE(meter,Io);
+        LAYER_COUNT(meter,io++);
         bus.ioWrite(addr, n, value);
         return;
     }
@@ -99,10 +106,15 @@ void LongCpu::storePhysical(u32 addr, int n, u64 value) {
 }
 
 u32 LongCpu::walk(u64 addr, bool write, bool user, bool exec) {
+    LAYER_SCOPE(meter,Walk);
+    LAYER_COUNT(meter,walks++);
     if ((i64(addr) >> 47) != 0 && (i64(addr) >> 47) != -1)
         throw Fault{13, 0};
     auto fault = [&](int reason) {
         cr2 = addr;
+#ifdef LAYER_CPU_PROFILE
+        if(meter)meter->pageFault();
+#endif
         throw Fault{14, reason | (write ? 2 : 0) | (user ? 4 : 0) | ((exec && (efer & 0x800)) ? 16 : 0)};
     };
     u64 page = cr3 & 0x000ffffffffff000ULL;
@@ -474,14 +486,20 @@ void LongCpu::strings(u8 op, const Pref& p) {
     while (count && quota--) {
         u64 i = reg(SI, a), j = reg(DI, a), src = linear(i + base(p));
         switch (op & 0xfe) {
-            case 0x6c:
+            case 0x6c: {
+                LAYER_SCOPE(meter,Io);
+                LAYER_COUNT(meter,io++);
                 store(j, n, bus.input(q[DX], n));
                 putreg(DI, a, j + delta);
                 break;
-            case 0x6e:
+            }
+            case 0x6e: {
+                LAYER_SCOPE(meter,Io);
+                LAYER_COUNT(meter,io++);
                 bus.output(q[DX], mem(src, n), n);
                 putreg(SI, a, i + delta);
                 break;
+            }
             case 0xa4:
                 store(j, n, mem(src, n));
                 putreg(SI, a, i + delta);
@@ -530,6 +548,7 @@ void LongCpu::farCode(u16 selector) {
 }
 
 bool LongCpu::cached() {
+    LAYER_SCOPE(meter,Cached);
     const unsigned offset = ip & 4095;
     if (codeTag != ((ip & ~4095ULL) | (cs & 3)) || offset > 4096 - 15)
         return false;
@@ -538,6 +557,7 @@ bool LongCpu::cached() {
     auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
     if (t.bytes != raw || t.compat != compat32 ||
         (t.length>8 && t.suffix!=(gate?u32(sharedRead(p+8,4)):le32(p+8)))) [[unlikely]] {
+        LAYER_COUNT(meter,cacheDecode++);
         if (gate) {
             u8 snapshot[16]{};
             put64(snapshot,raw);
@@ -765,6 +785,16 @@ bool LongCpu::cached() {
 }
 
 void LongCpu::step() {
+    LAYER_SCOPE(meter,Step);
+#ifdef LAYER_CPU_PROFILE
+    // Record only bytes the guest actually decoded. Never fetch extra
+    // bytes on a boundary, or log operands, addresses or immediates.
+    struct Operation {
+        profile::CpuMeter* m;
+        ~Operation(){if(m && m->op<m->count.ops.size())++m->count.ops[m->op];}
+    } operation{meter};
+    if(meter)meter->op=meter->count.ops.size();
+#endif
     start = ip;
     Pref p;
     u8 op;
@@ -810,6 +840,9 @@ void LongCpu::step() {
         break;
     }
     rex = p.rex != 0;
+#ifdef LAYER_CPU_PROFILE
+    if(meter)meter->opcode(0,p.pp(),op);
+#endif
     if (p.locked && !(op < 0x38 && (op & 7) <= 1) && op != 0x0f && op != 0x80 &&
         op != 0x81 && op != 0x83 && op != 0x86 && op != 0x87 && op != 0xf6 &&
         op != 0xf7 && op != 0xfe && op != 0xff)
@@ -1174,6 +1207,8 @@ void LongCpu::step() {
         case 0xee:
         case 0xef: {
             u16 port = (op & 8) ? u16(q[DX]) : byte();
+            LAYER_SCOPE(meter,Io);
+            LAYER_COUNT(meter,io++);
             serialize();
             n = std::min(4, n);
             if (op & 2)
@@ -1340,6 +1375,8 @@ u16 LongCpu::segment(int s) const {
 }
 
 void LongCpu::interrupt(int number, int code, bool software) {
+    LAYER_SCOPE(meter,Interrupt);
+    LAYER_COUNT(meter,irq++);
     if ((u32(number) << 4) + 15 > idtrLimit)
         throw Fault{13, 0};
     u64 ptr = idtr + 16 * number, low = mem(ptr, 8, true), highPart = mem(ptr + 8, 4, true);
@@ -1674,6 +1711,13 @@ void LongCpu::fault(int number, int code, u64 savedFlags, u64 savedSp) {
 }
 
 void LongCpu::slice(unsigned budget) {
+#ifdef LAYER_CPU_PROFILE
+    meter=(!gate && bus.desktopTurns && group && group->count==2)?bus.meter:nullptr;
+    struct ResetMeter {
+        profile::CpuMeter*& m;
+        ~ResetMeter(){if(m)m->caught();m=nullptr;}
+    } resetMeter{meter};
+#endif
     enableTranslation();
     bool fastBlocks=blocks && bus.translateBlocks && !bus.debug;
 #ifdef LAYER_PROFILE
@@ -1714,7 +1758,10 @@ void LongCpu::slice(unsigned budget) {
             tickMask=userTickMask;
         currentTick+=(retired & tickMask)==0;
         try {
+            LAYER_COUNT(meter,cached++);
             if (!cached()){
+                LAYER_COUNT(meter,cached--);
+                LAYER_COUNT(meter,slow++);
                 entering=true;
                 step();
             }
@@ -1723,6 +1770,9 @@ void LongCpu::slice(unsigned budget) {
             if (repeats && start==previousFault && cr3==previousRoot)
                 repeats=0;
         } catch(Fault f){
+#ifdef LAYER_CPU_PROFILE
+            if(meter)meter->caught();
+#endif
 #ifdef LAYER_PROFILE
             ++samples.faults;
 #endif

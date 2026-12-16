@@ -64,6 +64,9 @@ wait "$job"
 sleep 1.3
 frames >> "$tag.sf"
 logcat --pid="$pid" -b main -d -v raw -s LayerPerf:I |grep ^endNs |tail -n "$((duration+6))" > "$tag.perf"
+# The additional channels exist only in a CPU profiling build. Preserve
+# every opcode bucket; ranking within a second would bias merged Top 20s.
+logcat --pid="$pid" -b main -d -v raw -s LayerCPU:I LayerOps:I |grep ^endNs |tail -n "$(((duration+6)*72))" > "$tag.cpu"
 test -s "$tag.perf"
 echo "$layer $tag"
 cat "$tag.ns"

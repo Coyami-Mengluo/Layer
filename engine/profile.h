@@ -2,6 +2,10 @@
 #ifdef LAYER_PROFILE
 #include "media.h"
 #include <chrono>
+#if defined(LAYER_CPU_PROFILE)
+#include <array>
+#include <atomic>
+#endif
 
 namespace layer::profile {
 inline u64 now() {
@@ -14,6 +18,54 @@ struct Timer {
     const u64 start = now();
     ~Timer() { total += now() - start; }
 };
+
+#ifdef LAYER_CPU_PROFILE
+// One writer only, the VM thread executing two *sequential* vCPUs. The
+// observer never accesses registers, guest memory or non-atomic counters.
+enum Phase : unsigned { Idle, Schedule, DispatchLoop, Lookup, Verify, Native,
+    Compile, Arena, Cached, Step, Walk, Flush, Unwind, Interrupt, Io, PhaseCount };
+struct CpuCounts {
+    u64 direct=0,cached=0,slow=0,prefix=0,guards[8]{},calls=0;
+    u64 attempts=0,cold=0,refused=0,rejects=0,expired=0,seals=0;
+    u64 verified=0,changed=0,pages=0,fetchMiss=0,walks=0,flushes=0,cr3=0;
+    u64 faults=0,throwNs=0,irq=0,io=0,cacheDecode=0;
+    // map (primary / 0f / 0f38 / 0f3a / VEX forms), prefix, opcode.
+    // All buckets are emitted, so a merged Top 20 is exact.
+    std::array<u32,8192> ops{};
+};
+struct CpuMeter {
+    alignas(64) std::atomic<unsigned> phase{Idle};
+    alignas(64) CpuCounts count;
+    u64 throwing=0;
+    unsigned op=0;
+    void mark(Phase p){phase.store(p,std::memory_order_relaxed);}
+    void opcode(unsigned map,unsigned pp,unsigned code){op=(map*4+pp)*256+code;}
+    void pageFault(){
+        ++count.faults;
+        throwing=now();
+        mark(Unwind);
+    }
+    void caught(){
+        if(throwing){count.throwNs+=now()-throwing;throwing=0;}
+        mark(Schedule);
+    }
+};
+struct Section {
+    CpuMeter* meter;
+    unsigned prior=Idle;
+    Section(CpuMeter* m,Phase p):meter(m){
+        if(m){prior=m->phase.load(std::memory_order_relaxed);m->mark(p);}
+    }
+    ~Section(){
+        if(meter && !meter->throwing)meter->phase.store(prior,std::memory_order_relaxed);
+    }
+};
+#define LAYER_SCOPE(m,p) ::layer::profile::Section cpuSection(m,::layer::profile::p)
+#define LAYER_COUNT(m,expr) do { if(m){ (m)->count.expr; } } while(false)
+#else
+#define LAYER_SCOPE(m,p) ((void)0)
+#define LAYER_COUNT(m,expr) ((void)0)
+#endif
 
 // Written by one lane only. Collected after every lane has parked.
 struct Lane {
@@ -44,4 +96,7 @@ struct Render {
     }
 };
 } // namespace layer::profile
+#else
+#define LAYER_SCOPE(m,p) ((void)0)
+#define LAYER_COUNT(m,expr) ((void)0)
 #endif

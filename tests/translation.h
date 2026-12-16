@@ -1284,14 +1284,23 @@ struct TranslationTest {
         initial.q[AX]=0xffffffff;initial.q[SI]=data;
         u32 result=arm(p,initial,2);
         check((result&65535)==0x301 && (result>>16&ZF),"ARM64 exit before failed store");
+#ifdef LAYER_CPU_PROFILE
+        check(((result>>28)&7)==1,"ARM64 translation miss attribution");
+#endif
         std::memcpy(m2->ram.data()+guest,ops,sizeof(ops));
         initial.q[SI]=data+1;
         check((arm(p,initial)&127)==4,"ARM64 packed store");
         p.shared=true;
         check((arm(p,initial)&127)==1,"ARM64 shared unaligned exit");
+#ifdef LAYER_CPU_PROFILE
+        check(((arm(p,initial)>>28)&7)==2,"ARM64 alignment attribution");
+#endif
         p.shared=false;
         initial.q[SI]=data+4093;
         check((arm(p,initial)&127)==1,"ARM64 page split exit");
+#ifdef LAYER_CPU_PROFILE
+        check(((arm(p,initial)>>28)&7)==4,"ARM64 split attribution");
+#endif
         memoryModes();
         native.codeTag=guest&~4095;
         native.code=m2->ram.data()+native.codeTag;
