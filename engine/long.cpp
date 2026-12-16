@@ -580,7 +580,7 @@ bool LongCpu::cached() {
     }
     const u8* p = code + offset;
     const u64 raw = gate ? sharedRead(p,8) : le64(p);
-    auto& t = cache[(ip ^ (ip >> 14)) & (slots - 1)];
+    auto& t = cache[(ip ^ (ip >> 16) ^ (ip >> 32)) & (slots - 1)];
     if (t.bytes != raw || t.compat != compat32 ||
         (t.length>8 && t.suffix!=(gate?u32(sharedRead(p+8,4)):le32(p+8)))) [[unlikely]] {
         LAYER_COUNT(meter,cacheDecode++);

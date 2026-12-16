@@ -62,17 +62,18 @@ struct NativeEdge {
 // One arena per virtual CPU. Only this CPU publishes or executes its blocks.
 // At most one small group of pages is writable, never executable at that time.
 class CodeArena {
-    static constexpr unsigned size=16u<<20,unit=16384;
+    static constexpr unsigned unit=16384;
+    const unsigned size;
     u8* memory=nullptr;
     // Monotonic offsets distinguish old machine code from a newer block
     // using the same physical slot. A 16 KiB unit is recycled as a
     // whole, but may be sealed progressively on smaller host pages.
     u64 next=0,closed=0,oldest=0;
     unsigned granularity=unit;
-    static unsigned index(u64 at){return unsigned(at)&(size-1);}
+    unsigned index(u64 at) const {return unsigned(at)&(size-1);}
     bool protect(unsigned offset,unsigned length,bool write);
   public:
-    CodeArena()=default;
+    explicit CodeArena(bool desktop=false):size((desktop?64u:16u)<<20){}
     CodeArena(const CodeArena&)=delete;
     CodeArena& operator=(const CodeArena&)=delete;
     ~CodeArena();
@@ -96,8 +97,8 @@ class BlockCache {
         i32 jump;
         u8 length,count,condition,heat;
     };
-    static constexpr unsigned slots=65536;
-    std::array<Entry,slots> blocks{};
+    const unsigned slotMask;
+    std::unique_ptr<Entry[]> blocks;
     CodeArena arena;
     // The content table is replaceable even on a lookup miss. Links own
     // their immutable descriptor, never a pointer into a replaceable set.
@@ -107,7 +108,7 @@ class BlockCache {
             u64 window,domain;
             u32 physical,generation;
         };
-        static constexpr unsigned capacity=8192;
+        static constexpr unsigned capacity=16384;
         std::array<Slot,capacity> map{};
         NativeEdge::Exit outcome;
         u64 window=0,domain=1;
@@ -134,6 +135,9 @@ class BlockCache {
     const Entry* lookup(LongCpu&,unsigned budget,Chain*);
     unsigned execute(LongCpu&,unsigned budget,Chain*,u64 token);
   public:
+    explicit BlockCache(bool desktop=false)
+        :slotMask((desktop?262144u:65536u)-1),
+         blocks(new(std::nothrow) Entry[slotMask+1]{}),arena(desktop){}
     TranslationStats stats;
     unsigned execute(LongCpu&,unsigned budget);
 };

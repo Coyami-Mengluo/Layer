@@ -320,7 +320,7 @@ bool Translator::Plan::decode(unsigned available){
     // A two-way set keeps colliding loops from evicting each other on
     // every branch. Check the preferred slot first to keep the hot lookup
     // cheap. No counters or writes are needed for a ready block hit.
-    unsigned slot=((key^(key>>31)^(u64(offset)<<16))*0x9e3779b97f4a7c15ULL)>>48;
+    unsigned slot=unsigned(((key^(key>>31)^(u64(offset)<<16))*0x9e3779b97f4a7c15ULL)>>46)&slotMask;
     // dispatch() sets gate for the whole concurrent slice. Keep separate
     // warm entries for both modes; hash separation alone is not a guard.
     const u8 mode=c.gate?Entry::sharedBit:0;
@@ -359,7 +359,7 @@ bool Translator::Plan::decode(unsigned available){
                 LAYER_COUNT(c.meter,rejects+=(e.condition&1));
                 return 0;
             }
-            if(++e.heat<(chain && chain->hot?32:96)){LAYER_COUNT(c.meter,cold++);return 0;}
+            if(++e.heat<96){LAYER_COUNT(c.meter,cold++);return 0;}
             if(chain)chain->clear(); // publishing can retire an arena page
             if(!Translator::compile(c,*this,e)){
                 LAYER_COUNT(c.meter,refused++);
@@ -404,14 +404,30 @@ bool Translator::Plan::decode(unsigned available){
         // This page already passed selectCodePage(). A CR3 change kills
         // branches, but the identical protected physical source may still
         // supply a descriptor after a fresh execute-permission check.
-        auto& slot=hot->map[(c.ip^(c.ip>>13)^(c.ip>>27))&(TurnCache::capacity-1)];
+        auto& slot=hot->map[(c.ip^(c.ip>>14)^(c.ip>>28))&(TurnCache::capacity-1)];
         link=&slot;
 #ifdef LAYER_PROFILE
         ++stats.turnProbes;
 #endif
-        if(slot.ip==c.ip && slot.window==hot->window && slot.physical==chain->physical &&
-           slot.generation==chain->generation &&
-           (slot.entry.heat==Entry::direct || arena.ready(slot.entry.code))){
+        bool reuse=slot.ip==c.ip && slot.physical==chain->physical &&
+                   slot.generation==chain->generation;
+        if(reuse && slot.domain!=hot->domain){
+            const auto& e=slot.entry;
+            reuse=e.heat==Entry::direct || arena.ready(e.code);
+            // The host or a parked device could have changed any byte
+            // between windows. Recheck this exact descriptor in place,
+            // even if its original content-hash slot was evicted.
+            if(reuse && slot.window!=hot->window){
+                LAYER_SCOPE(c.meter,Verify);
+                const auto* src=c.code+offset;
+                LAYER_COUNT(c.meter,verified+=(e.length>8));
+                reuse=le64(src)==e.key &&
+                      (e.length<=8 || privateSuffix(src,arena.entry(e.code)-e.length,e.length));
+                if(!reuse)LAYER_COUNT(c.meter,changed++);
+                else slot.window=hot->window;
+            }
+        }
+        if(reuse){
             found=&slot.entry;
             if(found->count>budget || ((found->condition&Entry::vectorBit) && (c.cr0&8)))return 0;
             bind=slot.domain!=hot->domain;
@@ -428,7 +444,7 @@ bool Translator::Plan::decode(unsigned available){
             slot.generation=chain->generation;
             bind=true;
         }
-        slot.domain=hot->domain;
+        if(bind)slot.domain=hot->domain;
     }else if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
         link=&chain->links[pos];
         found=&link->entry;
@@ -556,8 +572,22 @@ unsigned BlockCache::execute(LongCpu& c,unsigned budget){
 
 void LongCpu::enableTranslation(){
     if(!bus.translateBlocks || blocks || unavailable)return;
-    blocks.reset(new(std::nothrow)BlockCache);
-    if(!blocks)unavailable=true;
+    // Reserve a larger working set only on the two-core graphical guest.
+    // The code mapping is still published one page at a time. Neither
+    // these tables nor their capacities are part of a saved machine.
+    bool desktop=false;
+#if defined(__aarch64__)
+    desktop=bus.cooperative && bus.graphics3D && group && group->count==2;
+#endif
+    blocks.reset(new(std::nothrow)BlockCache(desktop));
+    if(desktop && (!blocks || !blocks->blocks))blocks.reset(new(std::nothrow)BlockCache);
+    if(!blocks || !blocks->blocks){
+        blocks.reset();unavailable=true;
+    }else if(desktop){
+        if(auto* expanded=new(std::nothrow)Cached[65536]){
+            cache.reset(expanded);slots=65536;
+        }
+    }
 }
 
 // Calls, returns and jumps between shared libraries frequently leave the

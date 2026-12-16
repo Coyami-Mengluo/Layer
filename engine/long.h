@@ -351,7 +351,7 @@ class LongCpu : private Registers {
         bool packed(u8 prefix,u8 opcode,bool direct,bool wide,const u8*& p);
     };
 
-    static constexpr unsigned slots = 16384;
+    unsigned slots = 16384;
     std::unique_ptr<Cached[]> cache = std::make_unique<Cached[]>(slots);
     bool cached();
     void extended(Pref& p);

@@ -926,7 +926,9 @@ struct A64 {
         repeat=!shared && p.count>=2 && p.jump==-i32(p.length) &&
                (p.nodes[p.count-1].insn.kind==Op::Cond ||
                 p.nodes[p.count-1].insn.kind==Op::Jump);
-        out.edge=!repeat && p.condition && p.count>=2;
+        // An indirect thunk or RET is often the sole instruction. Its
+        // memory and stack guards already use the exact prefix ABI.
+        out.edge=!repeat && p.condition && (p.count>=2 || !shared);
         if(out.edge){
             freeRegs&=~((1u<<edge)|(1u<<balance));
             binary(0xaa000000,edge,zr,4);

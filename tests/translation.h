@@ -1052,6 +1052,7 @@ struct TranslationTest {
     void protectedTurns(){
         auto m=std::make_unique<Machine>(4);
         m->translateBlocks=m->desktopTurns=true;
+        m->cooperative=m->graphics3D=true;
         m->longCpu=std::make_unique<LongCpu>(*m,guest,0);
         CpuCluster cluster(*m,2);
         auto& a=*cluster.cores[0];
@@ -1068,6 +1069,7 @@ struct TranslationTest {
         put64(ram+pte+8,(dest&~4095u)|3);
         a.efer|=0x800;
         a.enableTranslation();
+        check(a.blocks && !a.unavailable,"turn cache allocation");
         check(b.ramPage(alias,true)==ram+dest,"turns alias");
         for(unsigned i=0;i<400;++i){
             a.ip=(i&1)?dest:guest;
