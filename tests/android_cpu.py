@@ -1,6 +1,6 @@
 """Merge Android CPU profile samples by exact monotonic interval.
 
-Only accepts sequential two-vCPU, screen-on records. See PROFILING.md.
+Only accepts sequential two-vCPU records. See PROFILING.md.
 """
 import argparse
 import csv
@@ -21,10 +21,10 @@ def opcode(index):
             + ("", "0F ", "0F 38 ", "0F 3A ")[mapping & 3] + f"{op:02X}")
 
 
-def collect(prefix, busy=False):
+def collect(prefix, busy=False, cpu_only=False):
     path = Path(prefix)
     info, periods, presented = android_profile.read(path, path.name.startswith("drag"))
-    if not presented:
+    if not presented and not cpu_only:
         raise ValueError(f"Display timestamps missing in {path.name}")
     start = int(path.with_suffix(".ns").read_text().splitlines()[0])
     data, parts = {}, defaultdict(dict)
@@ -65,7 +65,12 @@ def collect(prefix, busy=False):
         if accounted != r["retired"]:
             raise ValueError(f"{path.name} instruction mismatch {accounted} vs {r['retired']}")
         base = {k:r[k] for k in ("spanNs", "offsetNs", "retired", "jit", "blocks", "compiled",
-                                 "nativeLinks", "presented", "reads3d", "draws", "runNs")}
+                                 "nativeLinks", "reads3d", "draws", "runNs")}
+        for k in ("fastTurns","turnProbes","turnHits","crossRuns"):
+            if k in r:
+                base[k]=r[k]
+        if not cpu_only:
+            base["presented"] = r["presented"]
         records.append((dict(run=path.name, **base, **p), hist))
     if not records:
         raise ValueError(f"No complete matching seconds in {path.name}")
@@ -73,6 +78,8 @@ def collect(prefix, busy=False):
 
 
 def summarize(records):
+    if len({row.get("fastTurns") for row, _ in records}) != 1:
+        raise ValueError("Do not pool different rotation configurations")
     sums, hist = Counter(), Counter()
     for r, h in records:
         sums.update({k:v for k,v in r.items() if k not in ("run","offsetNs","parts")})
@@ -91,6 +98,8 @@ def summarize(records):
     keys = ("calls", "blocks", "nativeLinks", "compiled", "attempts", "verified", "changed",
             "cold", "refused", "rejects", "expired", "seals", "pages", "fetchMiss", "cacheDecode",
             "walks", "flushes", "cr3", "faults", "throwNs", "io", "irq", "reads3d")
+    if "turnProbes" in sums:
+        keys+=("turnProbes","turnHits","crossRuns")
     return dict(seconds=round(sums["spanNs"]/1e9,3), retired=n,
                 mips=round(1000*n/sums["spanNs"],3),
                 instructions_per_call=round(sums["jit"]/max(1,sums["calls"]),3),
@@ -121,8 +130,9 @@ if __name__ == "__main__":
     ap.add_argument("prefix", nargs="+", type=Path)
     ap.add_argument("--busy", action="store_true", help="Restrict to >=64 reads3d per sample")
     ap.add_argument("--save", type=Path)
+    ap.add_argument("--cpu-only", action="store_true", help="Permit no presentation timestamps and omit frame counts")
     args = ap.parse_args()
-    rows = [r for p in args.prefix for r in collect(p,args.busy)]
+    rows = [r for p in args.prefix for r in collect(p,args.busy,args.cpu_only)]
     report = summarize(rows)
     if args.save:
         save(args.save, rows, report)

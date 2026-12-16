@@ -51,7 +51,7 @@ def read(prefix, drag):
         "readbackBytes", "queued", "handoffs", "grouped", "fenced", "displays", "resizes",
         "fboChanges", "flushes", "faults", "calls", "cap", "early")}
     for k in ("extraTicks", "reads3d", "small3d", "readPixels3d", "scanReads", "prefetch",
-              "bgra", "bgrx", "rgba", "rgbx", "sameImage"):
+              "bgra", "bgrx", "rgba", "rgbx", "sameImage", "turnProbes", "turnHits", "crossRuns"):
         if k in rows[0]:
             counts[k] = total(k)
     timing = {k[:-2] + "MsSec": round(1000 * total(k) / span, 3) for k in (

@@ -33,10 +33,15 @@ frames(){
    dumpsys SurfaceFlinger --latency "$layer"
 }
 front || exit 3
-awake || exit 4
+if ! awake; then
+  # A mirrored, unlocked, focused console can still be used for CPU
+  # attribution. Never turn this into a physical display result.
+  test "${LAYER_CPU_ONLY:-0}" = 1 && dumpsys power|grep 'mWakefulness=Hangup' >/dev/null || exit 4
+fi
 frames > "$tag.before"
 test -s "$tag.before"
 snap(){
+  if test "${LAYER_CPU_ONLY:-0}" = 1; then echo screen-off; fi
   i=0
   while test "$i" -lt "$duration";do
    sleep 1
@@ -76,4 +81,5 @@ awake || echo screen-off >> "$tag.sf"
 grep -c -E 'lost-focus|screen-off' "$tag.sf" || true
 dumpsys battery|grep temperature
 dumpsys power|grep mWakefulness=
-if grep -qE 'lost-focus|screen-off' "$tag.sf"; then exit 5; fi
+if grep -q lost-focus "$tag.sf"; then exit 5; fi
+if test "${LAYER_CPU_ONLY:-0}" != 1 && grep -q screen-off "$tag.sf"; then exit 5; fi
