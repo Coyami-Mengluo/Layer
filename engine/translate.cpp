@@ -4,6 +4,11 @@
 namespace layer {
 namespace {
 using Op=Translator::Op;
+static bool endbr(u64 key){
+    // CET is not exposed. Match only ENDBR64 and ENDBR32, including
+    // the last ModR/M byte. F3 0F 1E by itself is not an instruction.
+    return (u32(key)&0xfeffffffu)==0xfa1e0ff3u;
+}
 unsigned writtenFlags(const Op& t){
     if(t.kind==Op::IncDec || t.kind==Op::IncMem)return mathFlags&~CF;
     if(t.kind==Op::Multiply)return CF|OF;
@@ -233,7 +238,7 @@ bool Translator::Plan::decode(unsigned available){
     }
     // Small linkage stubs often contain a single control transfer. They
     // still have a definite successor and can continue a translated chain.
-    return count>=2 || (count==1 && condition);
+    return count>=2 || (count==1 && (condition || endbr(le64(source.data()))));
 }
 
 // Keep the large decoder and code generator out of a hot cache lookup.
@@ -266,7 +271,13 @@ bool Translator::Plan::decode(unsigned available){
         // or JMP register needs neither an executable allocation nor an
         // indirect host call. Calls and memory operands retain all guards.
         auto& t=p.nodes[0].insn;
-        if(t.kind==Op::Cond || t.kind==Op::Jump || (t.kind==Op::Indirect && t.big && t.fn==4)){
+        bool regJump=t.kind==Op::Indirect && t.big && t.fn==4;
+#if defined(__aarch64__)
+        // A register-indirect jump can now reach its destination in the
+        // emitted tail, even for a one-instruction linkage stub.
+        if(!p.shared)regJump=false;
+#endif
+        if(t.kind==Op::Cond || t.kind==Op::Jump || regJump){
             e={0,e.key,t.kind==Op::Indirect?int(t.b):p.jump,u8(p.length),
                1,u8(p.condition|mode),BlockCache::Entry::direct};
             return true;
@@ -338,15 +349,12 @@ bool Translator::Plan::decode(unsigned available){
                 hit=other;
             else if(!hit->code && !other->code && hit->heat>other->heat && other->heat!=Entry::slow)
                 hit=other;
-            LAYER_COUNT(c.meter,cold++);
-            *hit={};hit->key=key;hit->condition=mode;hit->heat=1;return 0;
-        }
-        hit=other;
+            *hit={};hit->key=key;hit->condition=mode;
+        }else hit=other;
     }
     auto& e=*hit;
-    // Retain the original admission window: a Linux boot visits many
-    // short-lived entries, sometimes in both dispatch modes. Compiling
-    // those early displaces hotter code from the fixed-size arena.
+    // Admit an ENDBR landing pad on first sight in rotation. A protected
+    // hot predecessor is stronger evidence than a cold boot scan.
     if(e.code && arena.expired(e.code)){
         LAYER_COUNT(c.meter,expired++);
         e.code=0;
@@ -359,7 +367,12 @@ bool Translator::Plan::decode(unsigned available){
                 LAYER_COUNT(c.meter,rejects+=(e.condition&1));
                 return 0;
             }
-            if(++e.heat<96){LAYER_COUNT(c.meter,cold++);return 0;}
+            unsigned threshold=96;
+            if(c.bus.turnCacheActive){
+                if(endbr(key))threshold=1;
+                else if(chain && chain->hot)threshold=chain->prior?12:32;
+            }
+            if(++e.heat<threshold){LAYER_COUNT(c.meter,cold++);return 0;}
             if(chain)chain->clear(); // publishing can retire an arena page
             if(!Translator::compile(c,*this,e)){
                 LAYER_COUNT(c.meter,refused++);
@@ -411,7 +424,7 @@ bool Translator::Plan::decode(unsigned available){
 #endif
         bool reuse=slot.ip==c.ip && slot.physical==chain->physical &&
                    slot.generation==chain->generation;
-        if(reuse && slot.domain!=hot->domain){
+        if(reuse && slot.domain!=hot->outcome.domain){
             const auto& e=slot.entry;
             reuse=e.heat==Entry::direct || arena.ready(e.code);
             // The host or a parked device could have changed any byte
@@ -430,7 +443,7 @@ bool Translator::Plan::decode(unsigned available){
         if(reuse){
             found=&slot.entry;
             if(found->count>budget || ((found->condition&Entry::vectorBit) && (c.cr0&8)))return 0;
-            bind=slot.domain!=hot->domain;
+            bind=slot.domain!=hot->outcome.domain;
             ++stats.linked;
 #ifdef LAYER_PROFILE
             ++stats.turnHits;
@@ -444,7 +457,7 @@ bool Translator::Plan::decode(unsigned available){
             slot.generation=chain->generation;
             bind=true;
         }
-        if(bind)slot.domain=hot->domain;
+        if(bind)slot.domain=hot->outcome.domain;
     }else if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
         link=&chain->links[pos];
         found=&link->entry;
@@ -465,16 +478,22 @@ bool Translator::Plan::decode(unsigned available){
         if(bind){
             link->ip=c.ip;
             link->next=nullptr;
+            link->alternate=nullptr;
             if(found->condition&Entry::edgeBit){
                 link->target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
                 link->charge=u64(found->count)-(1ULL<<32);
                 link->outcome=hot?&hot->outcome:&chain->outcome;
                 link->gate=c.gate;
+                if(hot)hot->targets[NativeEdge::bucket(c.ip)]={link,hot->outcome.domain};
             }else link->target=nullptr;
         }
         if(found->condition&Entry::edgeBit){
             edge=link;
-            if(chain->prior)chain->prior->next=edge;
+            if(auto* prior=chain->prior;prior && prior->next!=edge){
+                if((prior->entry.condition&Entry::conditionMask)==18)
+                    prior->alternate=prior->next;
+                prior->next=edge;
+            }
             edge->outcome->last=nullptr;
         }
         chain->prior=nullptr;

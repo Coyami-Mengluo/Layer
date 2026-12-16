@@ -222,6 +222,8 @@ struct A64 {
         static_assert(offsetof(NativeEdge,ip)==0 && offsetof(NativeEdge,target)==8);
         std::array<unsigned,5> miss{};
         miss[0]=out.used;emit(0); // no link table for standalone calls
+        const bool indirect=!shared && p.condition==18;
+        if(indirect)load(a,file,offsetof(Registers,ip));
         load(ptr,edge,offsetof(NativeEdge,next));
         miss[1]=out.used;emit(0);
         unsigned stop=0;
@@ -235,7 +237,7 @@ struct A64 {
             stop=out.used;emit(0);
         }
         emit(0xa9400000|(u<<10)|(ptr<<5)|tmp); // LDP X7,X8,[X6]
-        load(a,file,offsetof(Registers,ip));
+        if(!indirect)load(a,file,offsetof(Registers,ip));
         auto advance=[&](i64 delta){
             if(delta>=-4095 && delta<=4095){
                 emit((delta<0?0xd1000000:0x91000000)|(unsigned(delta<0?-delta:delta)<<10)|(a<<5)|a);
@@ -254,6 +256,39 @@ struct A64 {
             }
         }
         binary(0xeb000000,zr,a,tmp);
+        unsigned stale=0;
+        if(indirect){
+            // The real RET stack read / indirect operand has already
+            // succeeded. Try the last two observed destinations before
+            // probing the per-vCPU table. Neither prediction changes RIP.
+            static_assert(offsetof(NativeEdge::Exit,index)==16 &&
+                          offsetof(NativeEdge::Exit,domain)==24 &&
+                          sizeof(NativeEdge::Destination)==16 && NativeEdge::targets==8192);
+            unsigned primary=out.used;emit(0); // B.EQ candidate
+            auto patchHere=[&](unsigned pos,u32 op){out.patch(pos,op|(((out.used-pos)/4)<<5));};
+            patchHere(miss[1],0xb4000000|ptr); // no primary
+            load(ptr,edge,offsetof(NativeEdge,alternate));
+            unsigned empty=out.used;emit(0);
+            emit(0xa9400000|(u<<10)|(ptr<<5)|tmp);
+            binary(0xeb000000,zr,a,tmp);
+            unsigned secondary=out.used;emit(0);
+            patchHere(empty,0xb4000000|ptr);
+            load(v,edge,offsetof(NativeEdge,outcome));
+            emit(0xa9410000|(tmp<<10)|(v<<5)|ptr); // LDP X6,X7,[X9,#16]
+            miss[1]=out.used;emit(0); // no protected table
+            binary(0xca400000,u,a,a,13); // EOR X8,X3,X3,LSR #13
+            emit(0x92403000|(u<<5)|u); // AND X8,X8,#8191
+            binary(0x8b000000,ptr,ptr,u,4);
+            emit(0xa9400000|(u<<10)|(ptr<<5)|ptr); // descriptor, domain
+            binary(0xeb000000,zr,tmp,u);
+            stale=out.used;emit(0);
+            // Domain zero is never published. A matching slot is a
+            // host pointer, but its descriptor may now name another IP.
+            emit(0xa9400000|(u<<10)|(ptr<<5)|tmp);
+            binary(0xeb000000,zr,a,tmp);
+            patchHere(primary,0x54000000);
+            patchHere(secondary,0x54000000);
+        }
         miss[2]=out.used;emit(0);
         miss[3]=out.used;emit(0);
         load(v,ptr,offsetof(NativeEdge,charge));
@@ -269,6 +304,7 @@ struct A64 {
         for(unsigned i=0;i<miss.size();++i)
             out.patch(miss[i],ops[i]|(((out.used-miss[i])/4)<<5));
         if(shared)out.patch(stop,0x54000002|(((out.used-stop)/4)<<5)); // B.HS
+        if(stale)out.patch(stale,0x54000001|(((out.used-stale)/4)<<5)); // B.NE
     }
     void address(const Node& node,unsigned i) {
         auto& t=node.insn;

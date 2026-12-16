@@ -83,6 +83,7 @@ class Machine {
     friend class Arm64;
     friend class Checkpoint;
     friend class LongCpu;
+    friend class BlockCache;
     friend class CpuCluster;
     friend class WinCpu;
     friend struct SseOperation;

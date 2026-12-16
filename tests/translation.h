@@ -1049,6 +1049,61 @@ struct TranslationTest {
         check(cpu.accelerate(512)==2 && cpu.ip==guest+48,"bus request ignored");
         cpu.gate=nullptr;
     }
+    void indirectTurns(){
+        for(u8 last:{0xfa,0xfb}){
+            Translator::Plan p;
+            p.source={0xf3,0x0f,0x1e,last,0x0f,0x0b};
+            check(p.decode(24) && p.count==1 && p.length==4 &&
+                  p.nodes[0].insn.kind==Translator::Op::Nop,"standalone ENDBR");
+        }
+#if defined(__aarch64__)
+        auto m=std::make_unique<Machine>(4);
+        m->translateBlocks=m->desktopTurns=m->turnCacheActive=true;
+        m->longCpu=std::make_unique<LongCpu>(*m,guest,0);
+        CpuCluster cluster(*m,2);
+        auto& c=*cluster.cores[0];
+        auto* ram=m->ram.data();
+        constexpr u32 ret=guest,jump=guest+48,target=guest+4096,stop=guest+0x7000;
+        ram[ret]=0xc3;
+        ram[jump]=0xff;ram[jump+1]=0xe3; // jmp rbx
+        const u8 body[]={0x48,0xff,0xc1,0xff,0xe2}; // inc rcx; jmp rdx
+        std::memcpy(ram+target,body,sizeof(body));
+        put64(ram+data,target);
+        c.enableTranslation();
+        for(u32 addr:{ret,jump,target}){
+            c.ip=addr;(void)c.translate(addr,false,false,true);
+            check(c.selectCodePage(),"indirect execute mapping");
+            c.q[BX]=target;c.q[DX]=stop;
+            (void)c.ramPage(data,false);
+            for(unsigned i=0;i<156;++i){
+                c.ip=addr;c.q[SP]=data;c.blocks->execute(c,24);
+            }
+            c.pendingCode[c.pendingCount++]=addr>>12;
+        }
+        cluster.publishCodePages();++m->codeWindow;
+        (void)c.ramPage(data,false);
+        auto run=[&](u32 pc,unsigned left){
+            c.ip=pc;c.entering=true;c.q[SP]=data;c.q[CX]=0;
+            return c.accelerate(left);
+        };
+        check(run(target,2)==2 && c.ip==stop,"publish indexed destination");
+        // With credit below the dispatcher loop minimum, only generated
+        // code can run the second block. Neither source has a prior edge.
+        for(u32 pc:{ret,jump}){
+            auto n=c.translationStats().nativeLinks;
+            check(run(pc,3)==3 && c.ip==stop && c.q[CX]==1 &&
+                  c.q[SP]==data+(pc==ret?8:0) && c.translationStats().nativeLinks==n+1,
+                  "indirect native probe");
+            check(run(pc,2)==1 && c.ip==target && !c.q[CX],"indexed credit");
+        }
+        c.q[BX]=target^8193;
+        check(NativeEdge::bucket(c.q[BX])==NativeEdge::bucket(target) && run(jump,3)==1 &&
+              c.ip==c.q[BX] && !c.q[CX],"indexed collision");
+        c.q[BX]=target;
+        ++m->codeWindow;
+        check(run(ret,3)==1 && c.ip==target && !c.q[CX],"stale indexed domain");
+#endif
+    }
     void protectedTurns(){
         auto m=std::make_unique<Machine>(4);
         m->translateBlocks=m->desktopTurns=true;
@@ -1376,7 +1431,7 @@ struct TranslationTest {
         loop();
         forwardJumps();
         arenaPages();
-        shortNearTrace();pageChain();concurrentChain();protectedTurns();desktopOps();linkedGuard();
+        shortNearTrace();pageChain();concurrentChain();protectedTurns();indirectTurns();desktopOps();linkedGuard();
         sourceValidation(false);sourceValidation(true);
         m2->translateBlocks=true;
         native.enableTranslation();

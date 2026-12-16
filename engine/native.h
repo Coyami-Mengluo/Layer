@@ -50,13 +50,24 @@ struct TranslationStats {
 // Host-only. Local edges last one uninterrupted page visit. Rotating vCPUs
 // may also link protected pages within a single validated execute domain.
 struct NativeEdge {
-    struct Exit {NativeEdge* last;u64 balance;};
+    // Only validated, host-owned descriptors are published. A new
+    // execute domain retires every indexed destination in O(1).
+    struct Destination {NativeEdge* edge;u64 domain;};
+    struct Exit {
+        NativeEdge* last;
+        u64 balance;
+        Destination* index=nullptr;
+        u64 domain=1;
+    };
+    static constexpr unsigned targets=8192;
+    static unsigned bucket(u64 pc){return unsigned(pc^(pc>>13))&(targets-1);}
     u64 ip;
     const u8* target;
     u64 charge;
     NativeEdge* next;
     Exit* outcome;
     const std::atomic<u32>* gate;
+    NativeEdge* alternate;
 };
 
 // One arena per virtual CPU. Only this CPU publishes or executes its blocks.
@@ -110,12 +121,14 @@ class BlockCache {
         };
         static constexpr unsigned capacity=16384;
         std::array<Slot,capacity> map{};
+        std::array<NativeEdge::Destination,NativeEdge::targets> targets{};
         NativeEdge::Exit outcome;
-        u64 window=0,domain=1;
+        u64 window=0;
+        TurnCache(){outcome.index=targets.data();}
         unsigned mode=~0u;
         // On a domain change no old edge is reachable. Revalidating a
         // source ALWAYS clears next before it becomes a possible root.
-        void unlink(){++domain;}
+        void unlink(){++outcome.domain;}
         void select(u64 stamp,unsigned context){
             if(stamp!=window || mode!=context){
                 window=stamp;mode=context;unlink();
