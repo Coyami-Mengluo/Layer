@@ -47,6 +47,9 @@ class CpuCluster {
     std::array<u8, maxCores> state{2}, vector{};
     unsigned selected = 0;
     unsigned nextSmallSlice = 0; // fairness hint, not architectural state
+    // Written only while the bus is reserved or all lanes are parked.
+    bool extended=false,interrupted=false;
+    void reschedule(){if(extended)interrupted=true;}
     u64 accounted = 0;
     u64 parallelSteps = 0;
     struct alignas(64) Lane {

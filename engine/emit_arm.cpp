@@ -1,8 +1,20 @@
 #include "translate.h"
 #include <cstddef>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 
 namespace layer {
 namespace {
+bool haveLse(){
+#if defined(__aarch64__) && defined(__linux__) && defined(HWCAP_ATOMICS) && !defined(LAYER_NO_LSE)
+    static const bool present=(getauxval(AT_HWCAP)&HWCAP_ATOMICS)!=0;
+    return present;
+#else
+    return false;
+#endif
+}
 // AAPCS64 leaf: x0 = registers, x1 = data page slots, x2 = current tag.
 // Only caller-saved integer registers are used, leaving platform x18 alone.
 struct A64 {
@@ -22,9 +34,11 @@ struct A64 {
     struct PackedRead {unsigned at,d,n;};
     std::array<PackedRead,2*Translator::limit> reads{};
     unsigned nRead=0;
-    bool shared=false,packedRead=false;
-    // Two private AAPCS64 temporaries only for exclusive native backedges.
+    bool shared=false,packedRead=false,lse=false;
+    // Exclusive backedges and inter-block links use these registers in
+    // mutually exclusive ways. X18 remains reserved for Android.
     static constexpr unsigned credit=16, repeats=17;
+    static constexpr unsigned edge=16,balance=17;
     bool repeat=false;
     enum class Nzcv {None, Add, Sub, IncDec};
     Nzcv previous=Nzcv::None;
@@ -189,10 +203,61 @@ struct A64 {
         emit(0);
     }
     void finish(unsigned count,unsigned offset){
+        if(out.edge){
+            // Report the final block even on its first faulting instruction.
+            static_assert(offsetof(NativeEdge::Exit,balance)==8);
+            emit(0xb4000000|(3u<<5)|edge); // CBZ X16,normal
+            load(v,edge,offsetof(NativeEdge,outcome));
+            emit(0xa9000000|(balance<<10)|(v<<5)|edge); // STP X16,X17,[X9]
+        }
         literal(tmp,(offset<<8)|count);
         binary(0x2a000000,0,tmp,status,16);
         if(repeat)binary(0xaa000000,0,0,repeats,32); // ORR X0,X0,X17,LSL #32
         emit(0xd65f03c0); // RET
+    }
+    // The edge record is private to this CPU and can only name an entry
+    // validated during this uninterrupted page visit. A direct-mapped slot
+    // may have been repurposed: check both full IP and eligibility again.
+    void tail(const Translator::Plan& p){
+        static_assert(offsetof(NativeEdge,ip)==0 && offsetof(NativeEdge,target)==8);
+        std::array<unsigned,5> miss{};
+        miss[0]=out.used;emit(0); // no link table for standalone calls
+        load(ptr,edge,offsetof(NativeEdge,next));
+        miss[1]=out.used;emit(0);
+        emit(0xa9400000|(u<<10)|(ptr<<5)|tmp); // LDP X7,X8,[X6]
+        load(a,file,offsetof(Registers,ip));
+        auto advance=[&](i64 delta){
+            if(delta>=-4095 && delta<=4095){
+                emit((delta<0?0xd1000000:0x91000000)|(unsigned(delta<0?-delta:delta)<<10)|(a<<5)|a);
+            }else{
+                literal(b,u64(delta));
+                binary(0x8b000000,a,a,b);
+            }
+        };
+        if(p.condition==17)advance(i64(p.length)+p.jump);
+        else if(p.condition!=18){
+            advance(p.length);
+            if(p.condition){
+                unsigned at=out.used;emit(0);
+                advance(p.jump);
+                out.patch(at,0x36000000|(15u<<19)|(((out.used-at)/4)<<5)|status); // TBZ
+            }
+        }
+        binary(0xeb000000,zr,a,tmp);
+        miss[2]=out.used;emit(0);
+        miss[3]=out.used;emit(0);
+        load(v,ptr,offsetof(NativeEdge,charge));
+        binary(0x6b000000,zr,balance,v); // CMP W17,W9
+        miss[4]=out.used;emit(0);
+        // Subtract the next count and increment the high-word hop count
+        // together. No borrow is possible after the unsigned credit test.
+        binary(0xcb000000,balance,balance,v);
+        binary(0xaa000000,edge,zr,ptr);
+        emit(0xf9000000|((offsetof(Registers,ip)/8)<<10)|(file<<5)|a);
+        emit(0xd61f0000|(u<<5)); // BR X8, with W13 still holding live flags
+        const u32 ops[]={0xb4000000|edge,0xb4000000|ptr,0x54000001,0xb4000000|u,0x54000003};
+        for(unsigned i=0;i<miss.size();++i)
+            out.patch(miss[i],ops[i]|(((out.used-miss[i])/4)<<5));
     }
     void address(const Node& node,unsigned i) {
         auto& t=node.insn;
@@ -564,15 +629,26 @@ struct A64 {
         load(b,file,t.a*8,n);
         if(compare)load(u,file,AX*8);
         emit(0xd5033bbf); // DMB ISH
-        emit(0x085ffc00|size(n)|(ptr<<5)|a); // LDAXR
-        if(add)binary(wide|0x0b000000,result,a,b);
-        if(compare){
-            binary(wide|0x6b000000,zr,u,a);
-            emit(wide|0x1a800000|(a<<16)|(b<<5)|result); // CSEL result,b,a,EQ
+        if(lse){
+            // Same alignment, permission, code-page and DMB checks as the
+            // exclusive pair. Preserve the full original RAX in X8.
+            if(compare){
+                binary(0xaa000000,a,zr,u);
+                emit(0x08e0fc00|size(n)|(a<<16)|(ptr<<5)|b); // CASAL
+            }else{
+                emit((add?0x38e00000:0x38e08000)|size(n)|(b<<16)|(ptr<<5)|a); // LDADDAL / SWPAL
+            }
+        }else{
+            emit(0x085ffc00|size(n)|(ptr<<5)|a); // LDAXR
+            if(add)binary(wide|0x0b000000,result,a,b);
+            if(compare){
+                binary(wide|0x6b000000,zr,u,a);
+                emit(wide|0x1a800000|(a<<16)|(b<<5)|result); // CSEL result,b,a,EQ
+            }
+            emit(0x0800fc00|size(n)|(v<<16)|(ptr<<5)|(add||compare?result:b)); // STLXR
+            binary(0x6b000000,zr,v,zr);
+            bail(1,i,node.at);
         }
-        emit(0x0800fc00|size(n)|(v<<16)|(ptr<<5)|(add||compare?result:b)); // STLXR
-        binary(0x6b000000,zr,v,zr);
-        bail(1,i,node.at);
         emit(0xd5033bbf);
         if(compare){
             binary(0xaa000000,b,zr,a);
@@ -831,6 +907,7 @@ struct A64 {
     }
     void generate(const Translator::Plan& p){
         shared=p.shared;
+        unsigned entry=out.used;
         emit(0xd503245f); // BTI c
         // No other core is running and every store rejects this code
         // page, including virtual aliases. All memory and forward-branch
@@ -838,12 +915,21 @@ struct A64 {
         repeat=!shared && p.count>=2 && p.jump==-i32(p.length) &&
                (p.nodes[p.count-1].insn.kind==Op::Cond ||
                 p.nodes[p.count-1].insn.kind==Op::Jump);
-        if(repeat){
+        out.edge=!shared && !repeat && p.condition && p.count>=2;
+        if(out.edge){
+            freeRegs&=~((1u<<edge)|(1u<<balance));
+            binary(0xaa000000,edge,zr,4);
+            binary(0x2a000000,balance,zr,3);
+        }else if(repeat){
             freeRegs&=~((1u<<credit)|(1u<<repeats));
             binary(0x2a000000,credit,zr,3); // W3: remaining instruction credit
             literal(repeats,0);
         }
         load(status,file,offsetof(Registers,flags),4);
+        if(out.edge){
+            if(out.used-entry!=Translator::Buffer::edgeOffset){out.good=false;return;}
+            emit(0xd503249f); // BTI j
+        }
         unsigned head=out.used;
         Nzcv producer=Nzcv::None;
         for(unsigned i=0;i<p.count && out.good;++i){
@@ -869,6 +955,7 @@ struct A64 {
             emit(0x11000400|(repeats<<5)|repeats);
             emit(0x14000000|(((head-out.used)>>2)&0x03ffffff));
         }
+        if(out.edge)tail(p);
         finish(p.count,p.length);
         unsigned last=~0u,target=0;
         for(unsigned i=0;i<nExit && out.good;++i){
@@ -893,8 +980,9 @@ struct A64 {
 };
 } // namespace layer
 
-bool Translator::a64(const Plan& p,Buffer& code){
+bool Translator::a64(const Plan& p,Buffer& code,bool allowLse){
     A64 emitter{code};
+    emitter.lse=allowLse && haveLse();
     emitter.generate(p);
     return code.good;
 }

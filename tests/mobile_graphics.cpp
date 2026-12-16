@@ -14,6 +14,11 @@
 using namespace layer;
 using namespace layer::gfx;
 
+// android_bench also builds this file with the baseline engine headers.
+template<class Gpu> static void finishRing(Gpu& gpu,Bytes& ram){
+    if constexpr(requires{gpu.poll(ram,true);})gpu.poll(ram,true);
+}
+
 // Measure the queue handoff, not rasterization. Each SUBMIT contains one
 // NOP. Reuse the same descriptors; the used index wraps during the run.
 static void ring(){
@@ -49,6 +54,7 @@ static void ring(){
                 put16(ram.data()+avail+2,n);
                 wr(0x100,2,0);
             }
+            finishRing(gpu,ram); // Include completion and all used-ring writes.
             auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
             ensure(le16(ram.data()+used+2)==n && !gpu.errors() && gpu.renderer()->stats().batches==gpu.requests()-1,"queue");
             t=double(ns)/total/1000.;

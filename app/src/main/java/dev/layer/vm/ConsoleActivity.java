@@ -487,6 +487,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
 
     private void execute() {
         long handle = 0;
+        FrameHints hints = Build.VERSION.SDK_INT >= 31 && guest.gpuMode() == 2
+                && guest.maxMips == 0 ? new FrameHints() : null;
         try {
             android.app.ActivityManager info = getSystemService(android.app.ActivityManager.class);
             android.app.ActivityManager.MemoryInfo mem = new android.app.ActivityManager.MemoryInfo();
@@ -524,6 +526,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             }
             int batch = pacer.batch(serialInput && !screenRequested);
             int lastMode = restored ? -2 : -1, lastPointer = -1;
+            boolean queueSeen = false;
             while (!quit || saving) {
                 if (saving) {
                     try {
@@ -542,6 +545,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     }
                 }
                 if (!foreground || paused) {
+                    if (hints != null) hints.close();
                     pacer.reset();
                     meter.pause();
                     gate.await(() -> !quit && !saving && (!foreground || paused));
@@ -578,12 +582,18 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                                 loadingInfo.setText(bootInfo());
                         });
                     if(guest.gpuMode()==2) {
+                        if (hints != null) hints.update(this, handle);
+                        if (!queueSeen && Core.queued(handle) > 0) {
+                            android.util.Log.i("LayerHints", "Deferred GPU queue active");
+                            queueSeen = true;
+                        }
                         draws=Core.draws(handle);
                         readbacks=Core.readbacks(handle);
                         graphicsErrors=Core.graphicsErrors(handle);
                     }
                 }
                 boolean damage = showVideo && (runState & Core.DISPLAY_DIRTY) != 0;
+                boolean presented = false;
                 if (!posted.get() && pacer.frame(finished, animated, result == 1, result >= 2, damage)) {
                     byte[] data = Core.frame(handle);
                     if (source == 1 && data != null) {
@@ -606,6 +616,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                     final int[] bitmap=video;
                     final GpuScreen surface=gl?gpu:null;
                     if (rows != 0) {
+                        presented = showVideo;
                         pacer.presented(finished);
                         seenScreen = true;
                     }
@@ -646,6 +657,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                         });
                     }
                 }
+                if (hints != null) hints.sample(System.nanoTime() - start, presented, result != 0);
                 if (result >= 2) {
                     if (result == 3)
                         title = "来宾请求重启";
@@ -664,6 +676,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
         } catch (Exception e) {
             problem = e.getMessage() == null ? "无法启动镜像" : e.getMessage();
         } finally {
+            if (hints != null) hints.close();
             if (handle != 0)
                 Core.close(handle);
             ended = true;

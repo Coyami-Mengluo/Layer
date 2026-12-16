@@ -109,6 +109,7 @@ void Pic::out(bool data, u8 v) {
 }
 
 void Machine::irq(int n) {
+    if(cluster)cluster->reschedule();
     if (n < 8)
         master.pending |= 1 << n;
     else {
@@ -204,6 +205,8 @@ u32 Machine::pitCounter() const {
 }
 
 void Machine::clocks() {
+    if(blocks.gpu.busy() && blocks.gpu.poll(ram) && blocks.gpu.irq()>=0)
+        irq(blocks.gpu.irq());
     if (ticks >= nextTick) {
         irq(0);
         if (pitMode == 2 || pitMode == 3)

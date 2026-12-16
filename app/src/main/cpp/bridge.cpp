@@ -284,6 +284,17 @@ JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_readbacks(JNIEnv*,jclass,jlong ke
     auto* driver=handle(key).vm.gpu().renderer();
     return driver?jlong(driver->stats().readbacks):0;
 }
+JNIEXPORT jintArray JNICALL Java_dev_layer_vm_Core_performanceThreads(JNIEnv* env,jclass,jlong key){
+    jint tids[maxCores+2];
+    auto n=handle(key).vm.performanceThreads(tids);
+    auto out=env->NewIntArray(n);
+    if(out)env->SetIntArrayRegion(out,0,n,tids);
+    return out;
+}
+JNIEXPORT jlong JNICALL Java_dev_layer_vm_Core_queued(JNIEnv*,jclass,jlong key){
+    auto* driver=handle(key).vm.gpu().renderer();
+    return driver?jlong(driver->stats().queued):0;
+}
 JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_video(JNIEnv* e, jclass, jlong key, jintArray pixels,
                                                     jboolean refresh) {
     auto& session=handle(key);

@@ -65,11 +65,34 @@ inline void checkGraphicsQueue(){
     add(0x207);kick();
     ensure(gpu.renderer()->stats().handoffs==2 && le16(ram.data()+used+2)==count,
            "single 3D request after drain");
+    // Single unfenced transfers and submissions have private snapshots.
+    // The producer can run ahead, but the EGL thread cannot touch the ring.
+    auto* upload=add(0x205);
+    put32(upload-20,0);
+    put32(upload+12,2);put32(upload+16,2);put32(upload+20,1);put32(upload+32,1);
+    for(unsigned i=0;i<16;++i)ram[pixels+i]=u8(i+71);
+    kick();
+    ensure(gpu.busy() && le16(ram.data()+used+2)==count-1,"premature GPU completion");
+    std::fill_n(ram.data()+pixels,16,0);
+    auto* invalid=add(0x207);
+    put32(invalid-20,0);put32(invalid,4);put32(invalid+8,255);
+    kick();
+    put32(invalid+8,0); // hostile rewrite after the doorbell
+    auto* valid=add(0x207);
+    put32(valid-20,0);put32(valid,4);
+    kick();
+    auto* readback=add(0x206);
+    put32(readback+12,2);put32(readback+16,2);put32(readback+20,1);put32(readback+32,1);
+    kick();
+    ensure(!gpu.busy() && gpu.renderer()->stats().queued==3 && le16(ram.data()+used+2)==count &&
+           le32(ram.data()+replies+11*32)==0x1205 && le32(ram.data()+replies+12*32)==0x1100 &&
+           le64(ram.data()+replies+13*32+8)==fence+13,"deferred ordering, errors and fence");
+    for(u8 i=0;i<16;++i)ensure(ram[pixels+i]==71+i,"async DMA snapshot");
     add(0x207);add(0x207);
     put16(ram.data()+32*(count-1)+14,2*(count-1)); // cyclic descriptor
     kick();
     ensure(le16(ram.data()+used+2)==count-1 && (gpu.load(bar+20,1)&64) &&
-           (gpu.load(bar+0x200,1)&2) && gpu.errors()==3,"partial 3D queue failure");
+           (gpu.load(bar+0x200,1)&2) && gpu.errors()==4,"partial 3D queue failure");
     wr(20,1,0);
     std::cout<<"EGL grouped control queue, fences, DMA aliases and partial errors OK\n";
 }
@@ -195,6 +218,50 @@ inline void checkGraphicsHandles(Pipeline& p){
     std::cout<<"EGL colliding handles, deletion and attachment lifetime OK\n";
 }
 
+// Cast a window onto alternating scanout targets. Each target has a
+// different previous rectangle. Restore that area, redraw the window, then
+// switch back from the default draw FBO and check all four borders.
+inline void checkResize(Pipeline& p){
+    constexpr u32 w=127,h=91;
+    p.traffic=4u<<20;
+    p.context(1,true);
+    auto& ctx=p.contexts.at(1);
+    for(u32 id:{1,2,3,4}){
+        const u32 image[]={id,2,67,0,w,h,1,1,0,0,0};
+        p.create(reinterpret_cast<const u8*>(image));
+        p.reference(1,id,true);
+        auto& data=p.find(id).pixels;
+        std::fill(data.begin(),data.end(),id==2?0xee:0x17);
+    }
+    struct Box {u32 x,y,width,height;};
+    Box old[2]={{0,0,w,h},{0,0,w,h}};
+    const Box sequence[]={{13,7,47,41},{43,20,84,71},{0,0,w,h},{1,1,w-2,h-2},
+                          {60,12,67,20},{0,0,w,h},{0,0,w,h},{17,2,37,29}};
+    Bytes pixels(w*h*4);
+    unsigned frame=0;
+    for(auto box:sequence){
+        unsigned slot=frame++%2,id=slot+3;
+        auto paint=[&](u32 src,Box r){
+            const u32 copy[]={id,0,r.x,r.y,0,src,0,0,0,0,r.width,r.height,1};
+            p.blit(ctx,copy,true);
+        };
+        paint(1,old[slot]);
+        paint(2,box);
+        old[slot]=box;
+        p.gl.BindFramebuffer(0x8ca9,0);
+        p.drawBound=false;
+        p.attachRead(p.find(id).texture,0);
+        p.scan(id,pixels,0,0,w,h);
+        for(u32 y=0;y<h;++y)for(u32 x=0;x<w;++x){
+            bool inside=x-box.x<box.width && y-box.y<box.height;
+            ensure(le32(pixels.data()+4*(w*y+x))==(inside?0xeeeeeeeeu:0x17171717u),
+                   "residual pixels after resize");
+        }
+    }
+    p.reset();
+    std::cout<<"EGL resize, alternating scanout targets and damage edges OK\n";
+}
+
 // Exercise the real EGL implementation. CPU copies intentionally contain
 // zeros when the render targets have already been cleared to red and green.
 inline void checkGraphicsTransfers(){
@@ -311,5 +378,6 @@ inline void checkGraphicsTransfers(){
     std::cout<<"EGL subimage, scanout, split DMA, channel order and mip levels OK\n";
     checkGraphicsCaches(p);
     checkGraphicsHandles(p);
+    checkResize(p);
 }
 } // namespace layer::gfx

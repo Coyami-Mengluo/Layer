@@ -23,7 +23,9 @@ struct TranslationTest {
 
     u32 arm(const Translator::Plan& p,const Registers& initial,unsigned unmap=0,bool lose=false,unsigned credit=0){
         Translator::Buffer binary;
-        check(Translator::a64(p,binary),"AArch64 generation");
+        // The modeled guest CPU is ARMv8.0. Exercise LDAXR/STLXR here
+        // (including lost reservations), and the actual host path in verify.
+        check(Translator::a64(p,binary,false),"AArch64 generation");
         auto ram=m3->ram.data();
         std::memcpy(ram+armCode,binary.bytes.data(),binary.used);
         std::memcpy(ram+armFile,&initial,sizeof(initial));
@@ -37,6 +39,7 @@ struct TranslationTest {
         sim.x[1]=Arm64::base+armTable;
         sim.x[2]=2;
         sim.x[3]=credit;
+        sim.x[4]=0; // standalone native call, no linked successor
         sim.x[30]=0;
         sim.pc=Arm64::base+armCode;
         for(unsigned i=0;sim.pc && i<2400;++i){
@@ -926,7 +929,7 @@ struct TranslationTest {
         check(arena.expired(first) && !arena.ready(first) && arena.ready(last),
               "JIT unit did not retire on wrap");
     }
-    void pageChain(){
+    void shortNearTrace(){
         auto machine=std::make_unique<Machine>(4);
         machine->translateBlocks=true;
         LongCpu cpu{*machine,guest,0};
@@ -945,11 +948,11 @@ struct TranslationTest {
         }
         cpu.ip=guest;cpu.entering=true;cpu.q[AX]=0;
         unsigned n=cpu.accelerate(1025);
-        check(n>=1001 && n<=1025 && cpu.translationStats().linked>250 &&
-              cpu.q[AX]==2*(n/6)+(n%6!=0),"exclusive linked count");
+        check(n>=1001 && n<=1025 && cpu.translationStats().linked==0 &&
+              cpu.q[AX]==2*(n/6)+(n%6!=0),"near trace retirement");
         ram[guest+21]=0;
         cpu.ip=guest;cpu.entering=true;
-        check(cpu.accelerate(512)==2 && cpu.ip==guest+12,"chain persisted across source edit");
+        check(cpu.accelerate(512)==0 && cpu.ip==guest,"near trace persisted across source edit");
         ram[guest+21]=0xff;
         std::atomic<u32> gate{1};
         cpu.gate=&gate;
@@ -965,6 +968,85 @@ struct TranslationTest {
         cpu.ip=guest;cpu.entering=true;
         check(cpu.accelerate(512)==2 && cpu.ip==guest+12,"bus request ignored");
         cpu.gate=nullptr;
+    }
+    void pageChain(){
+        auto machine=std::make_unique<Machine>(4);
+        machine->translateBlocks=true;
+        LongCpu cpu{*machine,guest,0};
+        cpu.enableTranslation();
+        (void)cpu.translate(guest,false,false,true);
+        check(cpu.selectCodePage(),"chain execute mapping");
+        auto* ram=machine->ram.data();
+        // Skip more than the maximum trace gap to force a pair of
+        // linked entries. The last byte lies outside the lookup key.
+        const u8 first[]={0x48,0xff,0xc0,0xe9,40,0,0,0};
+        const u8 second[]={0x48,0xff,0xc0,0x90,0x90,0xe9,0xc6,0xff,0xff,0xff};
+        std::memcpy(ram+guest,first,sizeof(first));
+        std::memcpy(ram+guest+48,second,sizeof(second));
+        for(unsigned i=0;i<320;++i){
+            cpu.ip=guest+(i%2)*48;
+            cpu.blocks->execute(cpu,24);
+        }
+        cpu.ip=guest;cpu.entering=true;cpu.q[AX]=0;
+        unsigned n=cpu.accelerate(1025);
+        check(n>=1001 && n<=1025 && cpu.translationStats().linked>250 &&
+              cpu.q[AX]==2*(n/6)+(n%6!=0),"exclusive linked count");
+#if defined(__aarch64__)
+        check(cpu.translationStats().nativeLinks>250,"no native inter-block branches");
+#endif
+        for(unsigned limit=24;limit<155;++limit){
+            cpu.ip=guest;cpu.entering=true;cpu.q[AX]=0;
+            auto old=cpu.translationStats();
+            auto used=cpu.accelerate(limit);
+            auto now=cpu.translationStats();
+            check(used<=limit && used+24>limit && now.instructions-old.instructions==used &&
+                  (used%6==0 || used%6==2) && cpu.ip==guest+(used%6?48:0) &&
+                  cpu.q[AX]==2*(used/6)+(used%6!=0),"native chain retirement");
+        }
+        ram[guest+57]=0;
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)==2 && cpu.ip==guest+48,"chain persisted across source edit");
+        ram[guest+57]=0xff;
+        std::atomic<u32> gate{1};
+        cpu.gate=&gate;
+        for(unsigned i=0;i<320;++i){
+            cpu.ip=guest+(i%2)*48;
+            cpu.blocks->execute(cpu,24);
+        }
+        auto linked=cpu.translationStats().linked;
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)>=488 && cpu.translationStats().linked==linked,
+              "parallel execution reused exclusive links");
+        gate.store(busRequest+1);
+        cpu.ip=guest;cpu.entering=true;
+        check(cpu.accelerate(512)==2 && cpu.ip==guest+48,"bus request ignored");
+        cpu.gate=nullptr;
+    }
+    void linkedGuard(){
+        auto machine=std::make_unique<Machine>(4);
+        machine->translateBlocks=true;
+        LongCpu cpu{*machine,guest,0};
+        cpu.enableTranslation();
+        (void)cpu.translate(guest,false,false,true);
+        (void)cpu.ramPage(data,false);
+        check(cpu.selectCodePage(),"linked guard execute page");
+        auto* ram=machine->ram.data();
+        const u8 read[]={0x48,0x8b,0x06,0xe9,40,0,0,0};
+        const u8 step[]={0x48,0x83,0xc6,8,0x48,0xff,0xc9,0xe9,0xc4,0xff,0xff,0xff};
+        std::memcpy(ram+guest,read,sizeof(read));
+        std::memcpy(ram+guest+48,step,sizeof(step));
+        for(unsigned i=0;i<320;++i){
+            cpu.ip=guest+(i%2)*48;cpu.q[SI]=data;
+            cpu.blocks->execute(cpu,24);
+        }
+        cpu.ip=guest;cpu.entering=true;cpu.q[SI]=data+4096-32;cpu.q[CX]=4;cpu.flags=2;
+        put64(ram+data+4096-8,0x9512);
+        // The fourth DEC sets ZF. The next load must fail before retiring
+        // anything and must preserve those predecessor flags.
+        unsigned n=cpu.accelerate(512);
+        check(n==20 && !cpu.entering && cpu.ip==guest && cpu.q[CX]==0 &&
+              cpu.q[SI]==data+4096 && cpu.q[AX]==0x9512 && (cpu.flags&ZF),
+              "linked first-instruction guard clobbered flags or IP");
     }
     void armFaults(){
         auto vm=std::make_unique<Machine>(4);
@@ -1041,7 +1123,7 @@ struct TranslationTest {
         loop();
         forwardJumps();
         arenaPages();
-        pageChain();
+        shortNearTrace();pageChain();linkedGuard();
         sourceValidation(false);sourceValidation(true);
         m2->translateBlocks=true;
         native.enableTranslation();

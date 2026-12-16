@@ -28,6 +28,8 @@ final class Core {
     static native boolean window(long handle,android.view.Surface surface) throws IOException;
     static native int publish(long handle,java.nio.ByteBuffer pointer,boolean refresh) throws IOException;
     static native long readbacks(long handle);
+    static native int[] performanceThreads(long handle);
+    static native long queued(long handle);
     static native int online(long handle);
     static native long translated(long handle);
     static native long draws(long handle);

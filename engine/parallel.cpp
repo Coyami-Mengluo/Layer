@@ -1,6 +1,23 @@
 #include "vm.h"
+#ifdef __ANDROID__
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 namespace layer {
+#ifdef __ANDROID__
+// Called on the VM thread between dispatches. Lane threads remain alive
+// until cluster teardown, even when a guest CPU is temporarily offline.
+unsigned Machine::performanceThreads(std::span<int> ids){
+    unsigned count=0;
+    auto add=[&](int tid){if(tid>0 && count<ids.size())ids[count++]=tid;};
+    add(gettid());
+    if(auto* scene=gpu().renderer())add(scene->threadId());
+    if(cluster)for(auto& lane:cluster->lanes)
+        if(lane.thread.joinable())add(pthread_gettid_np(lane.thread.native_handle()));
+    return count;
+}
+#endif
 namespace {
 // The backing allocation is page aligned. During a concurrent slice all
 // overlapping RAM accesses, including instruction fetch and page-table walks,

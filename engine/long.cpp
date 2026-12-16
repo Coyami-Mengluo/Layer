@@ -63,6 +63,7 @@ void LongCpu::storePhysical(u32 addr, int n, u64 value) {
     if (group && (addr & ~4095u) == LocalApic::base && n == 4) {
         unsigned offset = addr & 4095;
         group->local[core].write(offset,u32(value),clock());
+        if(offset==0x320 || offset==0x380 || offset==0x3e0)group->reschedule();
         if (offset==0x300 && group->local[core].enabled)
             group->send(core,u32(value));
         return;
@@ -1665,8 +1666,10 @@ void LongCpu::slice(unsigned budget) {
     }
     if (reserved) release();
     while (completed<budget && !asleep && (gate || !bus.stopped)) {
-        if (gate && (!(completed&15) || (fastBlocks && entering)) && gate->load(std::memory_order_relaxed)>=busRequest)
+        if (gate && (!(completed&15) || (fastBlocks && entering)) && gate->load(std::memory_order_relaxed)>=busRequest){
             checkpoint();
+            if(group && group->interrupted)break;
+        }
         if(fastBlocks && entering && !inhibit){
             if(userTickMask && !tickMask && (cs&3)==3)tickMask=userTickMask;
             unsigned left=budget-completed;
@@ -1701,7 +1704,7 @@ void LongCpu::slice(unsigned budget) {
             fail(e.what());
         }
         if (reserved) {
-            bool stop=bus.stopped;
+            bool stop=bus.stopped || (group && group->interrupted);
             release();
             if (stop) break;
         }

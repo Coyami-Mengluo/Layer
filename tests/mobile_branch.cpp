@@ -1,7 +1,6 @@
 // ARM64 phone probe. Both guests run the same twelve x86 instructions per
 // iteration with identical target addresses. Neither guest touches shared RAM.
-// The short forward jump can be traced by the current translator. The near
-// jump takes the ordinary two-block path even after the lookup cache warms.
+// Exercise both trace encodings and a displacement outside the trace window.
 #include "vm.h"
 #include <chrono>
 #include <iostream>
@@ -9,6 +8,11 @@
 using namespace layer;
 namespace {
 constexpr unsigned rounds=1u<<22;
+
+template<class Stats> u64 nativeLinks(const Stats& stats){
+    if constexpr(requires{stats.nativeLinks;})return stats.nativeLinks;
+    return 0;
+}
 
 u32 expected(){
     u32 x=1234;
@@ -20,7 +24,7 @@ u32 expected(){
     return x;
 }
 
-void run(Image& image,Disk& disk,const Boot& profile,bool shortJump,u32 reference){
+void run(Image& image,Disk& disk,const Boot& profile,unsigned form,u32 reference){
     Machine vm(64);
     vm.translateBlocks=true;
     vm.boot(image,disk,profile);
@@ -29,9 +33,10 @@ void run(Image& image,Disk& disk,const Boot& profile,bool shortJump,u32 referenc
     const auto loop=code.size();
     // MOV EDX,EAX / SHL EDX,13 / XOR EAX,EDX / MOV EDX,EAX / SHR EDX,17
     code.insert(code.end(),{0x89,0xc2,0xc1,0xe2,13,0x31,0xd0,0x89,0xc2,0xc1,0xea,17});
-    if(shortJump)code.insert(code.end(),{0xeb,7,0x90,0x90,0x90});
-    else code.insert(code.end(),{0xe9,4,0,0,0});
-    code.insert(code.end(),4,0x90);
+    const u8 gap=form==2?40:4;
+    if(form==1)code.insert(code.end(),{0xeb,7,0x90,0x90,0x90});
+    else code.insert(code.end(),{0xe9,gap,0,0,0});
+    code.insert(code.end(),gap,0x90);
     // XOR EAX,EDX / MOV EDX,EAX / SHL EDX,5 / XOR EAX,EDX / DEC ECX / JNZ
     code.insert(code.end(),{0x31,0xd0,0x89,0xc2,0xc1,0xe2,5,0x31,0xd0,0xff,0xc9,0x75});
     code.push_back(u8(loop-code.size()-1));
@@ -44,7 +49,8 @@ void run(Image& image,Disk& disk,const Boot& profile,bool shortJump,u32 referenc
     if(!vm.halted || vm.stopped || stats.unavailable || stats.instructions<11u*rounds ||
        le32(vm.ram.data()+0x40000)!=reference || vm.steps!=12u*rounds+5)
         throw Error("branch probe failed: "+vm.error+" "+vm.status());
-    std::cout<<(shortJump?"rel8":"rel32")<<" steps="<<vm.steps<<" linked="<<stats.linked
+    std::cout<<(form==2?"separate":form?"rel8":"rel32")<<" steps="<<vm.steps
+             <<" linked="<<stats.linked<<" native="<<nativeLinks(stats)
              <<" MIPS="<<vm.steps/seconds/1e6<<" checksum="<<reference<<std::endl;
 }
 }
@@ -58,7 +64,7 @@ int main(int argc,char** argv){
         if(!profile.longKernel || profile.arm64)throw Error("expected direct64.bin");
         auto reference=expected();
         for(int i=0;i<3;++i)
-            for(bool form:{false,true,true,false})run(image,disk,profile,form,reference);
+            for(unsigned form:{0,1,2,2,1,0})run(image,disk,profile,form,reference);
     }catch(const std::exception& e){
         std::cerr<<e.what()<<"\n";
         return 2;

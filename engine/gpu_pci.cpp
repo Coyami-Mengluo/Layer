@@ -82,6 +82,8 @@ u64 VirtGpu::load(u32 address,int width) const {
 void VirtGpu::reset(){
     disableScanout();
     if(scene)scene->reset();
+    for(auto& slot:pending)slot.work.reset();
+    first=waiting=0;
     rings[0]=rings[1]=Ring{};
     select=status=isr=0;
     deviceBank=driverBank=accepted[0]=accepted[1]=0;
@@ -131,20 +133,19 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
        (q.used&3) || !inside(ram,q.desc,16*q.size) || !inside(ram,q.available,4+2*q.size) ||
        !inside(ram,q.used,4+8*q.size))return invalid();
     auto* available=ram.data()+q.available;
-    auto* used=ram.data()+q.used;
     unsigned count=u16(le16(available+2)-q.read);
-    if(count>q.size)return invalid();
+    if(!count)return;
+    const bool defer=!which && count==1 && scene && (accepted[0]&virgl);
+    // A grouped drain executes on the EGL owner and may access DMA or
+    // dependent resources. Complete prior replies on the bus before it.
+    if(waiting)poll(ram,!defer || waiting==pending.size());
+    if(count+u16(q.read-q.written)>q.size)return invalid();
     auto drain=[&]{
         Bytes packet;
         while(count--){
             u16 head=le16(available+4+(q.read%q.size)*2);
-            u32 bytes=0;
-            if(!submit(which==1,q,head,ram,bytes,packet))return invalid();
-            auto* dest=used+4+(q.written%q.size)*8;
-            put32(dest,head); put32(dest+4,bytes);
-            ++q.read;++q.written;
-            put16(used+2,q.written);
-            if(!(le16(available)&1))isr|=1;
+            if(!submit(which==1,q,head,ram,packet,defer))return invalid();
+            ++q.read;
         }
     };
     // The bus is held throughout. Keep descriptor fetch, DMA, fence reply
@@ -154,10 +155,104 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
     else drain();
 }
 
+void VirtGpu::complete(Ring& q,u16 head,u32 bytes,std::span<u8> ram){
+    auto* used=ram.data()+q.used;
+    auto* dest=used+4+(q.written%q.size)*8;
+    put32(dest,head);put32(dest+4,bytes);
+    put16(used+2,++q.written);
+    if(!(le16(ram.data()+q.available)&1))isr|=1;
+}
+
+// Only the bus owner accesses guest RAM. No request is acknowledged on
+// enqueue. A malformed submit gets the same error as a synchronous call.
+bool VirtGpu::poll(std::span<u8> ram,bool wait){
+    bool published=false;
+    while(waiting){
+        auto& slot=pending[first];
+        if(!slot.work->done.load(std::memory_order_acquire)){
+            if(!wait)break;
+            scene->wait(*slot.work);
+        }
+        auto& q=rings[0];
+        if(!inside(ram,q.used,4+8*q.size) || !inside(ram,q.available,4+2*q.size))
+            throw Error("3D completion ring bounds");
+        u8 reply[24]{};
+        if(!slot.work->ok)++rejected;
+        put32(reply,slot.work->ok?0x1100:0x1205);
+        unsigned sent=0;
+        for(auto dest:slot.replies){
+            if(!dest.length || dest.length>24-sent || !inside(ram,dest.address,dest.length))
+                throw Error("3D completion bounds");
+            std::memcpy(ram.data()+dest.address,reply+sent,dest.length);
+            sent+=dest.length;
+            if(sent==24)break;
+        }
+        complete(q,slot.head,sent,ram);
+        slot.work.reset();
+        first=(first+1)%pending.size();
+        --waiting;
+        published=true;
+    }
+    return published;
+}
+
+// Single, unfenced requests only. Higher mip levels, oversized uploads
+// and readbacks take the original synchronous path. Copy the actual rows
+// without carrying guest addresses, padding or scatter lists to EGL.
+std::shared_ptr<gfx::Work> VirtGpu::snapshot(const Bytes& packet,std::span<const u8> ram){
+    auto* p=packet.data();
+    if(packet.size()<32 || le32(p+4))return {};
+    u32 op=le32(p);
+    if(op==0x207){
+        auto size=le32(p+24);
+        if(!size || size%4 || size>packet.size()-32)return {};
+        auto job=std::make_shared<gfx::Work>();
+        job->id=le32(p+16);
+        job->data.assign(p+32,p+32+size);
+        return job;
+    }
+    if((op!=0x205 && op!=0x105) || packet.size()<(op==0x205?72u:56u))return {};
+    const bool three=op==0x205;
+    auto id=le32(p+(three?56:48));
+    auto it=objects.find(id);
+    if(it==objects.end() || !it->second.uploadBytes)return {};
+    auto& image=it->second;
+    if(three && (le32(p+32) || le32(p+44)!=1 || le32(p+60)))return {};
+    Rect rect{le32(p+24),le32(p+28),le32(p+(three?36:32)),le32(p+(three?40:36))};
+    if(!image.fits(rect))return {};
+    u64 bytes=u64(rect.w)*image.uploadBytes;
+    u64 stride=three?le32(p+64):0;
+    if(!stride)stride=u64(image.w)*image.uploadBytes;
+    u64 offset=le64(p+(three?48:40));
+    if(bytes>packetLimit/rect.h || stride<bytes || offset>byteLimit)return {};
+    auto job=std::make_shared<gfx::Work>();
+    job->upload=true;
+    job->id=id;
+    job->box={rect.x,rect.y,0,rect.w,rect.h,1,0,0,u32(bytes),0};
+    job->data.resize(bytes*rect.h);
+    size_t index=0;
+    u64 base=0;
+    for(unsigned y=0;y<rect.h;++y){
+        u64 at=offset+stride*y,copied=0;
+        while(copied<bytes){
+            while(index<image.pages.size() && at-base>=image.pages[index].length)
+                base+=image.pages[index++].length;
+            if(index==image.pages.size())return {};
+            auto part=image.pages[index];
+            if(!inside(ram,part.address,part.length))return {};
+            auto take=std::min<u64>(bytes-copied,part.length-(at-base));
+            std::memcpy(job->data.data()+y*bytes+copied,ram.data()+part.address+(at-base),take);
+            at+=take;copied+=take;
+        }
+    }
+    return job;
+}
+
 // Snapshot the complete descriptor chain and input packet before responding.
 // Rings are untrusted. Re-read neither descriptor lengths nor destinations
 // after writing a response, even if the guest aliases ring memory.
-bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes,Bytes& packet){
+bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& packet,bool defer){
+    const u16 request=head;
     std::array<Segment,slots> dest;
     std::array<bool,slots> seen{};
     unsigned buffers=0;
@@ -182,14 +277,33 @@ bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes,
         head=le16(d+14);
     }
     if(packet.size()<24 || (!pointer && room<24))return false;
+    if(defer){
+        if(auto work=snapshot(packet,ram)){
+            auto& slot=pending[(first+waiting)%pending.size()];
+            unsigned left=24,num=0;
+            for(unsigned i=0;i<buffers && left;++i){
+                unsigned n=std::min(left,dest[i].length);
+                if(n)slot.replies[num++]={dest[i].address,n};
+                left-=n;
+            }
+            if(left)return false;
+            slot.head=request;
+            scene->enqueue(work);
+            slot.work=std::move(work);
+            ++waiting;++submitted;
+            return true;
+        }
+        if(waiting)poll(ram,true);
+    }
     Bytes answer=execute(packet,pointer,ram);
     if(answer.size()>room)return false;
-    bytes=0;
+    u32 bytes=0;
     for(unsigned i=0;i<buffers && bytes<answer.size();++i){
         auto n=std::min<size_t>(dest[i].length,answer.size()-bytes);
         std::memcpy(ram.data()+dest[i].address,answer.data()+bytes,n);
         bytes+=u32(n);
     }
+    complete(q,request,bytes,ram);
     return true;
 }
 } // namespace layer

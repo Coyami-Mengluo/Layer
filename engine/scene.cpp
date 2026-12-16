@@ -4,6 +4,9 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 namespace layer::gfx {
 void Scene::capabilities(u8* out){
@@ -30,6 +33,9 @@ struct Scene::Owner {
     std::mutex mutex;
     std::condition_variable wake,finished;
     Request* loan=nullptr;
+    std::array<std::shared_ptr<Work>,Scene::depth> queue;
+    unsigned head=0,count=0;
+    int tid=0;
     std::exception_ptr exception;
     bool running=false,quit=false,ok=false;
     std::string renderer,message;
@@ -54,12 +60,13 @@ struct Scene::Owner {
         wake.notify_one();
         worker.join();
     }
-    bool execute(Request& request){
+    template<class Job> bool execute(Job&& request){
         try{
             request(*active);
             return true;
         }catch(const std::exception& e){
             ++active->stats.errors;
+            std::lock_guard guard(mutex);
             message=e.what();
             if(active->trace && active->stats.errors<150)
                 std::fprintf(stderr,"Layer 3D: %s\n",message.c_str());
@@ -71,11 +78,32 @@ struct Scene::Owner {
             Pipeline pipeline;
             active=&pipeline;
             std::unique_lock lock(mutex);
+#if defined(__ANDROID__)
+            tid=gettid();
+#endif
             renderer=pipeline.gl.name;
             running=true;
             finished.notify_one();
             for(;;){
-                wake.wait(lock,[&]{return loan || quit;});
+                wake.wait(lock,[&]{return loan || count || quit;});
+                if(count){
+                    auto work=std::move(queue[head]);
+                    head=(head+1)%queue.size();
+                    --count;
+                    lock.unlock();
+                    ++pipeline.stats.queued;
+                    work->ok=execute([&](Pipeline& p){
+                        if(work->upload){
+                            Segment src{0,u32(work->data.size())};
+                            p.transfer(work->id,work->box,{&src,1},work->data,true);
+                        }else p.submit(work->id,work->data);
+                    });
+                    lock.lock();
+                    stats=pipeline.stats;
+                    work->done.store(true,std::memory_order_release);
+                    finished.notify_all();
+                    continue;
+                }
                 if(quit)return;
                 auto* current=loan;
                 lock.unlock();
@@ -108,6 +136,19 @@ struct Scene::Owner {
 
 Scene::Scene():owner(std::make_unique<Owner>()){}
 Scene::~Scene()=default;
+int Scene::threadId()const{return owner->tid;}
+void Scene::enqueue(const std::shared_ptr<Work>& work){
+    std::lock_guard lock(owner->mutex);
+    if(owner->exception)std::rethrow_exception(owner->exception);
+    ensure(owner->count<depth && !owner->loan,"3D queue overflow");
+    owner->queue[(owner->head+owner->count++)%depth]=work;
+    owner->wake.notify_one();
+}
+void Scene::wait(const Work& work){
+    std::unique_lock lock(owner->mutex);
+    owner->finished.wait(lock,[&]{return work.done.load(std::memory_order_acquire) || owner->exception;});
+    if(owner->exception)std::rethrow_exception(owner->exception);
+}
 void Scene::drain(const std::function<void()>& requests){
     std::exception_ptr failed;
     owner->call([&](Pipeline&){
@@ -158,7 +199,7 @@ bool Scene::display(u32 id,u32 x,u32 y,u32 w,u32 h){
 bool Scene::submit(u32 id,std::span<const u8> packet){
     return owner->call([&](Pipeline& p){p.submit(id,packet);});
 }
-Statistics Scene::stats()const{return owner->stats;}
-const std::string& Scene::message()const{return owner->message;}
+Statistics Scene::stats()const{std::lock_guard lock(owner->mutex);return owner->stats;}
+std::string Scene::message()const{std::lock_guard lock(owner->mutex);return owner->message;}
 const std::string& Scene::device()const{return owner->renderer;}
 } // namespace layer::gfx

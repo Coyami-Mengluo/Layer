@@ -39,8 +39,19 @@ constexpr unsigned fastPages=4096;
 
 struct TranslationStats {
     u64 instructions=0,entries=0,compiled=0,misses=0;
-    u64 linked=0;
+    u64 linked=0,nativeLinks=0;
     bool unavailable=false;
+};
+
+// Host-only, scoped to one uninterrupted, exclusive fetch page. No pointer
+// survives a code publication, a page change or a return to the interpreter.
+struct NativeEdge {
+    struct Exit {NativeEdge* last;u64 balance;};
+    u64 ip;
+    const u8* target;
+    u64 charge;
+    NativeEdge* next;
+    Exit* outcome;
 };
 
 // One arena per virtual CPU. Only this CPU publishes or executes its blocks.
@@ -73,7 +84,7 @@ class BlockCache {
     friend class Translator;
     friend class LongCpu;
     struct Entry {
-        static constexpr u8 vectorBit=128,sharedBit=64,conditionMask=31;
+        static constexpr u8 vectorBit=128,sharedBit=64,edgeBit=32,conditionMask=31;
         static constexpr u8 direct=254,slow=255;
         u64 code=0;
         u64 key=0;
@@ -87,9 +98,12 @@ class BlockCache {
     // are reset before publishing or changing pages; no persistent RAM tags
     // or host branch destinations are ever exposed to the guest.
     struct Chain {
-        struct Link {u16 offset;const Entry* entry;};
+        struct Link : NativeEdge {const Entry* entry;};
         std::array<Link,64> links;
         u64 valid=0;
+        Link* prior=nullptr;
+        NativeEdge::Exit outcome;
+        void clear(){valid=0;prior=nullptr;}
     };
     const Entry* lookup(LongCpu&,unsigned budget,Chain*);
     unsigned execute(LongCpu&,unsigned budget,Chain*,u64 token);

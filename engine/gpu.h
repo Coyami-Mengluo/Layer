@@ -28,6 +28,7 @@ class VirtGpu {
         Bytes pixels;
         std::vector<Segment> pages;
         bool rendered=false;
+        u8 uploadBytes=0;
         bool fits(Rect r) const {
             return r.w && r.h && r.x<=w && r.y<=h && r.w<=w-r.x && r.h<=h-r.y;
         }
@@ -45,6 +46,17 @@ class VirtGpu {
     u32 deviceBank=0,driverBank=0,accepted[2]{};
     u16 select=0;
     Ring rings[2];
+    // Only 24 response bytes can be returned by the deferred commands.
+    // Even one-byte scatter segments have a fixed upper bound.
+    struct Completion {
+        std::shared_ptr<gfx::Work> work;
+        std::array<Segment,24> replies;
+        u16 head;
+    };
+    std::array<Completion,gfx::Scene::depth> pending;
+    unsigned first=0,waiting=0;
+    std::shared_ptr<gfx::Work> snapshot(const Bytes&,std::span<const u8>);
+    void complete(Ring&,u16 head,u32 bytes,std::span<u8>);
     std::map<u32,Resource> objects;
     u32 allocated=0, selected=0, cursor=0, cursorX=0,cursorY=0,hotX=0,hotY=0;
     Rect region;
@@ -52,7 +64,7 @@ class VirtGpu {
     static bool validFormat(u32 format);
     void reset();
     void notify(unsigned which,std::span<u8> ram);
-    bool submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,u32& bytes,Bytes& packet);
+    bool submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& packet,bool defer);
     Bytes execute(const Bytes& request,bool pointer,std::span<u8> ram);
     bool transfer(Resource&, Rect rect,u64 offset,std::span<const u8> ram);
     void present(Rect damage,bool cursorOnly=false);
@@ -61,6 +73,8 @@ class VirtGpu {
 
   public:
     void attach(Display& display,bool accelerated=false);
+    bool poll(std::span<u8> ram,bool wait=false);
+    bool busy()const{return waiting!=0;}
     const gfx::Scene* renderer()const{return scene.get();}
     bool present() const {return output!=nullptr;}
     bool scanning() const {return selected!=0;}

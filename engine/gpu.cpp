@@ -300,11 +300,15 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
                 return response(scene->context(ctx,true)?ok:0x1204);
             case 0x202:case 0x203:
                 return response(scene->reference(ctx,id,op==0x202)?ok:badId);
-            case 0x204:
+            case 0x204:{
                 if(!id || objects.contains(id))return response(badId);
                 if(req.size()<72 || !scene->create(p+24))return response(invalid);
                 objects.emplace(id,Resource{le32(p+32),le32(p+40),le32(p+44),{},{},true});
+                auto& resource=objects.at(id);
+                u32 f=resource.format;
+                resource.uploadBytes=!le32(p+28)?1:(f==64 || f==65)?u8(f-63):validFormat(f)?4:0;
                 return response(ok);
+            }
             case 0x205:case 0x206:{
                 if(req.size()<72)return response(invalid);
                 id=le32(p+56);
@@ -344,6 +348,7 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
             if(!scene->create(info))return response(oom);
         }
         objects.emplace(id,Resource{f,w,h,Bytes(n),{},shared});
+        if(shared)objects.at(id).uploadBytes=4;
         allocated+=n;
         return response(ok);
     }

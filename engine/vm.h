@@ -131,6 +131,9 @@ class Machine {
         requestedCores = n;
     }
     unsigned online() const { return cluster ? cluster->online() : 1; }
+#ifdef __ANDROID__
+    unsigned performanceThreads(std::span<int>);
+#endif
     void boot(Image& image, Disk& disk, const Boot& b, Disk* destination = nullptr, bool fromHard = false,
               const std::string& cmdline = "", Image* externalInitrd = nullptr);
     void run(unsigned budget);

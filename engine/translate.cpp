@@ -154,12 +154,12 @@ void groupAccesses(Translator::Plan& p){
 #if defined(__clang__)
 __attribute__((no_sanitize("function")))
 #endif
-u64 enter(const u8* target,Registers* file,const FastPage* pages,u64 token,unsigned credit){
+u64 enter(const u8* target,Registers* file,const FastPage* pages,u64 token,unsigned credit,NativeEdge* edge){
 #if defined(__aarch64__)
-    using Function=u64(*)(Registers*,const FastPage*,u64,unsigned);
-    return reinterpret_cast<Function>(const_cast<u8*>(target))(file,pages,token,credit);
+    using Function=u64(*)(Registers*,const FastPage*,u64,unsigned,NativeEdge*);
+    return reinterpret_cast<Function>(const_cast<u8*>(target))(file,pages,token,credit,edge);
 #else
-    (void)credit;
+    (void)credit;(void)edge;
     using Function=u32(*)(Registers*,const FastPage*,u64);
     return reinterpret_cast<Function>(const_cast<u8*>(target))(file,pages,token);
 #endif
@@ -181,11 +181,11 @@ bool Translator::Plan::decode(unsigned available){
             node.branchMask=node.conditionMask();
             continue;
         }
-        // Trace across short, forward unconditional jumps. The skipped
+        // Trace across nearby forward rel8 and rel32 jumps. The skipped
         // bytes remain part of the page-bounded source check but cannot
         // fault, retire or alter the decoder state. Keep standalone jump
         // stubs and concurrent dispatch at their original boundaries.
-        if(!shared && t.kind==Op::Jump && t.length==2 && count>1 &&
+        if(!shared && t.kind==Op::Jump && (t.length==2 || t.length==5) && count>1 &&
            count<limit && t.value>0 && t.value<=32 &&
            length+t.value+15<=available && length+t.value+12<=maxBytes){
             length+=unsigned(t.value);
@@ -285,6 +285,7 @@ bool Translator::Plan::decode(unsigned available){
         return false;
     }
     u8 type=p.condition|mode|(p.vectors?BlockCache::Entry::vectorBit:0);
+    if(out.edge)type|=BlockCache::Entry::edgeBit;
     e={blob+base,le64(p.source.data()),p.jump,u8(p.length),u8(p.count),type,0};
     ++owner.stats.compiled;
     return true;
@@ -335,7 +336,7 @@ bool Translator::Plan::decode(unsigned available){
     if(!e.code){
         if(e.heat!=Entry::direct){
             if(e.heat==Entry::slow || ++e.heat<96)return 0;
-            if(chain)chain->valid=0; // publishing can retire an arena page
+            if(chain)chain->clear(); // publishing can retire an arena page
             if(!Translator::compile(c,*this,e)){e.heat=Entry::slow;return 0;}
         }
         if(e.heat==Entry::direct)return budget?&e:nullptr;
@@ -363,7 +364,7 @@ bool Translator::Plan::decode(unsigned available){
     const unsigned offset=c.ip&4095;
     // Fold the complete page offset onto one 64-bit validity mask.
     const unsigned pos=(offset^(offset>>6))&63;
-    if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].offset==offset){
+    if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
         found=chain->links[pos].entry;
         if(found->count>budget)return 0;
         ++stats.linked;
@@ -371,26 +372,55 @@ bool Translator::Plan::decode(unsigned available){
         found=lookup(c,budget,chain);
         if(!found)return 0;
         if(chain){
-            chain->links[pos]={u16(offset),found};
+            auto& link=chain->links[pos];
+            link.ip=c.ip;
+            link.entry=found;
+            link.next=nullptr;
+            if(found->condition&Entry::edgeBit){
+                link.target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
+                link.charge=u64(found->count)-(1ULL<<32);
+                link.outcome=&chain->outcome;
+            }else link.target=nullptr;
             chain->valid|=1ULL<<pos;
         }
     }
-    const auto& e=*found;
-    unsigned condition=e.condition&Entry::conditionMask;
-    if(e.heat==Entry::direct){
-        if(condition==18)c.ip=c.q[e.jump];
+    Chain::Link* edge=nullptr;
+    if(chain){
+        if(found->condition&Entry::edgeBit){
+            edge=&chain->links[pos];
+            if(chain->prior && chain->prior!=edge)chain->prior->next=edge;
+            chain->outcome.last=nullptr;
+        }
+        chain->prior=nullptr;
+    }
+    if(found->heat==Entry::direct){
+        const unsigned condition=found->condition&Entry::conditionMask;
+        if(condition==18)c.ip=c.q[found->jump];
         else {
-            c.ip+=e.length;
-            if(condition==17 || c.test(condition-1))c.ip+=i64(e.jump);
+            c.ip+=found->length;
+            if(condition==17 || c.test(condition-1))c.ip+=i64(found->jump);
         }
         c.entering=true;
         return 1;
     }
-    const auto* address=arena.entry(e.code);
+    const auto* address=arena.entry(found->code);
     const u64 start=c.ip;
     unsigned total=0;
     do{
-        const u64 result=enter(address,&c,c.fast.data(),token,budget-total-e.count);
+        const u64 result=enter(address,&c,c.fast.data(),token,budget-total-found->count,edge);
+        if(edge && chain->outcome.last){
+            const auto balance=chain->outcome.balance;
+            const unsigned hops=unsigned(balance>>32);
+            edge=static_cast<Chain::Link*>(chain->outcome.last);
+            found=edge->entry;
+            total=budget-u32(balance)-found->count;
+            stats.entries+=hops;
+            stats.instructions+=total;
+            stats.linked+=hops;
+            stats.nativeLinks+=hops;
+        }
+        const auto& e=*found;
+        const unsigned condition=e.condition&Entry::conditionMask;
         const unsigned done=result&127;
         const bool branch=result&Translator::taken;
         const unsigned repeats=unsigned(result>>32);
@@ -401,7 +431,9 @@ bool Translator::Plan::decode(unsigned available){
         total+=retired;
         // A guard can stop at instruction zero of the next iteration.
         // Registers and flags from completed iterations are still visible.
-        if(retired)c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
+        // A linked target can fail its first guard. W13 still holds the
+        // flags of the last completed predecessor in that case.
+        if(total)c.flags=(c.flags&~u64(mathFlags))|((result>>16)&mathFlags);
         if(!done){
             c.entering=false;
             break;
@@ -417,6 +449,10 @@ bool Translator::Plan::decode(unsigned available){
             }
         }
         c.entering=branch || done==e.count;
+        if(edge){
+            if(!branch && done==e.count)chain->prior=edge;
+            break;
+        }
         if(c.ip!=start || !c.entering || budget-total<e.count)break;
         // A shared self-edge can avoid the hash dispatch, never coherence:
         // poll the bus and re-read the entire instruction span before
@@ -482,7 +518,7 @@ unsigned LongCpu::accelerate(unsigned budget){
         // The CPL, generation and mode are fixed for this uninterrupted
         // run. Only a page transition requires another execute TLB probe.
         if((ip>>12)!=page){
-            chain.valid=0;
+            chain.clear();
             if(!selectCodePage())break;
             page=ip>>12;
         }
@@ -497,7 +533,7 @@ TranslationStats Machine::translationStats() const{
         if(!cluster->cores[i])continue;
         auto s=cluster->cores[i]->translationStats();
         t.instructions+=s.instructions;t.entries+=s.entries;
-        t.linked+=s.linked;
+        t.linked+=s.linked;t.nativeLinks+=s.nativeLinks;
         t.compiled+=s.compiled;t.misses+=s.misses;t.unavailable|=s.unavailable;
     }
     return t;

@@ -62,9 +62,10 @@ class Translator {
         bool decode(unsigned available);
     };
     struct Buffer {
+        static constexpr unsigned edgeOffset=16;
         std::array<u8,8192> bytes;
         unsigned used=0;
-        bool good=true;
+        bool good=true,edge=false;
         void byte(unsigned b){
             if(used<bytes.size())bytes[used++]=u8(b);
             else good=false;
@@ -80,7 +81,7 @@ class Translator {
         }
     };
     static bool x64(const Plan&,Buffer&);
-    static bool a64(const Plan&,Buffer&);
+    static bool a64(const Plan&,Buffer&,bool allowLse=true);
     static bool compile(LongCpu&,BlockCache&,BlockCache::Entry&);
 };
 } // namespace layer

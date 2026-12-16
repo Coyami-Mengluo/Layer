@@ -82,6 +82,7 @@ std::string CpuCluster::status() const {
 }
 
 void CpuCluster::send(unsigned from,u32 icr) {
+    reschedule();
     unsigned mode=(icr>>8)&7,shorthand=(icr>>18)&3,dest=local[from].target>>24;
     for(unsigned i=0;i<count;++i){
         bool hit=shorthand==1 ? i==from : shorthand==2 ? true : shorthand==3 ? i!=from :
@@ -224,7 +225,11 @@ void CpuCluster::run(unsigned budget) {
             if(n) selected=active[0];
             // Keep compute-heavy cores running between device deadlines.
             // The fastest guest clock determines the safe upper bound.
-            unsigned slice=std::min(budget/std::max(1u,n),vm.translateBlocks?32768u:8192u);
+            // Only amortize a rendezvous if the caller and all timers
+            // permit it. Never enlarge a host input or display budget.
+            unsigned limit=vm.translateBlocks?(n>1?131072u:32768u):8192u;
+            unsigned slice=std::min(budget/std::max(1u,n),limit);
+            if(deadline<=vm.ticks)slice=1;
             if(n && deadline>vm.ticks && deadline-vm.ticks<slice){
                 u64 remaining=slice;
                 for(unsigned i=0;i<n;++i){
@@ -241,6 +246,8 @@ void CpuCluster::run(unsigned budget) {
             // Preserve each CPU's budget, interrupt and clock. A preceding
             // CPU can send INIT to a sibling before it takes its turn.
             const bool small = n>1 && vm.translateBlocks && slice<=1024;
+            interrupted=false;
+            extended=slice>32768;
             if(small){
                 for(unsigned i=0;i<n && !vm.stopped;++i){
                     const unsigned id=active[i];
@@ -249,6 +256,7 @@ void CpuCluster::run(unsigned budget) {
             }else{
                 dispatch(active,n,std::max(1u,slice));
             }
+            extended=false;
             for (unsigned i=0;i<n;i++) {
                 auto& c=*cores[active[i]];
                 used+=c.completed;
