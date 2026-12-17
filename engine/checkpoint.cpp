@@ -235,7 +235,7 @@ class Checkpoint {
                                    g.objects.at(g.cursor).h==64 && g.hotX<64 && g.hotY<64));
     }
 
-    void armState(Arm64& c) {
+    void armState(Arm64& c, u32 version) {
         fields(c.x, c.sp, c.pc, c.here, c.ps, c.fpcr, c.fpsr, c.last);
         for (auto& v : c.vec)
             fields(v.lo, v.hi);
@@ -244,13 +244,44 @@ class Checkpoint {
         fields(c.exclusive, c.exclusiveSize, c.cntkctl);
         for (auto& t : c.timers)
             fields(t.ctl, t.compare);
-        for (auto& d : c.disks)
+        for (unsigned i=0; i<(version>=5 ? 6u : 2u); ++i) {
+            auto& d = c.disks[i];
             fields(d.desc, d.driver, d.device, d.bank, d.driverBank, d.high, d.selector, d.count,
                    d.ready);
+        }
         buffer(c.input, 4096);
         fields(c.uart, c.dist, c.ctl, c.pmr, c.gicCfg, c.enable, c.pending, c.active, c.group,
                c.priority);
-        requireState((c.ps & 15) == 0 || (c.ps & 15) == 4 || (c.ps & 15) == 5);
+        if (c.ps & Arm64::A32) {
+            requireState(c.lead().compat32 && (c.ps & 0x21f) == Arm64::A32 &&
+                         c.pc <= UINT32_MAX && !(c.pc & (c.ps & Arm64::Thumb ? 1 : 3)));
+        } else {
+            requireState((c.ps & 15) == 0 || (c.ps & 15) == 4 || (c.ps & 15) == 5);
+        }
+        if (version >= 6) {
+            bool online = c.isOnline.load(), waiting = c.wfi.load();
+            u32 sgi = c.sgiPending.load();
+            fields(online, waiting, sgi);
+            requireState(sgi <= 0xffff && (!waiting || online));
+            if (c.exclusive != ~0ULL) {
+                unsigned n = c.exclusiveSize;
+                requireState(online && n && n <= 16 && !(n & (n-1)) && !(c.exclusive & (n-1)) &&
+                             c.exclusive - Arm64::base <= c.m.ram.size() - n);
+                if (reading)
+                    c.lead().watched[(c.exclusive-Arm64::base)>>12] += Arm64::reservationWatch;
+            }
+            if (reading) {
+                c.isOnline.store(online);
+                c.wfi.store(waiting);
+                c.sgiPending.store(sgi);
+                c.nextIrq = 0;
+            }
+        } else if (reading) {
+            // Old records contained a virtual address, not a physical
+            // reservation. A failed STXR is safe on a context switch.
+            c.exclusive = ~0ULL;
+            c.exclusiveSize = 0;
+        }
         if (reading)
             c.invalidate();
     }
@@ -276,7 +307,7 @@ class Checkpoint {
         }
     }
 
-    void devices(Machine& v) {
+    void devices(Machine& v, u32 version) {
         for (Pic* p : {&v.master, &v.slave}) {
             fields(p->base, p->mask, p->pending, p->service, p->stage, p->icw4, p->single, p->readISR,
                    p->automatic);
@@ -287,8 +318,9 @@ class Checkpoint {
                ata.status, ata.command, ata.control, ata.data, ata.pos, ata.left, ata.lba);
         requireState(ata.pos <= 512 && ata.left <= 256);
         field(v.blocks.address);
-        for (unsigned i=0; i<(v.bundled[0]?6u:2u); ++i) {
+        for (unsigned i=0; i<(version==6 || v.bundled[0]?6u:2u); ++i) {
             auto& drive=v.blocks.devices[i];
+            if (version == 6) expect(drive.disk ? drive.disk->size() : 0ULL);
             expect(bool(drive.disk));
             expect(drive.ro);
             fields(drive.command, drive.bar, drive.features, drive.pfn, drive.queue, drive.last,
@@ -325,11 +357,17 @@ class Checkpoint {
         // ARM v3 stores the CPU and keyboard. v4 adds the real-time clock.
         // Keep the old single-core x86 layout. v5 adds a topology record.
         bool extended=v.cluster || v.bundled[0] || v.blocks.gpu.present();
-        u32 version = extended ? 5 : v.arm ? 4 : 2;
+        // ARM v6 records the whole topology while all workers are parked.
+        // A single-core file must never revive an incomplete SMP machine.
+        u32 version = v.arm ? 6 : extended ? 5 : 2;
         field(version);
-        if (extended ? version!=5 : v.arm ? (version != 3 && version != 4) : (version != 1 && version != 2))
+        if (version == 6 && v.arm) {
+            expect(v.arm->coreCount());
+            expect(v.blocks.gpu.present());
+        } else if ((v.arm && v.arm->coreCount() != 1) ||
+                   (extended ? version!=5 : v.arm ? (version!=3 && version!=4) : (version!=1 && version!=2)))
             throw Error("休眠版本不兼容");
-        if (extended) {
+        if (version == 5) {
             expect(bool(v.cluster));
             expect(bool(v.bundled[0]));
             expect(v.blocks.gpu.present());
@@ -369,13 +407,14 @@ class Checkpoint {
             clusterState(*v.cluster);
         if (v.blocks.gpu.present())
             graphics(v.blocks.gpu,v.ram.size());
-        devices(v);
+        devices(v, version);
         if (version >= 2)
             inputState(v.blocks.tablet);
         else
             v.blocks.tablet.attach(false);
         if (v.arm) {
-            armState(*v.arm);
+            for (unsigned i=0; i<v.arm->coreCount(); ++i)
+                armState(v.arm->cpuAt(i), version);
             inputState(v.arm->keyboard);
             Arm64& a = *v.arm;
             if (version >= 4) {

@@ -28,17 +28,11 @@ void Arm64::memory(u32 i) {
         if (!simd && offset <= 4096 - size && entry.epoch == epoch &&
             entry.key == pageKey(a, user || !el1()) && entry.address >= base &&
             entry.address - base <= m.ram.size() - 4096) {
-            auto* p = m.ram.data() + (entry.address - base) + offset;
+            const u32 pos = u32(entry.address - base) + offset;
             if (read) {
-                u64 v = size == 8 ? le64(p) : size == 4 ? le32(p) : size == 2 ? le16(p) : *p;
+                u64 v = readRam(pos, size);
                 set(index, signedLoad ? u64(sign(v, 8 * size)) : v, wide);
-            } else {
-                u64 v = get(index);
-                if (size == 8) put64(p, v);
-                else if (size == 4) put32(p, u32(v));
-                else if (size == 2) put16(p, u16(v));
-                else *p = u8(v);
-            }
+            } else writeRam(pos, size, get(index));
             return true;
         }
         if (simd) {
@@ -91,24 +85,41 @@ void Arm64::memory(u32 i) {
         bool pair = i & (1 << 21), ordered = i & (1 << 23);
         if (ordered && pair)
             unsupported("atomic compare");
-        if (!ordered && !read) {
-            bool success = exclusive == address && exclusiveSize == (pair ? 2 : 1) * size;
-            exclusive = ~0ULL;
+        unsigned bytes = (pair ? 2 : 1) * size;
+        if (address & (bytes - 1)) {
+            (void)abort(address, read ? Read : Write, 0x21);
+            return;
+        }
+        if (ordered) {
+            if (!read) std::atomic_thread_fence(std::memory_order_release);
+            if (!part(address, t, size)) return;
+            if (read) std::atomic_thread_fence(std::memory_order_acquire);
+            return;
+        }
+        u64 physical = 0;
+        if (!translate(address, read ? Read : Write, physical)) return;
+        if (physical < base || physical - base > m.ram.size() - bytes) {
+            (void)abort(address, read ? Read : Write, 0x10);
+            return;
+        }
+        // Match a reservation on the physical bytes, including writes
+        // through aliases which restored the original value (ABA). Keep
+        // the check, any paired access and code invalidation indivisible.
+        auto guard = lockDevice();
+        if (!read) {
+            bool success = exclusive == physical && exclusiveSize == bytes;
+            clearExclusive();
             if (!success) {
                 set(r, 1);
                 return;
             }
         }
-        if ((pair && !checkPages(address, 2 * size)) || !part(address, t, size) ||
-            (pair && !part(address + size, b, size)))
+        if (!part(address, t, size) || (pair && !part(address + size, b, size)))
             return;
-        if (!ordered) {
-            if (read) {
-                exclusive = address;
-                exclusiveSize = (pair ? 2 : 1) * size;
-            } else
-                set(r, 0);
-        }
+        if (read)
+            reserveAddress(physical, bytes);
+        else
+            set(r, 0);
         return;
     }
     if ((i & 0x3a000000) == 0x38000000) {

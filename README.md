@@ -2,9 +2,11 @@
 
 在 Android 上创建、配置和启动本地虚拟机。导入你自己的镜像，或直接用内置的 **Layer Lab** 试运行。
 
-[下载 APK](https://github.com/Coyami-Mengluo/Layer/releases/latest) · [构建与测试](docs/BUILD.md) · [性能与限制](docs/PERFORMANCE.md)
+[稳定版 APK](https://github.com/Coyami-Mengluo/Layer/releases/latest) · [测试版和历史版本](https://github.com/Coyami-Mengluo/Layer/releases) · [构建与测试](docs/BUILD.md) · [性能与限制](docs/PERFORMANCE.md)
 
-Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解释器、x86-64 动态翻译、虚拟设备与磁盘读写。可在 Android 10 及以上的 ARM64 或 x86-64 设备上离线运行，无需电脑、Root 或额外的模拟器。项目采用 [MIT 许可证](LICENSE)。
+Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解释器、x86-64 和 ARM64 动态翻译、虚拟设备与磁盘读写。可在 Android 10 及以上的 ARM64 或 x86-64 设备上离线运行，无需电脑、Root 或额外的模拟器。项目采用 [MIT 许可证](LICENSE)。
+
+**0.8.11 测试版** 为使用 ARM64 内核的部分 Android 多卷来宾增加了 32 位用户态，支持常用 ARM、Thumb 和部分 VFP、NEON 指令。适用范围和开机验证见 [ARM 兼容性说明](docs/ARM32.md)。
 
 ## 第一次启动
 
@@ -72,13 +74,15 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 
 核数越多，同步和调度的开销通常也越高。建议先用自动，或比较同一任务的 2 核与 4 核耗时。**CPU 限速** 控制所有核心的合计指令速率。
 
+ARM64 Linux 可以配置多个虚拟核心。在 ARM64 手机上，动态翻译能加速部分指令。多核休眠需使用新版格式，恢复时要保留原来的核心数和磁盘。详见[引擎说明](docs/ENGINE.md)。
+
 ARM64 手机上的已安装 Ubuntu 桌面选 2 核、动态翻译、3D 实验、CPU 不限速时，普通版进入图形桌面后默认用双核轮转。两个虚拟核心仍在线，轮流执行短时间片。需要并行计算时，可从运行菜单切换到 **双核并行**，设置按虚拟机保存。见[调度对照](docs/PHONE-087.md)和[真机 CPU 画像与跨页直跳](docs/PHONE-088.md)。
 
 ### 使用虚拟屏幕
 
 双击想查看的位置可以放大，再双击恢复。内置 64 位演示会按内容调整文字大小。
 
-在 **高级参数 → 控制台** 选 **屏幕优先**，填写分辨率。驱动初始化前先显示串口日志。x86 可使用 VESA 或 VirtIO 显卡，ARM64 需要 simple-framebuffer 和 virtio 输入驱动。如果画面不更新或键盘无响应，可在运行菜单切回串口。两个控制台可能有独立的登录会话。
+在 **高级参数 → 控制台** 选 **屏幕优先**，填写分辨率。驱动初始化前先显示串口日志。x86 可使用 VESA 或 VirtIO 显卡，ARM64 可使用 simple-framebuffer 或 VirtIO 显卡，图形和输入都需要来宾内核提供对应驱动。如果画面不更新或键盘无响应，可在运行菜单切回串口。两个控制台可能有独立的登录会话。
 
 **画面显示** 决定 Android 怎样呈现画面，默认使用 OpenGL ES。遇到显示异常可以选 **兼容**。**虚拟显卡** 决定来宾能提交哪些命令。**3D 实验** 需要 Android 设备支持 OpenGL ES 3.0，当前只实现了部分绘图命令。
 

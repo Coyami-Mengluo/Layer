@@ -30,7 +30,8 @@ void Machine::ioWrite(u32 addr, int n, u64 value) {
 
 void Machine::contact(int x, int y, bool down) {
     if (directTouch()) {
-        ++codeWindow;
+        if (arm) arm->beforeDma();
+        else ++codeWindow;
         auto& tablet = blocks.tablet;
         tablet.contact(x, y, down, ram);
         if (!arm && tablet.irq() >= 0)
@@ -209,8 +210,10 @@ u32 Machine::pitCounter() const {
 
 void Machine::clocks() {
     if(blocks.gpu.busy()){
-        ++codeWindow;
-        if(blocks.gpu.poll(ram) && blocks.gpu.irq()>=0)irq(blocks.gpu.irq());
+        if(blocks.gpu.poll(ram)){
+            ++codeWindow;
+            if(blocks.gpu.irq()>=0)irq(blocks.gpu.irq());
+        }
     }
     if (ticks >= nextTick) {
         irq(0);

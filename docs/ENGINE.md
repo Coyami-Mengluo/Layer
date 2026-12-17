@@ -14,7 +14,9 @@
 | [引导与固件](../engine/firmware.cpp) | 实模式 BIOS 服务、内存表、Linux 启动参数、内核及初始内存盘装载 |
 | [x86 16/32 位](../engine/cpu.cpp) 与 [x86-64](../engine/long.cpp) | 通用寄存器、算术标志、地址变换、分页、异常及部分特权指令 |
 | [ARM64](../engine/arm64.cpp)、[访存](../engine/arm_ldst.cpp)、[向量](../engine/arm_vector.cpp) | 小端 AArch64，通用整数、条件分支、独占访问及部分浮点与 NEON 指令 |
+| [ARM32 用户态](../engine/arm32.cpp) | ARM64 来宾内核下的 ARM、Thumb 和 Thumb-2 解释执行，部分 VFP、NEON 和用户态系统寄存器。[范围与验证](ARM32.md) |
 | [ARM64 页表](../engine/arm_mmu.cpp)、[系统寄存器](../engine/arm_system.cpp) | EL0 和 EL1、4 KiB 页、异常返回、权限和地址转换 |
+| [ARM64 动态翻译](../engine/arm_jit.cpp)、[多核调度](../engine/arm_smp.cpp) | ARM64 宿主上的热点块、跨页跳转、PSCI 与核间中断 |
 | [虚拟开发板](../engine/arm_boot.cpp)、[外设](../engine/arm_devices.cpp) | FDT、PL011、[PL031 实时时钟](https://documentation-service.arm.com/static/5fa13c81b1a7c5445f29021e#page=23)、GICv2、通用定时器、PSCI 电源管理和 virtio-mmio |
 | [长模式系统指令](../engine/long_system.cpp)、[浮点](../engine/fpu.cpp)、[向量](../engine/vector.cpp) | 受限的 x86-64、x87、MMX、SSE 至 SSE4.1 指令子集，另有 CRC32C 和 POPCNT |
 | [解码缓存](../engine/cached.cpp) | 存储部分长模式整数指令的操作和寻址形式，执行时重新计算操作数 |
@@ -32,7 +34,11 @@ Android 上，x86-64 内核直启默认使用动态翻译，可以切换为解�
 
 每个会话各自持有内存和设备。串口分别使用 x86 的 COM1 和 ARM 的 PL011，由 `Terminal` 和 `ConsoleView` 处理。每台 Linux 虚拟机可独立选择 40、60 或 80 列的串口显示。屏幕分辨率和串口列数分别设置。BIOS 应用可使用 80×25 文本模式和 320×200 的 VGA 13h 模式。当前输入以英文键盘为主。
 
-ARM64 来宾在同一权限级和页表代次下复用已检查的取指页偏移，每次都重新从内存读指令，兼容自修改代码。页内标量读写只在权限、页号和代次都匹配、且整页位于 RAM 时走快路径。地址翻译失败以状态返回，取指和访存按来宾规则投递异常，地址翻译探测指令（AT）只写 PAR_EL1；跨页成对访存先检查两页，失败时不回写基址寄存器。ARM64 来宾仍使用解释器。
+ARM64 解释器复用同一权限和页表代次下的取指页偏移。取指或访存失败时按来宾规则投递异常，地址翻译探测指令（AT）只写 PAR_EL1。跨页成对访存先检查两页，失败时不回写基址寄存器。
+
+ARM64 宿主可以把来宾的热点指令翻译成本机代码。每个块限制在一页内，进入时比对整个块的源字节。块间直跳要求目标已通过取指权限检查、跳转仍有效且剩余预算足够。写入受保护的物理代码页、设备 DMA、取指映射被替换或机器码被回收时，旧跳转失效。访存检查失败时恢复条件码，从尚未完成的指令继续解释执行。
+
+各核按物理地址及访问长度登记独占操作。其他核心通过别名写入重叠字节会撤销独占，即便数据随后被写回原值。设备 DMA 会保守地撤销所有独占。所有在线核心等待中断时，虚拟时钟按最近的定时器或闹钟推进，最多推进 10 毫秒。
 
 定时器设定、设备访问和新的执行批次会触发中断重检，其余时间按下个计时事件唤醒。PL031 在冷启动时从宿主读取 UTC，之后跟随虚拟时钟。来宾写入时钟不会更改宿主时间。
 
@@ -40,7 +46,7 @@ x86 启用虚拟屏幕后，引导器按 Linux [screen_info](https://github.com/
 
 启用虚拟显示时，另提供 [virtio-input](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 单点触屏。x86 的 PCI 设备 `1af4:1052` 通过独立的 MMIO 窗口接收驱动配置。驱动准备就绪后，单指事件优先走此设备。一个触点由 `BTN_TOUCH`、`ABS_X`、`ABS_Y` 和 `SYN_REPORT` 四个事件组成。处理前先检查描述符、缓冲区地址和可用数量。此路径不需要宿主系统输入权限。
 
-ARM64 的物理内存从 `0x40000000` 开始。启用屏幕后，设备树在 `/chosen` 下描述位于 `0x20000000` 的 XRGB8888 [simple-framebuffer](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/display/simple-framebuffer.yaml)。[virtio-mmio](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/virtio/mmio.yaml) 使用两路磁盘、一路键盘和一路触屏。内存和队列地址在访问前检查。键盘扫描码转换为 Linux 输入事件。屏幕使用 `tty1`，串口使用 `ttyAMA0`，各自接收输入。
+ARM64 的物理内存从 `0x40000000` 开始。启用屏幕后，设备树在 `/chosen` 下描述位于 `0x20000000` 的 XRGB8888 [simple-framebuffer](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/display/simple-framebuffer.yaml)。[virtio-mmio](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/virtio/mmio.yaml) 可连接最多六路磁盘、键盘、触屏和虚拟显卡。内存和队列地址在访问前检查。键盘扫描码转换为 Linux 输入事件。屏幕使用 `tty1`，串口使用 `ttyAMA0`，各自接收输入。
 
 ### 显示与 3D
 
@@ -122,7 +128,9 @@ MIPS 选项按所有核心合计的来宾指令计数限速。设为 0 可取消
 
 ### 休眠记录
 
-ARM64 使用休眠格式 v4，并可读回不含实时时钟状态的 v3 记录。v4 保存虚拟时钟和闹钟，还记录通用和向量寄存器、系统寄存器、定时器、GIC、串口及虚拟输入输出状态。普通单核 x86 保留 v2，兼容 v1 的 PS/2 输入。多核、组合磁盘或 VirtIO 2D 使用 v5，恢复时校验处理器与设备配置。3D 模式暂不支持休眠。
+ARM64 使用 v6 休眠格式，每颗虚拟 CPU 分别保存寄存器、定时器、GIC、待处理的核间中断、在线与等待状态、独占访问记录。恢复时校验核心数、显卡和磁盘配置。应用额外核对附加卷的路径、大小、修改时间以及写入层的元数据。单核仍能读取兼容的 v3、v4 记录。旧实验版的多核记录缺少副核状态，恢复时会拒绝加载，原记录保留。
+
+普通单核 x86 保留 v2，兼容 v1 的 PS/2 输入。x86 多核、组合磁盘或 VirtIO 2D 使用 v5。3D 模式暂不支持休眠。
 
 运行菜单触发休眠时，虚拟机线程处理待发按键、同步差分盘，按实际写入量为存储保留 128 MiB 空间。文件先写到临时路径，同步成功后才在原目录重命名。保存失败时虚拟机仍可继续运行。应用启动时忽略并清理未发布的临时文件。
 

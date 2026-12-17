@@ -222,22 +222,9 @@ struct A64 {
         static_assert(offsetof(NativeEdge,ip)==0 && offsetof(NativeEdge,target)==8);
         std::array<unsigned,5> miss{};
         miss[0]=out.used;emit(0); // no link table for standalone calls
-        const bool indirect=!shared && p.condition==18;
-        if(indirect)load(a,file,offsetof(Registers,ip));
-        load(ptr,edge,offsetof(NativeEdge,next));
-        miss[1]=out.used;emit(0);
-        unsigned stop=0;
-        if(shared){
-            // A writer must never wait for a full translated loop. Return
-            // the completed predecessor, without charging its successor.
-            static_assert(busRequest<4096 && std::atomic<u32>::is_always_lock_free);
-            load(v,edge,offsetof(NativeEdge,gate));
-            emit(0x88dffc00|(v<<5)|v); // LDAR W9,[X9]
-            emit(0x7100001f|(busRequest<<10)|(v<<5)); // CMP W9,#busRequest
-            stop=out.used;emit(0);
-        }
-        emit(0xa9400000|(u<<10)|(ptr<<5)|tmp); // LDP X7,X8,[X6]
-        if(!indirect)load(a,file,offsetof(Registers,ip));
+        const bool multiTarget=!shared && (p.condition==18 || (p.condition>=1 && p.condition<=16));
+        const bool probeTable=!shared;
+        load(a,file,offsetof(Registers,ip));
         auto advance=[&](i64 delta){
             if(delta>=-4095 && delta<=4095){
                 emit((delta<0?0xd1000000:0x91000000)|(unsigned(delta<0?-delta:delta)<<10)|(a<<5)|a);
@@ -255,24 +242,39 @@ struct A64 {
                 out.patch(at,0x36000000|(15u<<19)|(((out.used-at)/4)<<5)|status); // TBZ
             }
         }
+        load(ptr,edge,offsetof(NativeEdge,next));
+        miss[1]=out.used;emit(0);
+        unsigned stop=0;
+        if(shared){
+            // A writer must never wait for a full translated loop. Return
+            // the completed predecessor, without charging its successor.
+            static_assert(busRequest<4096 && std::atomic<u32>::is_always_lock_free);
+            load(v,edge,offsetof(NativeEdge,gate));
+            emit(0x88dffc00|(v<<5)|v); // LDAR W9,[X9]
+            emit(0x7100001f|(busRequest<<10)|(v<<5)); // CMP W9,#busRequest
+            stop=out.used;emit(0);
+        }
+        emit(0xa9400000|(u<<10)|(ptr<<5)|tmp); // LDP X7,X8,[X6]
         binary(0xeb000000,zr,a,tmp);
         unsigned stale=0;
-        if(indirect){
-            // The real RET stack read / indirect operand has already
-            // succeeded. Try the last two observed destinations before
-            // probing the per-vCPU table. Neither prediction changes RIP.
+        if(probeTable){
+            // Try the primary target, optional secondary target (taken/not-taken
+            // for Jcc or two targets for RET/indirect), then the per-vCPU table.
             static_assert(offsetof(NativeEdge::Exit,index)==16 &&
                           offsetof(NativeEdge::Exit,domain)==24 &&
                           sizeof(NativeEdge::Destination)==16 && NativeEdge::targets==8192);
             unsigned primary=out.used;emit(0); // B.EQ candidate
             auto patchHere=[&](unsigned pos,u32 op){out.patch(pos,op|(((out.used-pos)/4)<<5));};
             patchHere(miss[1],0xb4000000|ptr); // no primary
-            load(ptr,edge,offsetof(NativeEdge,alternate));
-            unsigned empty=out.used;emit(0);
-            emit(0xa9400000|(u<<10)|(ptr<<5)|tmp);
-            binary(0xeb000000,zr,a,tmp);
-            unsigned secondary=out.used;emit(0);
-            patchHere(empty,0xb4000000|ptr);
+            unsigned secondary=0;
+            if(multiTarget){
+                load(ptr,edge,offsetof(NativeEdge,alternate));
+                unsigned empty=out.used;emit(0);
+                emit(0xa9400000|(u<<10)|(ptr<<5)|tmp);
+                binary(0xeb000000,zr,a,tmp);
+                secondary=out.used;emit(0);
+                patchHere(empty,0xb4000000|ptr);
+            }
             load(v,edge,offsetof(NativeEdge,outcome));
             emit(0xa9410000|(tmp<<10)|(v<<5)|ptr); // LDP X6,X7,[X9,#16]
             miss[1]=out.used;emit(0); // no protected table
@@ -287,7 +289,7 @@ struct A64 {
             emit(0xa9400000|(u<<10)|(ptr<<5)|tmp);
             binary(0xeb000000,zr,a,tmp);
             patchHere(primary,0x54000000);
-            patchHere(secondary,0x54000000);
+            if(secondary)patchHere(secondary,0x54000000);
         }
         miss[2]=out.used;emit(0);
         miss[3]=out.used;emit(0);
@@ -964,7 +966,7 @@ struct A64 {
                 p.nodes[p.count-1].insn.kind==Op::Jump);
         // An indirect thunk or RET is often the sole instruction. Its
         // memory and stack guards already use the exact prefix ABI.
-        out.edge=!repeat && p.condition && (p.count>=2 || !shared);
+        out.edge=!repeat && (p.count>=2 || (p.condition && !shared));
         if(out.edge){
             freeRegs&=~((1u<<edge)|(1u<<balance));
             binary(0xaa000000,edge,zr,4);

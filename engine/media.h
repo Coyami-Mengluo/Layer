@@ -159,7 +159,7 @@ struct Boot {
     bool arm64 = false, compressedArm = false, androidBoot = false;
     int rootPartition = -1;
     bool separateBoot = false, casper = false, ubuntuDesktop = false;
-    bool openHarmony = false;
+    bool openHarmony = false, huaweiUpdate = false;
     std::array<Region,6> volumes{};
     // IDs are generated locally. An incoming selection only indexes the
     // candidates discovered on this medium, never a path or byte offset.
@@ -194,6 +194,7 @@ struct BootMenu {
 
 BootMenu scan(Image& img);
 bool openHarmonyTar(Image& img,Boot& boot);
+bool huaweiUpdateApp(Image& img,Boot& boot);
 enum class AndroidPart { Complete, Kernel, Init };
 // A zero size means a partial Android import; do not let that establish bootability.
 std::string androidBootLayout(const Bytes& header, u64 size, Boot& boot,

@@ -21,6 +21,7 @@ using i128 = __int128;
 using u128 = unsigned __int128;
 
 class LongCpu : private Registers {
+    friend class Arm64; // same little-endian, atomic guest RAM helpers
     friend class Translator;
     friend class BlockCache;
     friend class Checkpoint;
@@ -108,10 +109,14 @@ class LongCpu : private Registers {
 
     u32 epoch = 1;
     std::array<Page, 4096> tlb;
+    std::array<Page, 1024> execTlb;
     Page& pageSlot(u64 tag) {
         // Mix the access type into the page number so data, code and stack
         // accesses do not all contend for the same translation slot.
         return tlb[((tag >> 3) ^ (tag >> 15) ^ ((tag & 7) * 607)) & 4095];
+    }
+    Page& execSlot(u64 tag) {
+        return execTlb[((tag >> 3) ^ (tag >> 13) ^ ((tag & 7) * 131)) & 1023];
     }
     bool selectCodePage();
 

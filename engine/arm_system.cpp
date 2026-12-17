@@ -13,9 +13,9 @@ u64 Arm64::sysread(unsigned op) {
         case sys(3, 0, 0, 0, 0):
             return 0x410fd034; // Cortex-A53
         case sys(3, 0, 0, 0, 5):
-            return 0x80000000;
+            return 0x80000000ULL | coreId;
         case sys(3, 0, 0, 4, 0):
-            return 0x11; // EL0 and EL1, FP and ASIMD
+            return lead().compat32 ? 0x12 : 0x11; // EL1 stays AArch64
         case sys(3, 0, 0, 7, 0):
             return 5; // MMFR0, 48 bit PA
         case sys(3, 3, 0, 0, 1):
@@ -193,7 +193,14 @@ void Arm64::system(u32 i) {
             unsupported("eret");
         pc = elr;
         ps = u32(spsr);
-        exclusive = ~0ULL;
+        if (ps & A32) {
+            if (!lead().compat32 || (ps & 31) != A32 || (ps & (1u << 9)))
+                unsupported("AArch32 execution state");
+            // A compat signal handler can carry the Thumb interworking
+            // marker in bit zero. Execution state comes from SPSR on ERET.
+            pc = u32(pc) & ((ps & Thumb) ? ~1u : ~3u);
+        }
+        clearExclusive();
         return;
     }
     if ((i & 0xff000000) == 0xd4000000) {
@@ -206,11 +213,39 @@ void Arm64::system(u32 i) {
                 case 0x84000000:
                     x[0] = 2;
                     break; // PSCI 0.2
+                case 0x84000002: { // CPU_OFF
+                    auto guard = lockDevice();
+                    clearExclusive();
+                    x[0] = 0;
+                    isOnline.store(false, std::memory_order_release);
+                    break;
+                }
+                case 0x84000003: // CPU_ON (32-bit)
+                case 0xc4000003: // CPU_ON (64-bit)
+                    x[0] = psciCpuOn(x[1], x[2], x[3]);
+                    break;
+                case 0x84000004: // AFFINITY_INFO (32-bit)
+                case 0xc4000004: // AFFINITY_INFO (64-bit)
+                    x[0] = psciAffinityInfo(x[1]);
+                    break;
+                case 0x8400000a: // PSCI_FEATURES
+                    switch (u32(x[1])) {
+                        case 0x84000000: case 0x84000002: case 0x84000003: case 0xc4000003:
+                        case 0x84000004: case 0xc4000004: case 0x84000008: case 0x84000009:
+                        case 0x8400000a:
+                            x[0] = 0;
+                            break;
+                        default:
+                            x[0] = ~0ULL;
+                    }
+                    break;
                 case 0x84000008:
-                case 0x84000009:
+                case 0x84000009: {
+                    auto guard = lockDevice();
                     m.reboot = u32(x[0]) == 0x84000009;
                     m.stopped = true;
                     break;
+                }
                 case 0x80000000:
                     x[0] = 0x10000;
                     break;
@@ -248,7 +283,7 @@ void Arm64::system(u32 i) {
                 ps = (ps & ~1u) | (k & 1);
         }
         if (n == 3 && b == 2)
-            exclusive = ~0ULL;
+            clearExclusive();
         if (i == 0xd503207f)
             sleep();
         return;
@@ -259,7 +294,7 @@ void Arm64::system(u32 i) {
             if (!store(address + j, 8, 0))
                 return;
     } else if (n == 8 && el1())
-        invalidate();
+        broadcastTlbInvalidate();
     else if (n == 7 && k == 8 && el1()) {
         auto status = probe(get(r), b & 1 ? Write : Read, b & 2);
         par = status.fault ? 1 | (status.fault << 1) : status.address & pageMask;

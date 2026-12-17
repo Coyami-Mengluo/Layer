@@ -121,17 +121,30 @@ class BlockCache {
         };
         static constexpr unsigned capacity=16384;
         std::array<Slot,capacity> map{};
-        std::array<NativeEdge::Destination,NativeEdge::targets> targets{};
-        NativeEdge::Exit outcome;
+        struct Context {
+            std::array<NativeEdge::Destination,NativeEdge::targets> targets{};
+            NativeEdge::Exit outcome;
+            Context(){outcome.index=targets.data();}
+        };
+        // Separate per-(user, cr0.TS) execute domains so syscalls and
+        // interrupts (ring 3 <-> ring 0) do not wipe each other's links.
+        std::array<Context,4> contexts{};
         u64 window=0;
-        TurnCache(){outcome.index=targets.data();}
-        unsigned mode=~0u;
+        unsigned active=0;
+        TurnCache(){
+            for(unsigned i=0;i<contexts.size();++i)
+                contexts[i].outcome.domain=i+1;
+        }
+        Context& current(){return contexts[active];}
         // On a domain change no old edge is reachable. Revalidating a
         // source ALWAYS clears next before it becomes a possible root.
-        void unlink(){++outcome.domain;}
+        void unlink(){
+            for(auto& ctx:contexts)ctx.outcome.domain+=4;
+        }
         void select(u64 stamp,unsigned context){
-            if(stamp!=window || mode!=context){
-                window=stamp;mode=context;unlink();
+            active=((context&3)?1u:0u)|((context&8)?2u:0u);
+            if(stamp!=window){
+                window=stamp;unlink();
             }
         }
     };

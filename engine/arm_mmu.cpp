@@ -3,7 +3,84 @@
 #include <cstring>
 
 namespace layer {
+// The low bit protects translated code. Each outstanding exclusive monitor
+// adds two. The count is bounded by the eight virtual CPUs.
+void Arm64::clearExclusive() {
+    if (exclusive == ~0ULL) return;
+    auto guard = lockDevice();
+    // Another CPU may have revoked this while we upgraded the bus lock.
+    if (exclusive == ~0ULL) return;
+    lead().watched[(exclusive - base) >> 12] -= reservationWatch;
+    exclusive = ~0ULL;
+    exclusiveSize = 0;
+}
+
+void Arm64::reserveAddress(u64 physical, unsigned size) {
+    clearExclusive();
+    exclusive = physical;
+    exclusiveSize = size;
+    lead().watched[(physical - base) >> 12] += reservationWatch;
+}
+
+void Arm64::beforeDma() {
+    auto& p = lead();
+    // A queue may write through aliases of any translated block. Drop
+    // incoming direct links before any worker can re-enter native code.
+    ++p.codeStamp;
+    for (unsigned i=0; i<p.coreCount(); ++i) {
+        auto& c = p.cpuAt(i);
+        if (c.exclusive == ~0ULL) continue;
+        p.watched[(c.exclusive-base)>>12] -= reservationWatch;
+        c.exclusive = ~0ULL;
+        c.exclusiveSize = 0;
+    }
+}
+
+u64 Arm64::readRam(u32 offset, unsigned size) const {
+    const auto* p = m.ram.data() + offset;
+    if (primary || smp) return LongCpu::sharedRead(p, int(size));
+    return size == 8 ? le64(p) : size == 4 ? le32(p) : size == 2 ? le16(p) : *p;
+}
+
+void Arm64::writeRam(u32 offset, unsigned size, u64 value) {
+    auto& p = lead();
+    auto& watch = p.watched[offset >> 12];
+    auto* ptr = m.ram.data() + offset;
+    if (!watch) {
+        if (primary || smp) LongCpu::sharedWrite(ptr, int(size), value);
+        else std::memcpy(ptr, &value, size);
+        return;
+    }
+    auto guard = lockDevice();
+    if (watch & codeWatch) {
+        watch &= ~codeWatch;
+        ++p.codeStamp;
+    }
+    if (watch) {
+        // Invalidate even an ABA write. Unrelated words on the same page
+        // keep their reservations, so unrelated locks can make progress.
+        const u64 start = base + offset;
+        for (unsigned i=0; i<p.coreCount(); ++i) {
+            auto& c = p.cpuAt(i);
+            if (c.exclusive < start + size && start < c.exclusive + c.exclusiveSize) {
+                watch -= reservationWatch;
+                c.exclusive = ~0ULL;
+                c.exclusiveSize = 0;
+            }
+        }
+    }
+    std::memcpy(ptr, &value, size);
+}
+
 void Arm64::invalidate() {
+    invalidateJit();
+    fastStamp += 2;
+    if (fastStamp >= 4096) {
+        for (auto& rows : fast)
+            for (auto& e : rows)
+                e = {};
+        fastStamp = 2;
+    }
     if (!++epoch) {
         for (auto& rows : cache)
             for (auto& e : rows)
@@ -19,9 +96,10 @@ void Arm64::exception(u32 syndrome, u64 fault, u64 address, bool irq) {
     }
     spsr = ps;
     elr = address;
-    pc = vbar + (!el1() ? 0x400 : (ps & 1) ? 0x200 : 0) + (irq ? 0x80 : 0);
+    u32 offset = (ps & A32) ? 0x600 : !el1() ? 0x400 : (ps & 1) ? 0x200 : 0;
+    pc = vbar + offset + (irq ? 0x80 : 0);
     ps = (ps & NZCV) | 0x3c5;
-    exclusive = ~0ULL;
+    clearExclusive();
     if (!vbar)
         unsupported("exception without vector");
 }
@@ -54,7 +132,7 @@ Arm64::Mapping Arm64::walk(u64 va, Access access, bool user) {
         first = 9;
         if (word < base || word - base > m.ram.size() - 8)
             return {0, 4 + level};
-        u64 ent = le64(m.ram.data() + (word - base));
+        u64 ent = readRam(u32(word - base), 8);
         if (!(ent & 1))
             return {0, 4 + level};
         table = ent & 0x0000fffffffff000ULL;
@@ -84,8 +162,16 @@ Arm64::Mapping Arm64::probe(u64 va, Access access, bool asUser) {
     if (entry.epoch == epoch && entry.key == key)
         return {u64(entry.address) | (va & 4095)};
     auto a = walk(va, access, user);
-    if (!a.fault && a.address <= UINT32_MAX)
-        entry = {key, u32(a.address & pageMask), epoch};
+    if (!a.fault && a.address <= UINT32_MAX) {
+        u32 pa = u32(a.address & pageMask);
+        if (access == Execute && entry.epoch == epoch)
+            invalidateJit(); // the old fast jump no longer proves execute permission
+        entry = {key, pa, epoch};
+        if (access != Execute && pa >= base && pa - base <= m.ram.size() - 4096) {
+            unsigned idx = unsigned(((va >> 12) ^ (va >> 23)) & (slots - 1));
+            fast[access][idx] = {(va & pageMask) | fastStamp | u64(user), m.ram.data() + (pa - base)};
+        }
+    }
     return a;
 }
 
@@ -123,10 +209,11 @@ bool Arm64::load(u64 a, unsigned size, u64& result, bool asUser) {
             result |= part << (8 * k);
         }
     } else if (addr - base <= m.ram.size() - size)
-        std::memcpy(&result, m.ram.data() + (addr - base), size);
-    else if (addr - framebuffer < m.display.length())
+        result = readRam(u32(addr - base), size);
+    else if (addr - framebuffer < m.display.length()) {
+        auto guard = lockDevice();
         result = m.display.read(Display::base + u32(addr - framebuffer), size);
-    else
+    } else
         result = readDevice(addr, size) & mask(8 * size);
     return true;
 }
@@ -143,10 +230,11 @@ bool Arm64::store(u64 a, unsigned size, u64 value, bool asUser) {
             if (!store(a + k, 1, value >> (8 * k), asUser))
                 return false;
     } else if (addr - base <= m.ram.size() - size)
-        std::memcpy(m.ram.data() + (addr - base), &value, size);
-    else if (addr - framebuffer < m.display.length())
+        writeRam(u32(addr - base), size, value);
+    else if (addr - framebuffer < m.display.length()) {
+        auto guard = lockDevice();
         m.display.write(Display::base + u32(addr - framebuffer), size, value);
-    else
+    } else
         writeDevice(addr, size, u32(value));
     return true;
 }

@@ -369,8 +369,8 @@ bool Translator::Plan::decode(unsigned available){
             }
             unsigned threshold=96;
             if(c.bus.turnCacheActive){
-                if(endbr(key))threshold=1;
-                else if(chain && chain->hot)threshold=chain->prior?12:32;
+                if(endbr(key))threshold=32;
+                else if(chain && chain->hot)threshold=chain->prior?24:48;
             }
             if(++e.heat<threshold){LAYER_COUNT(c.meter,cold++);return 0;}
             if(chain)chain->clear(); // publishing can retire an arena page
@@ -414,6 +414,7 @@ bool Translator::Plan::decode(unsigned available){
     Link* link=nullptr;
     bool bind=false;
     if(hot){
+        auto& ctx=hot->current();
         // This page already passed selectCodePage(). A CR3 change kills
         // branches, but the identical protected physical source may still
         // supply a descriptor after a fresh execute-permission check.
@@ -424,7 +425,7 @@ bool Translator::Plan::decode(unsigned available){
 #endif
         bool reuse=slot.ip==c.ip && slot.physical==chain->physical &&
                    slot.generation==chain->generation;
-        if(reuse && slot.domain!=hot->outcome.domain){
+        if(reuse && slot.domain!=ctx.outcome.domain){
             const auto& e=slot.entry;
             reuse=e.heat==Entry::direct || arena.ready(e.code);
             // The host or a parked device could have changed any byte
@@ -443,7 +444,7 @@ bool Translator::Plan::decode(unsigned available){
         if(reuse){
             found=&slot.entry;
             if(found->count>budget || ((found->condition&Entry::vectorBit) && (c.cr0&8)))return 0;
-            bind=slot.domain!=hot->outcome.domain;
+            bind=slot.domain!=ctx.outcome.domain;
             ++stats.linked;
 #ifdef LAYER_PROFILE
             ++stats.turnHits;
@@ -457,7 +458,15 @@ bool Translator::Plan::decode(unsigned available){
             slot.generation=chain->generation;
             bind=true;
         }
-        if(bind)slot.domain=hot->outcome.domain;
+        if(bind){
+            // The descriptor table is shared by all four contexts. Retire
+            // live incoming links in the previous owner before rebinding.
+            if(slot.domain && slot.domain!=ctx.outcome.domain){
+                auto& old=hot->contexts[(slot.domain-1)&3].outcome;
+                if(old.domain==slot.domain)old.domain+=hot->contexts.size();
+            }
+            slot.domain=ctx.outcome.domain;
+        }
     }else if(chain && (chain->valid&(1ULL<<pos)) && chain->links[pos].ip==c.ip){
         link=&chain->links[pos];
         found=&link->entry;
@@ -482,15 +491,19 @@ bool Translator::Plan::decode(unsigned available){
             if(found->condition&Entry::edgeBit){
                 link->target=arena.entry(found->code)+Translator::Buffer::edgeOffset;
                 link->charge=u64(found->count)-(1ULL<<32);
-                link->outcome=hot?&hot->outcome:&chain->outcome;
+                link->outcome=hot?&hot->current().outcome:&chain->outcome;
                 link->gate=c.gate;
-                if(hot)hot->targets[NativeEdge::bucket(c.ip)]={link,hot->outcome.domain};
+                if(hot){
+                    auto& ctx=hot->current();
+                    ctx.targets[NativeEdge::bucket(c.ip)]={link,ctx.outcome.domain};
+                }
             }else link->target=nullptr;
         }
         if(found->condition&Entry::edgeBit){
             edge=link;
             if(auto* prior=chain->prior;prior && prior->next!=edge){
-                if((prior->entry.condition&Entry::conditionMask)==18)
+                const unsigned pc=prior->entry.condition&Entry::conditionMask;
+                if(pc && pc!=17)
                     prior->alternate=prior->next;
                 prior->next=edge;
             }
@@ -618,7 +631,7 @@ bool LongCpu::selectCodePage() {
     if (codeTag == next)
         return true;
     const u64 tag = ((ip >> 12) << 3) | ((cs & 3) ? 5u : 1u);
-    const auto& t = pageSlot(tag);
+    const auto& t = execSlot(tag);
     if (t.tag != tag || t.epoch != epoch || t.base > bus.ram.size() - 4096)
         return false;
     codeTag = next;

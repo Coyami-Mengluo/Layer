@@ -39,6 +39,8 @@ void LongCpu::reset() {
     if (!++epoch) {
         for (auto& t : tlb)
             t.epoch = 0;
+        for (auto& t : execTlb)
+            t.epoch = 0;
         epoch = 1;
     }
 }
@@ -162,12 +164,12 @@ u32 LongCpu::translate(u64 addr, bool write, bool sys, bool exec) {
         return u32(addr);
     bool user = !sys && bool(cs & 3);
     u64 tag = ((addr >> 12) << 3) | (user ? 4 : 0) | (write ? 2 : 0) | (exec ? 1 : 0);
-    auto& t = pageSlot(tag);
+    auto& t = exec ? execSlot(tag) : pageSlot(tag);
     if (t.tag != tag || t.epoch != epoch) {
         u32 phys = walk(addr, write, user, exec);
-        if(bus.turnCacheActive && t.epoch==epoch && (t.tag&1)){
+        if(exec && bus.turnCacheActive && t.epoch==epoch && (t.tag&1)){
             // Eviction of an execute translation also ends any proof that
-            // used it, even if the colliding access was a data load.
+            // used it. Dedicated execTlb ensures data misses never evict code.
             codeTag=~0ULL;
             if(blocks && blocks->turns)blocks->turns->unlink();
         }
@@ -1494,6 +1496,13 @@ void LongCpu::cpuid() {
                 q[CX] = 511;
             }
             break;
+        case 7:
+            if (!subleaf) {
+                // Advertise IA32_ARCH_CAPABILITIES so Linux knows this
+                // software CPU is not vulnerable to Meltdown (disables KPTI).
+                q[DX] = 1u << 29;
+            }
+            break;
         case 0xd:
             if(wideVectors()){
                 if (subleaf==0){
@@ -1555,6 +1564,11 @@ void LongCpu::msr(bool write) {
                 group->local[core].enabled=bool(val&0x800);
             else
                 val=LocalApic::base|(!core?0x100:0)|(group->local[core].enabled?0x800:0);
+            break;
+        case 0x10a:
+            // RDCL_NO | SKIP_L1DFL_VMENTRY | SSB_NO | MDS_NO | TAA_NO
+            if (!write)
+                val = 0x139;
             break;
         case 0x174:
             ptr = &sysCS;

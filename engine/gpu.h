@@ -39,6 +39,7 @@ class VirtGpu {
     bool stream=false,streamDirty=false;
     bool sync(u32 id,Resource&,Rect,bool allowStream=false);
     u32 bar=0xd2000000;
+    u64 ramBase=0;
     u16 command=6;
     u8 line=14;
     mutable u8 isr=0;
@@ -73,6 +74,9 @@ class VirtGpu {
 
   public:
     void attach(Display& display,bool accelerated=false);
+    void attachMmio(u64 base){ramBase=base;}
+    u32 mmioRead(u32 offset,unsigned size) const;
+    void mmioWrite(u32 offset,unsigned size,u32 value,std::span<u8> ram);
     bool poll(std::span<u8> ram,bool wait=false);
     bool busy()const{return waiting!=0;}
     const gfx::Scene* renderer()const{return scene.get();}

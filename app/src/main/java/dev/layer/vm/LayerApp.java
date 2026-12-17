@@ -94,6 +94,65 @@ public final class LayerApp extends Application {
                     d.lab64 = true;
                     d.save();
                 }
+                File usbImages = getExternalFilesDir("Images");
+                File gsiSrc = usbImages != null ? new File(usbImages, "HarmonyOS-4.0") : null;
+                File hDir = new File(root, "harmony4");
+                final String harmonyParams = "loglevel=7 printk.devkmsg=on random.trust_bootloader=on"
+                        + " androidboot.hardware=ranchu androidboot.selinux=permissive"
+                        + " androidboot.hardwareegl=angle androidboot.hardware.egl=angle"
+                        + " androidboot.hardware.vulkan=pastel androidboot.hardware.gralloc=default"
+                        + " androidboot.opengles.version=196608"
+                        + " androidboot.boot_devices=a000000.virtio_mmio,a001000.virtio_mmio,"
+                        + "a005000.virtio_mmio,a006000.virtio_mmio";
+                if (gsiSrc != null && new File(gsiSrc, "base").isFile()
+                        && new File(gsiSrc, "initrd").isFile()
+                        && new File(gsiSrc, "vol0").isFile()
+                        && !new File(hDir, "machine.json").isFile()) {
+                    ensure(hDir);
+                    for (String fn : new String[] {"base", "initrd"}) {
+                        try (InputStream in = new FileInputStream(new File(gsiSrc, fn));
+                                FileOutputStream out = new FileOutputStream(new File(hDir, fn))) {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = in.read(buf)) > 0)
+                                out.write(buf, 0, n);
+                        }
+                    }
+                    try (FileOutputStream out = new FileOutputStream(new File(hDir, "volpath"))) {
+                        out.write(gsiSrc.getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    Guest h = Guest.examine(hDir, "HarmonyOS 4.0");
+                    h.name = "HarmonyOS 4.0";
+                    h.externalInitrd = true;
+                    h.ram = 2048;
+                    h.autoCores = false;
+                    h.cores = 1;
+                    h.virtioGpu = true;
+                    h.gpu3d = false;
+                    h.translate = true;
+                    h.output = Guest.BOTH;
+                    h.screenWidth = 720;
+                    h.screenHeight = 1280;
+                    h.customParams = true;
+                    h.params = harmonyParams;
+                    h.save();
+                } else if (new File(hDir, "machine.json").isFile()) {
+                    try {
+                        Guest h = Guest.load(hDir);
+                        // Migrate only the previous generated preset. Arbitrary user
+                        // options and parameters bound to a resume record must survive.
+                        String oldPreset = "loglevel=7 printk.devkmsg=on androidboot.hardware=ranchu"
+                                + " androidboot.selinux=permissive"
+                                + " androidboot.boot_devices=a000000.virtio_mmio,a001000.virtio_mmio,"
+                                + "a005000.virtio_mmio,a006000.virtio_mmio";
+                        if (!h.sleeping() && oldPreset.equals(h.params)) {
+                            h.params = harmonyParams;
+                            h.customParams = true;
+                            h.save();
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
                 File[] dirs = root.listFiles();
                 if (dirs != null)
                     for (File f : dirs) {
@@ -124,7 +183,7 @@ public final class LayerApp extends Application {
 
     static boolean idValid(String id) {
         return id != null
-                && (id.equals("lab")
+                && (id.equals("lab") || id.equals("harmony4")
                         || id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"));
     }
 
@@ -202,7 +261,8 @@ public final class LayerApp extends Application {
                     || !d.getCanonicalFile().getParentFile().equals(parent.getCanonicalFile()))
                 return false;
             String[] files = {"base", "system.delta", "target", "target.raw", "target.tmp", "target.delta",
-                    "initrd", "sleep.lyr", "sleep.tmp", "initrd.tmp", "machine.json", "machine.json.new",
+                    "initrd", "volpath", "vol2.delta", "vol3.delta", "vol4.delta", "vol5.delta",
+                    "sleep.lyr", "sleep.tmp", "initrd.tmp", "machine.json", "machine.json.new",
                     "machine.json.bak"};
             for (String name : files) {
                 File f = new File(d, name);

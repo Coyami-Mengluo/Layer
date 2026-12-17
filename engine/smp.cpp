@@ -210,9 +210,8 @@ void CpuCluster::run(unsigned budget) {
 #if defined(__aarch64__)
         vm.turnCacheActive=turns && vm.fastTurns;
         if(vm.turnCacheActive){
-            ++vm.codeWindow;
             publishCodePages();
-        }
+        }else ++vm.codeWindow; // no rotating proofs may span parallel execution
 #endif
         using Clock=std::chrono::steady_clock;
         while (budget && !vm.stopped) {

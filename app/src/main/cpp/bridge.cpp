@@ -186,14 +186,27 @@ struct Session {
     Boot config;
     Disk disk;
     std::unique_ptr<Image> blank, rd;
+    std::vector<std::unique_ptr<Image>> volImgs;
+    std::array<std::unique_ptr<Disk>, 6> vols{};
     std::unique_ptr<File> raw;
     std::unique_ptr<Disk> destination;
     // The EGL surface in vm is destroyed before this native reference.
     std::unique_ptr<ANativeWindow,decltype(&ANativeWindow_release)> window{nullptr,ANativeWindow_release};
+    FILE* serialLog = nullptr;
     Machine vm;
 #ifdef LAYER_PROFILE
     PerformanceLog log;
 #endif
+    ~Session() {
+        if (!serialLog) return;
+        // A pending UI frame can suppress the last Core.frame on reboot.
+        // Only bytes not yet drained by Core.frame remain in vm.serial.
+        if (!vm.serial.empty())
+            std::fwrite(vm.serial.data(), 1, vm.serial.size(), serialLog);
+        if (!vm.error.empty())
+            std::fprintf(serialLog, "\n[Layer] %s\n", vm.error.c_str());
+        std::fclose(serialLog);
+    }
 
     explicit Session(const std::string& dir, int memory, bool fromHard, bool externalInitrd,
                      const std::string& cmd, int width, int height, bool screenFirst, int target,
@@ -220,6 +233,33 @@ struct Session {
         }
         if (config.kind == Boot::Kernel && externalInitrd)
             rd = std::make_unique<Image>(dir + "/initrd");
+        std::string volDir = dir;
+        if (FILE* vf = std::fopen((dir + "/volpath").c_str(), "rb")) {
+            char buf[512]{};
+            size_t got = std::fread(buf, 1, sizeof(buf) - 1, vf);
+            std::fclose(vf);
+            while (got && (buf[got - 1] == '\n' || buf[got - 1] == '\r' || buf[got - 1] == ' '))
+                --got;
+            std::string p(buf, got);
+            if (!p.empty() && p.find("..") == std::string::npos)
+                volDir = p;
+        }
+        bool hasVols = false;
+        for (unsigned i = 0; i < 6; ++i) {
+            std::string vp = volDir + "/vol" + std::to_string(i);
+            // The external Android preset reads a complete graphics tar
+            // from vde. Keep explicit numbered disks authoritative.
+            if (i == 4 && volDir != dir && !fileExists(vp))
+                vp = volDir + "/vol4_gfx.tar";
+            if (!fileExists(vp)) continue;
+            auto img = std::make_unique<Image>(vp);
+            std::string delta = (i == 2 || i == 3) ? (dir + "/vol" + std::to_string(i) + ".delta") : "";
+            vols[i] = std::make_unique<Disk>(*img, delta);
+            volImgs.push_back(std::move(img));
+            hasVols = true;
+        }
+        if (hasVols)
+            vm.attachVolumes(vols);
         if (width || height) {
             vm.display.configure(width, height);
             vm.screenFirst = screenFirst;
@@ -231,6 +271,8 @@ struct Session {
         vm.translateBlocks=translate;
         vm.cooperative = true;
         vm.boot(base, disk, config, destination.get(), fromHard, cmd, rd.get());
+        if (volDir != dir && hasVols)
+            serialLog = std::fopen((volDir + "/serial.log").c_str(), "wb");
     }
 };
 
@@ -303,6 +345,8 @@ JNIEXPORT void JNICALL Java_dev_layer_vm_Core_sync(JNIEnv* e, jclass, jlong key)
     try {
         auto& s = handle(key);
         s.disk.sync();
+        for (auto& volume : s.vols)
+            if (volume) volume->sync();
         if (s.destination)
             s.destination->sync();
     } catch (const std::exception& x) {
@@ -350,7 +394,7 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
         v.desktopBoost=boost==4 || boost==8 ? unsigned(boost) : 0;
         v.desktopTurns=turns;
         v.fastTurns=fastTurns;
-        const unsigned budget=unsigned(std::clamp<int>(count, 0, 500000));
+        const unsigned budget=unsigned(std::clamp<int>(count, 0, handle(key).config.arm64 ? 4000000 : 500000));
 #ifdef LAYER_PROFILE
         const auto start=profile::now();
 #endif
@@ -429,10 +473,15 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_display(JNIEnv*, jclass, jlong key
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_layer_vm_Core_frame(JNIEnv* e, jclass, jlong key) {
-    auto& v = handle(key).vm;
+    auto& h = handle(key);
+    auto& v = h.vm;
     if (v.linuxBoot) {
         if (v.serial.empty())
             return nullptr;
+        if (h.serialLog) {
+            std::fwrite(v.serial.data(), 1, v.serial.size(), h.serialLog);
+            std::fflush(h.serialLog);
+        }
         auto data = bytes(e, v.serial.data(), v.serial.size());
         v.serial.clear();
         return data;

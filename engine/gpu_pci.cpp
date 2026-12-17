@@ -129,10 +129,16 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
     auto& q=rings[which];
     auto invalid=[&]{status|=needsReset;isr|=2;++rejected;};
     if(!q.enabled)return;
+    auto phys=[&](u64 a,u64 n,u64& out){
+        if(a<ramBase)return false;
+        out=a-ramBase;
+        return inside(ram,out,n);
+    };
+    u64 descOff=0,availOff=0,usedOff=0;
     if(!q.size || q.size>slots || (q.size&(q.size-1)) || (q.desc&15) || (q.available&1) ||
-       (q.used&3) || !inside(ram,q.desc,16*q.size) || !inside(ram,q.available,4+2*q.size) ||
-       !inside(ram,q.used,4+8*q.size))return invalid();
-    auto* available=ram.data()+q.available;
+       (q.used&3) || !phys(q.desc,16*q.size,descOff) || !phys(q.available,4+2*q.size,availOff) ||
+       !phys(q.used,4+8*q.size,usedOff))return invalid();
+    auto* available=ram.data()+availOff;
     unsigned count=u16(le16(available+2)-q.read);
     if(!count)return;
     const bool defer=!which && count==1 && scene && (accepted[0]&virgl);
@@ -162,11 +168,11 @@ void VirtGpu::notify(unsigned which,std::span<u8> ram){
 }
 
 void VirtGpu::complete(Ring& q,u16 head,u32 bytes,std::span<u8> ram){
-    auto* used=ram.data()+q.used;
+    auto* used=ram.data()+(q.used-ramBase);
     auto* dest=used+4+(q.written%q.size)*8;
     put32(dest,head);put32(dest+4,bytes);
     put16(used+2,++q.written);
-    if(!(le16(ram.data()+q.available)&1))isr|=1;
+    if(!(le16(ram.data()+(q.available-ramBase))&1))isr|=1;
 }
 
 // Only the bus owner accesses guest RAM. No request is acknowledged on
@@ -184,7 +190,8 @@ bool VirtGpu::poll(std::span<u8> ram,bool wait){
             scene->wait(*slot.work);
         }
         auto& q=rings[0];
-        if(!inside(ram,q.used,4+8*q.size) || !inside(ram,q.available,4+2*q.size))
+        if(q.used<ramBase || q.available<ramBase ||
+           !inside(ram,q.used-ramBase,4+8*q.size) || !inside(ram,q.available-ramBase,4+2*q.size))
             throw Error("3D completion ring bounds");
         u8 reply[24]{};
         if(!slot.work->ok)++rejected;
@@ -271,17 +278,18 @@ bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& pack
     for(;;){
         if(head>=q.size || seen[head])return false;
         seen[head]=true;
-        auto* d=ram.data()+q.desc+16*head;
+        auto* d=ram.data()+(q.desc-ramBase)+16*head;
         u64 addr=le64(d);
         u32 n=le32(d+8);
         u16 flags=le16(d+12);
-        if((flags&~3u) || !inside(ram,addr,n))return false;
+        if((flags&~3u) || addr<ramBase || !inside(ram,addr-ramBase,n))return false;
+        u64 off=addr-ramBase;
         if(flags&2){
-            dest[buffers++]={addr,n};
+            dest[buffers++]={off,n};
             room+=n;
         }else{
             if(buffers || n>packetLimit-packet.size())return false;
-            packet.insert(packet.end(),ram.data()+addr,ram.data()+addr+n);
+            packet.insert(packet.end(),ram.data()+off,ram.data()+off+n);
         }
         if(!(flags&1))break;
         head=le16(d+14);
@@ -328,5 +336,70 @@ bool VirtGpu::submit(bool pointer,Ring& q,u16 head,std::span<u8> ram,Bytes& pack
     }
     complete(q,request,bytes,ram);
     return true;
+}
+
+u32 VirtGpu::mmioRead(u32 offset,unsigned size) const {
+    if(offset==0)return 0x74726976; // "virt"
+    if(offset==4)return 2;          // VirtIO MMIO v2
+    if(offset==8)return output?16u:0u; // Device ID 16 = GPU
+    if(offset==12)return 0x5259414c;   // "LAYR"
+    if(!output)return 0;
+    if(offset>=0x100 && offset<0x110 && size<=4){
+        u8 cfg[16]{};
+        put32(cfg+8,1); // single scanout
+        put32(cfg+12,scene?1u:0u);
+        u32 v=0;
+        std::memcpy(&v,cfg+(offset-0x100),std::min<unsigned>(size,0x110-offset));
+        return v;
+    }
+    switch(offset){
+        case 0x10:return deviceBank==0?features():deviceBank==1?1u:0u;
+        case 0x34:return select<2?slots:0u;
+        case 0x44:return select<2 && rings[select].enabled?1u:0u;
+        case 0x60:return isr;
+        case 0x70:return status;
+        case 0xb0:
+        case 0xb4:return 0xffffffffu; // VirtIO MMIO spec: SHM region does not exist
+        case 0xfc:return 0;
+        default:return 0;
+    }
+}
+
+void VirtGpu::mmioWrite(u32 offset,unsigned size,u32 value,std::span<u8> ram){
+    if(!output || size!=4)return;
+    switch(offset){
+        case 0x14:deviceBank=value;break;
+        case 0x20:
+            if(driverBank<2 && !(status&featuresOk))accepted[driverBank]=value;
+            break;
+        case 0x24:driverBank=value;break;
+        case 0x30:select=u16(value);break;
+        case 0x38:
+            if(select<2 && !rings[select].enabled && value && value<=slots && !(value&(value-1)))
+                rings[select].size=u16(value);
+            break;
+        case 0x44:
+            if(select<2 && !rings[select].enabled && value==1)rings[select].enabled=true;
+            break;
+        case 0x50:
+            if((status&(ready|featuresOk|needsReset|failed))==(ready|featuresOk) && value<2)
+                notify(value,ram);
+            break;
+        case 0x64:isr&=u8(~value);break;
+        case 0x70:
+            if(!value){reset();return;}
+            status=u8(value)|(status&needsReset);
+            if((status&featuresOk) && ((accepted[0]&~features()) || accepted[1]!=1))
+                status&=~featuresOk;
+            break;
+        default:
+            if(select<2 && !rings[select].enabled && offset>=0x80 && offset<=0xa4 && !(offset&11)){
+                auto& q=rings[select];
+                u64& dest=offset<0x90?q.desc:offset<0xa0?q.available:q.used;
+                unsigned shift=(offset&4)*8;
+                dest=(dest&~(0xffffffffULL<<shift))|(u64(value)<<shift);
+            }
+            break;
+    }
 }
 } // namespace layer

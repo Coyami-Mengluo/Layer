@@ -552,7 +552,8 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             // even when the user switches between serial and the framebuffer.
             final boolean directBoot = Core.display(handle) == 1;
             serialInput = directBoot;
-            Pacer pacer = new Pacer(guest.maxMips);
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+            Pacer pacer = new Pacer(guest.maxMips, guest.arm64 && !guest.fromDisk);
             Terminal serial = new Terminal(guest.columns);
             boolean restored = guest.sleeping();
             if (restored) {

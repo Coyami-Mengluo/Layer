@@ -24,12 +24,8 @@ final class OpenHarmonyMedia {
             stream.mark(head.length);
             new DataInputStream(stream).readFully(head);
             stream.reset();
-            int end=0;
-            while(end<100 && head[end]!='/' && head[end]!=0)end++;
-            String root=new String(head,0,end,StandardCharsets.US_ASCII);
-            if(!(root.equals(ROOT) || root.equals(ROOT+"-phone") || root.equals(ROOT+"-2in1"))
-                || !"ustar".equals(new String(head,257,5,StandardCharsets.US_ASCII)))
-                throw new IOException("仅支持 OpenHarmony x86_64_virt 压缩包");
+            if(!"ustar".equals(new String(head,257,5,StandardCharsets.US_ASCII)))
+                throw new IOException("仅支持标准 TAR 压缩包（HarmonyOS / OpenHarmony）");
             return stream;
         }catch(IOException e){
             if(stream!=null)stream.close();

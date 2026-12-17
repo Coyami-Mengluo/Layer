@@ -5,7 +5,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.function.IntPredicate;
 
-/** Whole-file check on the VM worker, before opening the private, read-only ISO. */
+/** Boot media verification and checkpoint attachment metadata. */
 final class VerifiedMedia {
     // https://releases.ubuntu.com/22.04/SHA256SUMS  ubuntu-22.04.5-desktop-amd64.iso
     private static final long JAMMY_SIZE = 4762707968L;
@@ -17,6 +17,41 @@ final class VerifiedMedia {
                 && matches(iso, JAMMY_SIZE, JAMMY, progress))
             return args + " fsck.mode=skip";
         return args;
+    }
+
+    // Keep the previous identity byte-for-byte for machines without extra volumes.
+    // The base files can be shared. Writable overlays always belong to this VM.
+    static void volumeIdentity(File folder, DataOutput out) throws IOException {
+        File pointer = new File(folder, "volpath");
+        File source = folder;
+        if (pointer.isFile()) {
+            if (pointer.length() > 511)
+                throw new IOException("附加磁盘路径过长");
+            String path = new String(java.nio.file.Files.readAllBytes(pointer.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (path.isEmpty() || path.contains("..") || !new File(path).isAbsolute())
+                throw new IOException("附加磁盘路径无效");
+            source = new File(path);
+            out.writeUTF("volpath");
+            out.writeUTF(path);
+        }
+        for (int i = 0; i < 6; ++i) {
+            String name = "vol" + i;
+            File image = new File(source, name);
+            if (i == 4 && !source.equals(folder) && !image.isFile())
+                image = new File(source, "vol4_gfx.tar");
+            volumeFile(image, out);
+            if (i >= 2)
+                volumeFile(new File(folder, name + ".delta"), out);
+        }
+    }
+
+    private static void volumeFile(File file, DataOutput out) throws IOException {
+        if (!file.isFile())
+            return;
+        out.writeUTF(file.getName());
+        out.writeLong(file.length());
+        out.writeLong(file.lastModified());
     }
 
     // Cancellation, unknown media, an I/O error or a changed file all leave the

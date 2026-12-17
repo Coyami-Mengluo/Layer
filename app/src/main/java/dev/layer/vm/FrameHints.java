@@ -34,18 +34,19 @@ final class FrameHints {
 
     void sample(long duration, boolean presented, boolean idle) {
         if (session == null) return;
-        active += Math.max(0L, duration);
-        if (presented && active > 0) {
+        if (!idle) active += Math.max(0L, duration);
+        // Report both normal presented frames AND long continuous busy stretches
+        // (e.g. window maximize or heavy redraw) so ADPF does not downclock the
+        // VM thread when Touch Boost expires or when a brief HLT occurs mid-frame.
+        if (active > 0 && (presented || active >= 33_333_333L)) {
             try {
                 session.reportActualWorkDuration(active);
             } catch (RuntimeException unsupported) {
                 unavailable = true;
                 close();
             }
+            active = 0;
         }
-        // Don't charge idle sleeps or long stretches without scanout
-        // (boot, serial terminal, static desktop) to the following frame.
-        if (idle || presented || active >= 250_000_000L) active = 0;
     }
 
     void close() {

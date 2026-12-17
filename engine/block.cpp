@@ -43,7 +43,7 @@ void BlockBus::attach(const std::array<std::unique_ptr<Disk>,6>& volumes) {
         Device& dev=devices[i];
         dev=Device{};
         dev.disk=volumes[i].get();
-        dev.ro=!dev.disk->writable();
+        dev.ro=!dev.disk || !dev.disk->writable();
         dev.serial=names[i];
         dev.bar=(0xc000+i*IoBytes)|1;
         dev.irq=lines[i];
@@ -349,7 +349,7 @@ u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram, u64 origi
         if (type)
             disk->write(at, buf.ptr, buf.length);
         else
-            disk->read(at, buf.ptr, buf.length);
+            readDisk(at, buf.ptr, buf.length);
         at += buf.length;
     }
     return finish(0, type ? 0 : total);

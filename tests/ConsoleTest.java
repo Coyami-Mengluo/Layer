@@ -81,7 +81,9 @@ public final class ConsoleTest {
                 new CpuPlan(8,8192,true).recommend(desktop,2048)==1 &&
                 new CpuPlan(2,8192,false).recommend(desktop,2048)==1,
                 "host CPU and memory limits");
-        require(large.recommend(first,2048)==1 && large.recommend(null,2048)==1 &&
+        BootOptions.Item x86 = new BootOptions.Item("linux|4|1|generic|-1|0|x86");
+        require(first.multiCore() && first.virtioGpu() && large.recommend(first,2048)==2 &&
+                !x86.multiCore() && large.recommend(x86,2048)==1 && large.recommend(null,2048)==1 &&
                 !CpuPlan.valid(0) && CpuPlan.valid(3) && CpuPlan.valid(8) && !CpuPlan.valid(9),
                 "CPU topology and architecture bounds");
         require(desktop.desktop() && desktop.live()
@@ -148,6 +150,34 @@ public final class ConsoleTest {
                 throw new AssertionError("accepted broken or unrelated gzip");
             }catch(IOException expected){}
         }
+    }
+
+    private static byte[] volumes(Path dir) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        VerifiedMedia.volumeIdentity(dir.toFile(), new DataOutputStream(bytes));
+        return bytes.toByteArray();
+    }
+
+    private static void volumeCheck(Path tmp) throws IOException {
+        Path dir = Files.createTempDirectory(tmp, "resume");
+        require(volumes(dir).length == 0, "legacy disk identity");
+        Path shared = Files.createDirectory(dir.resolve("media"));
+        Files.writeString(dir.resolve("volpath"), shared.toAbsolutePath().toString());
+        Path disk = Files.write(shared.resolve("vol5"), new byte[512]);
+        byte[] before = volumes(dir);
+        require(java.util.Arrays.equals(before, volumes(dir)), "unchanged external disk");
+        Files.write(disk, new byte[1024]);
+        byte[] resized = volumes(dir);
+        require(!java.util.Arrays.equals(before, resized), "changed external disk");
+        Files.write(dir.resolve("vol5.delta"), new byte[512]);
+        require(!java.util.Arrays.equals(resized, volumes(dir)), "changed private overlay");
+        byte[] previous = volumes(dir);
+        Path graphics = Files.write(shared.resolve("vol4_gfx.tar"), new byte[512]);
+        require(!java.util.Arrays.equals(previous, volumes(dir)), "external graphics tar identity");
+        Files.write(shared.resolve("vol4"), new byte[512]);
+        byte[] numbered = volumes(dir);
+        Files.write(graphics, new byte[1024]);
+        require(java.util.Arrays.equals(numbered, volumes(dir)), "numbered volume takes priority");
     }
 
     private static void mediaCheck() throws java.io.IOException {
@@ -296,6 +326,9 @@ public final class ConsoleTest {
         require(p.budget(45000, t, false) == extended, "use measured speed inside the stable band");
         p.adapt(240000, 240000, 1_600_000L, true);
         require(p.budget(240000, t + 666_667L, false) == 480000, "native budget ceiling");
+        Pacer armBoot = new Pacer(0, true);
+        require(armBoot.adapt(4_000_000, 4_000_000, 1, true) == 4_000_000 &&
+                armBoot.adapt(480000, 480000, 1, true) > 480000, "ARM64 boot budget");
         p.adapt(1024, 1024, 1_600_000L, true);
         require(p.budget(1024, t, false) == 1024, "do not extend slow host floor");
         Pacer capped = new Pacer(16);
@@ -311,6 +344,7 @@ public final class ConsoleTest {
         mediaCheck();
         bootOptions();
         harmony(Path.of(args[0]));
+        volumeCheck(Path.of(args[0]));
         String line = "boot=casper live-media=/dev/vda noprompt";
         require(PasteText.parameters("bad", 0, 3, line).equals(line), "replace selected parameters");
         require(PasteText.parameters("abc", 2, 1, "x\r\ny").equals("ax yc"), "paste reversed selection");

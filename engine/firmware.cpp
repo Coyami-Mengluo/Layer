@@ -529,8 +529,8 @@ void Machine::bios(u8 num) {
 }
 
 void Machine::bootLinux(Disk& image, const Boot& b, const std::string& extra, Image* ext) {
-    if (requestedCores > 1 && (!b.longKernel || b.arm64))
-        throw Error("多核需要 x86-64 Linux 启动项");
+    if (requestedCores > 1 && !b.longKernel && !b.arm64)
+        throw Error("多核需要 64 位 Linux 启动项");
     if (b.arm64) {
         if (ram.size() < 64 * 1024 * 1024)
             throw Error("ARM64 Linux 至少需要 64 MiB 内存");
@@ -712,24 +712,29 @@ void Machine::boot(Image&, Disk& disk, const Boot& b, Disk* destination, bool fr
         }
     }
     if (!fromHard && b.kind == Boot::Kernel) {
-        if (b.openHarmony) {
-            if (!disk.writable())
+        if (b.openHarmony || b.huaweiUpdate) {
+            if (b.openHarmony && !b.arm64 && !disk.writable())
                 throw Error("OpenHarmony 需要独立的差分盘，请指定 --delta");
-            if (destination || externalInitrd)
+            if (destination || (b.openHarmony && !b.arm64 && externalInitrd))
                 throw Error("OpenHarmony 已包含系统盘和初始内存盘");
-            for(unsigned i=0;i<bundled.size();++i){
-                const auto& r=b.volumes[i];
-                bundled[i]=std::make_unique<Disk>(disk,r.start,r.bytes,i>=3);
+            for (unsigned i = 0; i < bundled.size(); ++i) {
+                const auto& r = b.volumes[i];
+                if (r.bytes)
+                    bundled[i] = std::make_unique<Disk>(disk, r.start, r.bytes, disk.writable() && i >= 3);
+                else
+                    bundled[i].reset();
             }
             blocks.attach(bundled);
-            auto base=b.defaultArgs(true);
-            if(!cmdline.empty() && cmdline!=base)base+=" "+cmdline;
-            bootLinux(disk,b,base,nullptr);
+            auto base = b.defaultArgs(disk.writable());
+            if (!cmdline.empty() && cmdline != base)
+                base += " " + cmdline;
+            bootLinux(disk, b, base, externalInitrd);
             return;
         }
         const bool direct = b.format == "bzImage" || b.format == "Image" ||
                             b.format == "boot.img" || b.format == "UKI";
-        blocks.attach(direct ? nullptr : &disk, destination, b.diskLinux() && disk.writable());
+        if (!(direct && blocks.hasAny()))
+            blocks.attach(direct ? nullptr : &disk, destination, b.diskLinux() && disk.writable());
         if (b.diskLinux()) {
             Boot now = b;
             if (!findDiskLinux(disk, now))

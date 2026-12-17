@@ -64,15 +64,15 @@ final class BootOptions {
         }
 
         boolean harmony() {
-            return type.equals("openharmony");
+            return type.equals("openharmony") || type.equals("huawei-update");
         }
 
         boolean multiCore() {
-            return linux() && arch==X64;
+            return linux() && (arch==X64 || arch==ARM);
         }
 
         boolean virtioGpu() {
-            return linux() && arch!=ARM;
+            return linux();
         }
 
         boolean live() {
@@ -97,7 +97,8 @@ final class BootOptions {
         String system() {
             if (!linux())
                 return method();
-            return (harmony() ? "OpenHarmony"
+            return (type.equals("huawei-update") ? "HarmonyOS UPDATE.APP"
+                          : harmony() ? (arch == ARM ? "HarmonyOS" : "OpenHarmony")
                           : installedDesktop() ? "Ubuntu Desktop · 硬盘"
                           : liveDesktop() ? "Ubuntu Desktop"
                                    : live()                ? "Linux Live"

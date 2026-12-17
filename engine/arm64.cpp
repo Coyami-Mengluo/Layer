@@ -7,8 +7,10 @@
 namespace layer {
 std::string Arm64::status() const {
     std::ostringstream out;
-    out << std::hex << "A64 PC=" << here << " op=" << last << " PSTATE=" << ps << " elr=" << elr
-        << " esr=" << esr << " far=" << far << " SP=" << regsp(31) << " LR=" << x[30];
+    out << std::hex << (!(ps & A32) ? "A64" : (ps & Thumb) ? "Thumb" : "A32")
+        << " PC=" << here << " op=" << last << " PSTATE=" << ps << " elr=" << elr
+        << " esr=" << esr << " far=" << far << " SP=" << ((ps & A32) ? x[13] : regsp(31))
+        << " LR=" << ((ps & A32) ? x[14] : x[30]);
     for (unsigned i = 0; i < 31; i++)
         out << " x" << std::dec << i << "=" << std::hex << x[i];
     return out.str();
@@ -16,7 +18,8 @@ std::string Arm64::status() const {
 
 void Arm64::unsupported(const char* reason) const {
     std::ostringstream s;
-    s << "ARM64 · " << reason << " @ " << std::hex << here << " (" << last << ")";
+    s << (!(ps & A32) ? "ARM64" : (ps & Thumb) ? "Thumb" : "ARM32")
+      << " · " << reason << " @ " << std::hex << here << " (" << last << ")";
     throw Error(s.str());
 }
 
@@ -243,7 +246,18 @@ bool Arm64::cond(unsigned c) const {
                         set(d, right == 0 ? 0 : right == -1 ? 0ULL - left : u64(left / right), wide);
                     } else if (k >= 8 && k <= 11)
                         set(d, shift(a, k - 8, unsigned(b)), wide);
-                    else
+                    else if (k >= 16 && k <= 23) {
+                        u32 acc = u32(a);
+                        u64 val = b;
+                        unsigned bytes = 1u << (k & 3);
+                        u32 poly = (k & 4) ? 0x82f63b78u : 0xedb88320u;
+                        for (unsigned j = 0; j < bytes; ++j) {
+                            acc ^= u8(val >> (j * 8));
+                            for (unsigned bit = 0; bit < 8; ++bit)
+                                acc = (acc & 1) ? ((acc >> 1) ^ poly) : (acc >> 1);
+                        }
+                        set(d, acc, false);
+                    } else
                         unsupported("two source");
                 } else {
                     u64 v = 0;
@@ -283,40 +297,85 @@ bool Arm64::cond(unsigned c) const {
 
 void Arm64::step(u32 i) { execute(i); }
 
-void Arm64::run(unsigned budget) {
-    m.idleTicks = 0;
-    m.halted = false;
+u64 Arm64::runCore(unsigned budget) {
+    // The worker and its stack own the read-side lock for this slice.
+    // Destruction must also release it on an interpreter exception.
+    std::shared_lock<std::shared_mutex> access;
+    if (primary || smp) {
+        access = std::shared_lock(lead().bus);
+        execution = &access;
+    }
+    struct Leave {
+        Arm64& cpu;
+        ~Leave() { cpu.execution = nullptr; }
+    } leave{*this};
+    syncTlbShootdown();
     nextIrq = 0;
     u64 codeKey = 0;
     u32 codeEpoch = 0, codeOffset = 0;
-    try {
-        while (budget-- && !m.stopped && !m.halted) {
-            if (!(ps & 128) && m.ticks >= nextIrq)
-                checkIrq();
-            m.ticks++;
-            ++m.steps;
-            here = pc;
-            // Reuse only the checked page offset. Re-read the opcode from RAM
-            // even when the guest modifies code. Include EL and alignment.
-            u64 key = (pc & (pageMask | 3)) | (ps & 4);
-            if (codeKey != key || codeEpoch != epoch) {
-                if (!codePage(pc, codeOffset))
-                    continue;
-                codeEpoch = epoch;
-                codeKey = key;
-            }
-            last = le32(m.ram.data() + codeOffset + (pc & 4095));
-            pc += 4;
-            if (trace)
-                std::fprintf(stderr, "%llu %016llx %08x %016llx %016llx %016llx %08x\n",
-                             (unsigned long long)m.steps, (unsigned long long)here, last,
-                             (unsigned long long)x[0], (unsigned long long)x[1],
-                             (unsigned long long)x[2], ps);
-            execute(last);
+    u64 completed = 0;
+    u64 yieldAt = 2048;
+    const bool single = !primary && !smp;
+    while (budget && !m.stopped && (!single || !m.halted) && isOnline.load(std::memory_order_relaxed)) {
+        if (!single && completed >= yieldAt) {
+            access.unlock();
+            access.lock();
+            yieldAt = completed + 2048;
+            syncTlbShootdown();
+            if (m.stopped) break;
         }
-    } catch (const Error& e) {
-        m.error = e.what();
-        m.stopped = true;
+        if (wfi.load(std::memory_order_relaxed)) {
+            if (irq() == 1023)
+                break;
+            wfi.store(false, std::memory_order_relaxed);
+        }
+        if (!(ps & 128) && (single ? m.ticks >= nextIrq : (sgiPending.load(std::memory_order_relaxed) || m.ticks >= nextIrq)))
+            checkIrq();
+        here = pc;
+        if (ps & A32) {
+            ++completed;
+            if (single) { ++m.ticks; ++m.steps; }
+            --budget;
+            run32();
+            continue;
+        }
+        u64 key = (pc & (pageMask | 3)) | (ps & 4);
+        if (codeKey != key || codeEpoch != epoch) {
+            if (!codePage(pc, codeOffset)) {
+                ++completed;
+                if (single) { ++m.ticks; ++m.steps; }
+                --budget;
+                continue;
+            }
+            codeEpoch = epoch;
+            codeKey = key;
+        }
+        if (m.translateBlocks && !trace && budget >= 2) {
+            unsigned slice = single ? budget : std::min(budget, 2048u);
+            if (!(ps & 128) && nextIrq > m.ticks && nextIrq - m.ticks < slice)
+                slice = unsigned(nextIrq - m.ticks);
+            if (slice >= 2) {
+                unsigned done = runJit(codeOffset, slice);
+                if (done) {
+                    completed += done;
+                    if (single) { m.ticks += done; m.steps += done; }
+                    budget = done >= budget ? 0 : budget - done;
+                    continue;
+                }
+            }
+        }
+        ++completed;
+        if (single) { ++m.ticks; ++m.steps; }
+        --budget;
+        last = u32(readRam(codeOffset + (pc & 4095), 4));
+        pc += 4;
+        if (trace)
+            std::fprintf(stderr, "%llu %016llx %08x %016llx %016llx %016llx %08x\n",
+                         (unsigned long long)m.steps, (unsigned long long)here, last,
+                         (unsigned long long)x[0], (unsigned long long)x[1],
+                         (unsigned long long)x[2], ps);
+        execute(last);
     }
+    return single ? 0 : completed;
 }
 } // namespace layer

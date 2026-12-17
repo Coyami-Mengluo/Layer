@@ -104,6 +104,7 @@ void Arm64::type(const std::string& text) {
 }
 
 void Arm64::key(int scan, bool down) {
+    beforeDma();
     keyboard.key(scan, down, m.ram);
 }
 
@@ -121,6 +122,10 @@ void Arm64::scheduleAlarm(bool cleared) {
 // Devices are synchronous. Until the next timer deadline only an MMIO
 // operation or new input between runs can make another interrupt visible.
 void Arm64::checkIrq() {
+    if (m.blocks.gpu.busy()) {
+        auto guard = lockDevice();
+        if (m.blocks.gpu.poll(m.ram)) beforeDma();
+    }
     if (irq() != 1023) {
         exception(0, 0, pc, true);
         return;
@@ -132,33 +137,44 @@ void Arm64::checkIrq() {
 }
 
 unsigned Arm64::irq() const {
-    if (!(dist & 3) || !(ctl & 3))
+    const Arm64& p = primary ? *primary : *this;
+    if (!(p.dist & 3) || !(ctl & 3))
         return 1023;
-    u64 bits = pending;
-    for (unsigned j = 0; j < 2; j++)
-        if (m.blocks.devices[j].isr)
-            bits |= 1ULL << (48 + j);
-    if (keyboard.irq() >= 0)
-        bits |= 1ULL << 50;
-    if (m.blocks.tablet.irq() >= 0)
-        bits |= 1ULL << 51;
-    if (!input.empty() && (uart[14] & 0x50))
-        bits |= 1ULL << 33;
-    if (rtcEnabled && m.ticks >= rtcDeadline)
-        bits |= 1ULL << 34;
+    u64 bits = (pending & ~0xffffULL) | u64(sgiPending.load(std::memory_order_acquire));
+    if (coreId == 0) {
+        bits |= (p.pending & ~0xffffffffULL);
+        for (unsigned j = 0; j < 2; j++)
+            if (m.blocks.devices[j].isr)
+                bits |= 1ULL << (48 + j);
+        for (unsigned j = 2; j < 6; j++)
+            if (m.blocks.devices[j].isr)
+                bits |= 1ULL << (51 + j);
+        if (p.keyboard.irq() >= 0)
+            bits |= 1ULL << 50;
+        if (m.blocks.tablet.irq() >= 0)
+            bits |= 1ULL << 51;
+        if (m.blocks.gpu.irq() >= 0)
+            bits |= 1ULL << 52;
+        if (!p.input.empty() && (p.uart[14] & 0x50))
+            bits |= 1ULL << 33;
+        if (p.rtcEnabled && m.ticks >= p.rtcDeadline)
+            bits |= 1ULL << 34;
+    }
     for (unsigned n = 0; n < 2; n++)
         if ((timers[n].ctl & 3) == 1 && m.ticks >= timers[n].compare)
             bits |= 1ULL << (n ? 27 : 30);
-    bits &= enable & ~active;
+    u64 mask = (enable & 0xffffffffULL) | (p.enable & ~0xffffffffULL);
+    bits &= mask & ~active;
     if (!bits)
         return 1023;
     unsigned best = 1023, pri = pmr;
     while (bits) {
         unsigned id = std::countr_zero(bits);
         bits &= bits - 1;
-        if (priority[id] < pri) {
+        u8 pr = id < 32 ? priority[id] : p.priority[id];
+        if (pr < pri) {
             best = id;
-            pri = priority[id];
+            pri = pr;
         }
     }
     return best;
@@ -167,6 +183,10 @@ unsigned Arm64::irq() const {
 void Arm64::sleep() {
     if (irq() != 1023)
         return;
+    if (primary || smp) {
+        wfi.store(true, std::memory_order_release);
+        return;
+    }
     u64 until = m.ticks + hz / 100;
     if (rtcEnabled && rtcDeadline > m.ticks)
         until = std::min(until, rtcDeadline);
@@ -182,6 +202,8 @@ void Arm64::sleep() {
 }
 
 u32 Arm64::readDevice(u64 addr, unsigned size) {
+    auto guard = lockDevice();
+    Arm64& p = primary ? *primary : *this;
     nextIrq = 0;
     if (addr - rtcBase < 0x1000) {
         u32 a = u32(addr - rtcBase);
@@ -190,44 +212,48 @@ u32 Arm64::readDevice(u64 addr, unsigned size) {
             return ids[(a - 0xfe0) / 4];
         switch (a) {
             case 0:
-                return rtcNow();
+                return p.rtcNow();
             case 4:
-                return rtcMatch;
+                return p.rtcMatch;
             case 8:
-                return rtcLoad;
+                return p.rtcLoad;
             case 12:
                 return 1;
             case 16:
-                return rtcEnabled;
+                return p.rtcEnabled;
             case 20:
-                return m.ticks >= rtcDeadline;
+                return m.ticks >= p.rtcDeadline;
             case 24:
-                return rtcEnabled && m.ticks >= rtcDeadline;
+                return p.rtcEnabled && m.ticks >= p.rtcDeadline;
             default:
                 return 0;
         }
     }
+    if (addr - 0xa005000 < 0x4000)
+        return p.diskRead(2u + unsigned((addr - 0xa005000) >> 12), u32(addr & 4095), size);
+    if (addr - 0xa004000 < 4096)
+        return m.blocks.gpu.mmioRead(u32(addr & 4095), size);
     if (addr - 0xa002000 < 8192)
-        return ((addr & 4096) ? m.blocks.tablet : keyboard).mmioRead(u32(addr & 4095), size);
+        return ((addr & 4096) ? m.blocks.tablet : p.keyboard).mmioRead(u32(addr & 4095), size);
     if (addr - 0xa000000 < 8192)
-        return diskRead((addr >> 12) & 1, u32(addr & 4095), size);
+        return p.diskRead((addr >> 12) & 1, u32(addr & 4095), size);
     if (addr - uartBase < 0x1000) {
         u32 a = u32(addr - uartBase);
         static constexpr u8 ids[] = {0x11, 0x10, 0x14, 0, 0x0d, 0xf0, 5, 0xb1};
         if (a >= 0xfe0)
             return ids[(a - 0xfe0) / 4];
         if (a == 0) {
-            if (input.empty())
+            if (p.input.empty())
                 return 0;
-            u8 c = input.front();
-            input.pop_front();
+            u8 c = p.input.front();
+            p.input.pop_front();
             return c;
         }
         if (a == 0x18)
-            return 0x85 | (input.empty() ? 0x10 : 0);
+            return 0x85 | (p.input.empty() ? 0x10 : 0);
         if (a == 0x3c || a == 0x40)
-            return (input.empty() ? 0x20 : 0x30) & (a == 0x40 ? uart[14] : ~0u);
-        return a < 64 ? uart[a >> 2] : 0;
+            return (p.input.empty() ? 0x20 : 0x30) & (a == 0x40 ? p.uart[14] : ~0u);
+        return a < 64 ? p.uart[a >> 2] : 0;
     }
     if (addr - cpuBase < 0x10000) {
         u32 a = u32(addr - cpuBase);
@@ -239,7 +265,9 @@ u32 Arm64::readDevice(u64 addr, unsigned size) {
             unsigned n = irq();
             if (a == 0xc && n < 64) {
                 active |= 1ULL << n;
-                pending &= ~(1ULL << n);
+                if (n < 16) sgiPending.fetch_and(~(1u << n), std::memory_order_acq_rel);
+                else if (n < 32) pending &= ~(1ULL << n);
+                else p.pending &= ~(1ULL << n);
             }
             return n;
         }
@@ -252,64 +280,86 @@ u32 Arm64::readDevice(u64 addr, unsigned size) {
     if (addr - gicBase < 0x10000) {
         u32 a = u32(addr - gicBase);
         if (a == 0)
-            return dist;
+            return p.dist;
         if (a == 4)
-            return 1;
+            return 1 | ((p.coreCount() - 1) << 5);
         if (a == 8)
             return 0x0200043b;
         if (a == 0xfe8)
             return 0x20;
         if (a >= 0x80 && a < 0x88)
-            return u32(group >> (8 * (a - 0x80)));
+            return u32(p.group >> (8 * (a - 0x80)));
         if (a >= 0x100 && a < 0x400 && (a & 127) < 8) {
-            u64 map = a < 0x200 ? enable : a < 0x300 ? pending : active;
+            bool spi = (a & 7) >= 4;
+            u64 map = a < 0x200 ? (spi ? p.enable : enable)
+                    : a < 0x300 ? (spi ? p.pending : (pending | sgiPending.load(std::memory_order_relaxed)))
+                                : (spi ? p.active : active);
             return u32(map >> (8 * (a & 7)));
         }
         if (a >= 0x400 && a < 0x440) {
             u32 result = 0;
-            for (unsigned n = 0; n < size && n < 4 && a + n < 0x440; n++)
-                result |= u32(priority[a - 0x400 + n]) << (8 * n);
+            for (unsigned n = 0; n < size && n < 4 && a + n < 0x440; n++) {
+                unsigned idx = a - 0x400 + n;
+                result |= u32(idx < 32 ? priority[idx] : p.priority[idx]) << (8 * n);
+            }
             return result;
         }
-        if (a >= 0x800 && a < 0x840)
+        if (a >= 0x800 && a < 0x820) {
+            u32 mask = 1u << coreId;
+            return mask | (mask << 8) | (mask << 16) | (mask << 24);
+        }
+        if (a >= 0x820 && a < 0x840)
             return 0x01010101;
         if (a >= 0xc00 && a < 0xc10)
-            return gicCfg[(a - 0xc00) / 4];
+            return p.gicCfg[(a - 0xc00) / 4];
         return 0;
     }
     return 0;
 }
 
 void Arm64::writeDevice(u64 addr, unsigned size, u32 value) {
+    auto guard = lockDevice();
+    Arm64& p = primary ? *primary : *this;
     nextIrq = 0;
+    if (addr - 0xa000000 < 0x9000 && (addr & 4095) == 0x50 && size == 4)
+        beforeDma();
     if (addr - rtcBase < 0x1000) {
         switch (addr - rtcBase) {
             case 4:
-                rtcMatch = value;
-                scheduleAlarm(false);
+                p.rtcMatch = value;
+                p.scheduleAlarm(false);
                 break;
             case 8:
-                rtcLoad = value;
-                rtcStart = m.ticks;
-                scheduleAlarm(false);
+                p.rtcLoad = value;
+                p.rtcStart = m.ticks;
+                p.scheduleAlarm(false);
                 break;
             case 16:
-                rtcEnabled = value & 1;
+                p.rtcEnabled = value & 1;
                 break;
             case 28:
                 if (value & 1)
-                    scheduleAlarm(true);
+                    p.scheduleAlarm(true);
                 break;
         }
         return;
     }
+    if (addr - 0xa005000 < 0x4000) {
+        if (size == 4)
+            p.diskWrite(2u + unsigned((addr - 0xa005000) >> 12), u32(addr & 4095), value);
+        return;
+    }
+    if (addr - 0xa004000 < 4096) {
+        m.blocks.gpu.mmioWrite(u32(addr & 4095), size, value, m.ram);
+        return;
+    }
     if (addr - 0xa002000 < 8192) {
-        ((addr & 4096) ? m.blocks.tablet : keyboard).mmioWrite(u32(addr & 4095), size, value, m.ram);
+        ((addr & 4096) ? m.blocks.tablet : p.keyboard).mmioWrite(u32(addr & 4095), size, value, m.ram);
         return;
     }
     if (addr - 0xa000000 < 8192) {
         if (size == 4)
-            diskWrite((addr >> 12) & 1, u32(addr & 4095), value);
+            p.diskWrite((addr >> 12) & 1, u32(addr & 4095), value);
         return;
     }
     if (addr - uartBase < 0x1000) {
@@ -317,7 +367,7 @@ void Arm64::writeDevice(u64 addr, unsigned size, u32 value) {
         if (!a && m.serial.size() < 1048576)
             m.serial.push_back(char(value));
         if (a < 64)
-            uart[a >> 2] = value;
+            p.uart[a >> 2] = value;
         return;
     }
     if (addr - cpuBase < 0x10000) {
@@ -333,13 +383,16 @@ void Arm64::writeDevice(u64 addr, unsigned size, u32 value) {
     if (addr - gicBase < 0x10000) {
         u32 a = u32(addr - gicBase);
         if (a == 0)
-            dist = value;
+            p.dist = value;
         if (a >= 0x80 && a < 0x88) {
             unsigned shift = 8 * (a & 7);
-            group = (group & ~(0xffffffffULL << shift)) | (u64(value) << shift);
+            p.group = (p.group & ~(0xffffffffULL << shift)) | (u64(value) << shift);
         }
         if (a >= 0x100 && a < 0x400 && (a & 127) < 8) {
-            u64& map = a < 0x200 ? enable : a < 0x300 ? pending : active;
+            bool spi = (a & 7) >= 4;
+            u64& map = a < 0x200 ? (spi ? p.enable : enable)
+                     : a < 0x300 ? (spi ? p.pending : pending)
+                                 : (spi ? p.active : active);
             u64 bits = u64(value) << (8 * (a & 7));
             if (a & 128)
                 map &= ~bits;
@@ -347,13 +400,16 @@ void Arm64::writeDevice(u64 addr, unsigned size, u32 value) {
                 map |= bits;
         }
         if (a >= 0x400 && a < 0x440) {
-            for (unsigned n = 0; n < size && n < 4 && a + n < 0x440; n++)
-                priority[a - 0x400 + n] = u8(value >> (8 * n));
+            for (unsigned n = 0; n < size && n < 4 && a + n < 0x440; n++) {
+                unsigned idx = a - 0x400 + n;
+                if (idx < 32) priority[idx] = u8(value >> (8 * n));
+                else p.priority[idx] = u8(value >> (8 * n));
+            }
         }
         if (a >= 0xc00 && a < 0xc10)
-            gicCfg[(a - 0xc00) / 4] = value;
-        if (a == 0xf00 && (((value >> 24) & 3) == 2 || (value & (1 << 16))))
-            pending |= 1ULL << (value & 15);
+            p.gicCfg[(a - 0xc00) / 4] = value;
+        if (a == 0xf00)
+            sendSgi((value >> 24) & 3, (value >> 16) & 0xff, value & 15);
     }
 }
 } // namespace layer

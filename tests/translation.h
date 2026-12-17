@@ -66,7 +66,7 @@ struct TranslationTest {
             if(requestAt && sim.pc==target && ++entries==requestAt+1)
                 put32(ram+gate,busRequest+1);
             sim.last=le32(ram+armCode+offset);
-            if(lose && (sim.last&0x3fe0fc00)==0x0800fc00)sim.exclusive=~0ULL;
+            if(lose && (sim.last&0x3fe0fc00)==0x0800fc00)sim.clearExclusive();
             sim.here=sim.pc;
             sim.pc+=4;
             sim.step(sim.last);
@@ -1146,6 +1146,10 @@ struct TranslationTest {
 #if defined(__aarch64__)
         check(a.translationStats().nativeLinks-old.nativeLinks>=330,"no cross-page BR");
 #ifdef LAYER_PROFILE
+        // The first run can now stay entirely in machine code after
+        // publishing both pages. Reenter at the first block and force
+        // the final block to be on the other page.
+        check(run(6)==6 && a.ip==guest && a.q[AX]==2,"cross-page endpoint budget");
         check(a.translationStats().crossRuns && a.translationStats().turnHits,
               "no cross-page endpoints or reuses");
 #endif
@@ -1165,16 +1169,30 @@ struct TranslationTest {
         a.reset();(void)a.translate(guest,false,false,true);
         (void)a.translate(dest,false,false,true);
         check(run()>=1002,"rebind after CR3");
-        // Evict the execute slot with a colliding, still-mapped data page.
+        // A data translation that used to evict code must now leave it
+        // alone. A real execute collision still revokes every linked proof.
+        bool dataCollision=false;
         for(u32 i=0;i<4096;++i){
             const u64 tag=u64(i)<<3;
             if(&a.pageSlot(tag)!=&a.pageSlot((u64(dest>>12)<<3)|1))continue;
             if(i>=512)put64(ram+0x3000+(i>>9)*8,0x83);
             else put64(ram+0x9000+i*8,3);
             (void)a.translate(u64(i)<<12,false);
+            dataCollision=true;
             break;
         }
-        check(run()==2 && a.ip==dest,"evicted execute slot reused");
+        check(dataCollision && run()>=1002,"data access evicted separate execute slot");
+        bool collided=false;
+        for(u32 i=0;i<4096;++i){
+            u64 addr=u64(i)<<12;
+            if(i==(dest>>12) || &a.execSlot((u64(i)<<3)|1)!=&a.execSlot((u64(dest>>12)<<3)|1))continue;
+            if(i>=512)put64(ram+0x3000+(i>>9)*8,0x83);
+            else put64(ram+0x9000+i*8,3);
+            (void)a.translate(addr,false,false,true);
+            collided=true;
+            break;
+        }
+        check(collided && run()==2 && a.ip==dest,"evicted execute slot reused");
         (void)a.translate(dest,false,false,true);
         check(run()>=1002,"rebind after eviction");
         b.store(alias+9,1,0);
@@ -1356,6 +1374,392 @@ struct TranslationTest {
               cpu.q[SI]==data+4096 && cpu.q[AX]==0x9512 && (cpu.flags&ZF),
               "linked first-instruction guard clobbered flags or IP");
     }
+    void armCompat(){
+        auto vm=std::make_unique<Machine>(4);
+        auto cpu=std::make_unique<Arm64>(*vm);
+        auto& a=*cpu;
+        constexpr u32 base=Arm64::base, code=base+armCode, sp=base+data;
+        auto* p=vm->ram.data()+armCode;
+        check(a.sysread(0xc020)==0x11,"AArch64 default execution state");
+        a.compat32=true;
+        check(a.sysread(0xc020)==0x12,"AArch32 EL0 capability");
+        a.vbar=base;
+        a.pc=code;
+        a.spsr=0x10;
+        a.elr=code+4;
+        a.x[3]=code+13;
+        a.x[14]=code+24;
+        a.x[13]=sp;
+        put32(p,0xd69f03e0);     // ERET into an ARM user task
+        put32(p+4,0xe3a00005);   // MOV r0, #5
+        put32(p+8,0xe12fff13);   // BX r3
+        put16(p+12,0x3003);      // ADDS r0, #3
+        put16(p+14,0xdf00);      // SVC #0
+        put16(p+16,0x4770);      // BX lr
+        put32(p+24,0xef000000);  // ARM SVC #0
+        put32(vm->ram.data()+0x600,0xd69f03e0);
+        put32(vm->ram.data()+0x680,0xd69f03e0);
+        vm->translateBlocks=true;
+        a.run(5);
+        check(!vm->stopped&&a.x[0]==8&&a.pc==base+0x600&&a.elr==code+16&&
+              a.esr==0x44000000&&(a.spsr&63)==0x30,"Thumb syscall entry");
+        a.run(3);
+        check(a.esr==0x46000000&&a.elr==code+28&&(a.spsr&63)==0x10&&
+              a.x[13]==sp,"A32 syscall and user stack");
+        a.spsr=0x30;
+        a.elr=code+33;
+        a.run(1);
+        check(!vm->stopped&&a.pc==code+32&&a.ps==0x30,"Thumb signal handler entry");
+
+        a.ps=0x30;a.pc=code+32;
+        put16(p+32,0x2800); // CMP r0, #0
+        put16(p+34,0xbf04); // ITT EQ
+        put16(p+36,0x3201);
+        put16(p+38,0x2101);
+        for(unsigned value:{0u,1u}){
+            a.pc=code+32;a.x[0]=value;a.x[1]=a.x[2]=0;
+            a.run(2);
+            a.exception(0,0,a.pc,true);
+            check(a.pc==base+0x680,"A32 IRQ vector");
+            a.run(3);
+            check(a.x[1]==1-value&&a.x[2]==1-value&&!(a.ps&0x0600fc00),"IT state across IRQ");
+        }
+        auto wide=[&](u32 op){
+            put16(p+4094,u16(op>>16));put16(p+4096,u16(op));
+            a.pc=code+4094;a.run(1);
+            check(!vm->stopped&&a.pc==code+4098,"T32 split fetch "+vm->error);
+        };
+        wide(0xf64b62ef);
+        check(a.x[2]==0xbeef,"T32 MOVW");
+        a.tpidr[1]=0x12345678;
+        wide(0xee1d4f70);
+        check(a.x[4]==0x12345678,"T32 user TLS");
+        a.x[1]=sp;
+        put32(vm->ram.data()+data,41);
+        wide(0xe8514f00); // LDREX
+        check(a.x[4]==41&&a.store(sp,4,42)&&a.store(sp,4,41),"T32 intervening writes");
+        wide(0xe8414300);
+        check(a.x[3]==1,"T32 STREX after ABA");
+        wide(0xe8514f00);a.x[4]=123;wide(0xe8414300);
+        check(a.x[3]==0&&le32(vm->ram.data()+data)==123,"T32 STREX success");
+        a.x[6]=sp;
+        wide(0xf9e68cbd); // VLD1.32 {d24[], d25[]}, [r6:32]!
+        check(a.vec[12].lo==0x7b0000007bULL&&a.vec[12].hi==a.vec[12].lo&&
+              a.x[6]==sp+4,"T32 replicated pair for GNU hash");
+        a.vec[8].hi=0x0004000300020001ULL;a.vec[11].hi=0x0005000600070008ULL;
+        a.vec[16].lo=0x42;
+        wide(0xffd12ca7); // VMULL.U16 q9,d17,d23
+        check(a.vec[9].lo==0x0000000e00000008ULL&&a.vec[9].hi==0x0000001400000012ULL&&
+              a.vec[16].lo==0x42,"T32 widening multiply preserves A64 upper registers");
+        a.vec[3]={0x0201807fffffff00ULL,0x0807060504030201ULL};
+        wide(0xffb0a2c6); // VPADDL.U8 q5,q3, observed during Android boot
+        check(a.vec[5].lo==0x000300ff01fe00ffULL&&a.vec[5].hi==0x000f000b00070003ULL,
+              "T32 unsigned pairwise long add");
+        a.vec[1]={0x42,0x0002fffdffff0001ULL};
+        wide(0xffb43603); // VPADAL.S16 d3,d3
+        check(a.vec[1].lo==0x42&&a.vec[1].hi==0x0002fffcffff0001ULL,
+              "T32 signed pairwise long accumulate in place");
+        wide(0xffb404c2); // VCLZ.I16 q0,q1
+        check(a.vec[0].lo==0x0010001000100009ULL&&a.vec[0].hi==0x000e00000000000fULL,
+              "T32 leading zeros");
+        a.x[9]=0xfffe;a.x[0]=7;a.x[2]=20;
+        wide(0xfb192300); // SMLABB r3,r9,r0,r2
+        check(a.x[3]==6,"T32 signed halfword multiply accumulate");
+        a.x[3]=0x4f53f9be;
+        wide(0xfa3ff383); // UXTB16 r3,r3
+        check(a.x[3]==0x005300be,"T32 packed zero extension");
+        a.x[6]=0x400d0000;
+        wide(0xf3868800); // MSR APSR_nzcvq,r6
+        check((a.ps&0xf800003f)==0x40000030,"T32 application flags preserve execution state");
+        wide(0xf3ef8100); // MRS r1,APSR
+        check((a.x[1]&0xf800003f)==0x40000010,"T32 MRS excludes Thumb and IT bits");
+        a.pc=base+vm->ram.size()-2;
+        put16(vm->ram.data()+vm->ram.size()-2,0xf64b);
+        a.run(1);
+        check(a.pc==base+0x600&&a.far==base+vm->ram.size()&&a.elr==a.far-2&&
+              (a.esr>>26)==0x20,"T32 second page instruction abort");
+        std::cout<<"ARM and Thumb EL0, IRQ, syscall, IT, split fetch, TLS, exclusives and NEON OK\n";
+    }
+
+    void armGraphicsOps(){
+        auto vm=std::make_unique<Machine>(4);
+        auto cpu=std::make_unique<Arm64>(*vm);
+        auto& a=*cpu;
+        // Original fault on the ARM64 boot animation path. Exercise fetch,
+        // decode and conversion in place, including NaN and positive overflow.
+        put32(vm->ram.data()+armCode,0x4f30fc21); // FCVTZS V1.4S,V1.4S,#16
+        a.vec[1]={0xc02000003fc00000ULL,0x7fc000007f800000ULL};
+        a.pc=Arm64::base+armCode;
+        a.run(1);
+        check(!vm->stopped && a.pc==Arm64::base+armCode+4 &&
+              a.vec[1].lo==0xfffd800000018000ULL && a.vec[1].hi==0x7fffffff &&
+              (a.fpsr&1),"ARM fixed-point vector boot conversion");
+        auto expect=[&](u32 op,u64 lo,u64 hi=0){
+            a.step(op);
+            check(a.vec[0].lo==lo && a.vec[0].hi==hi,"ARM graphics instruction "+std::to_string(op));
+        };
+        a.vec[1]={0xc02000003fc00000ULL,0};
+        expect(0x2f38fc20,384); // FCVTZU V0.2S,V1.2S,#8
+        expect(0x5f30fc20,0x18000); // FCVTZS S0,S1,#16
+        a.step(0x1e18c020);
+        check(a.x[0]==0x18000,"ARM fixed-point FCVTZS W0,S1,#16");
+        a.x[1]=u32(-98304);
+        expect(0x1e02c020,0xbfc00000); // SCVTF S0,W1,#16
+        a.vec[1]={0x3ff8000000000000ULL,0};
+        a.step(0x9e598020);
+        check(a.x[0]==0x180000000ULL,"ARM fixed-point FCVTZU X0,D1,#32");
+        a.x[1]=a.x[0];
+        expect(0x9e438020,a.vec[1].lo);
+
+        // Half conversion, ties to even, bottom subnormal and upper half.
+        a.vec[1]={0x3f8030003f801000ULL,0x8000000033800000ULL};
+        constexpr u64 half=0x800000013c023c00ULL;
+        expect(0x0e216820,half);
+        a.vec[0].lo=42;
+        expect(0x4e216820,42,half);
+        a.vec[1]=a.vec[0];
+        expect(0x4e217820,0x3f8040003f800000ULL,0x8000000033800000ULL);
+        a.vec[1]={0x3c00,0};
+        expect(0x1ee24020,0x3f800000);
+        for(unsigned h=0;h<65536;++h){
+            a.vec[1]={h,0};
+            a.step(0x1ee24020); // FCVT S0,H1
+            a.vec[1]=a.vec[0];
+            a.step(0x1e23c020); // FCVT H0,S1
+            unsigned quiet=(h&0x7fff)>0x7c00 ? 512 : 0;
+            check(a.vec[0].lo==(h|quiet) && !a.vec[0].hi,"ARM binary16 round trip");
+        }
+
+        a.fpsr=0;
+        a.vec[1]={0x800000007fffffffULL,0};
+        a.vec[2]={0xffffffff00000001ULL,0};
+        expect(0x4ea20c20,0x800000007fffffffULL); // SQADD
+        check(a.fpsr==(1u<<27),"ARM saturation flag");
+        a.vec[1]={0x01ff,0};a.vec[2]={0x0200,0};
+        expect(0x2e222c20,255); // UQSUB
+        expect(0x2e221420,0x280); // URHADD
+        expect(0x0e622420,0xffff); // SHSUB rounds -1 down
+        check(a.fpsr==(1u<<27),"ARM sticky saturation flag");
+        a.vec[1]={0x80000001,0};a.vec[2]={0x80004000,0x40000000};
+        expect(0x0e62b420,0x7fff0000); // SQDMULH
+        expect(0x2e62b420,0x7fff0001); // SQRDMULH
+        expect(0x0f52d820,0xc0000001); // SQRDMULH V0.4H,V1.4H,V2.H[5]
+        a.vec[0]={3,0};
+        expect(0x2f520820,0x4003); // MLA
+        expect(0x2f524820,3); // MLS
+
+        a.vec[1]={0x0000000040000000ULL,0};
+        a.vec[2]={0x7f8000003f000000ULL,0};
+        expect(0x0e22fc20,0x400000003f800000ULL); // FRECPS
+        expect(0x0ea2fc20,0x3fc000003f800000ULL); // FRSQRTS
+        expect(0x2e22dc20,0x7fc000003f800000ULL); // 0 * infinity
+        a.vec[1]={0xbfc000003fe00000ULL,0x40000000c0000000ULL};
+        expect(0x0ea19820,0xbf8000003f800000ULL); // FRINTZ
+        expect(0x6e30f820,0x40000000); // FMAXV
+        expect(0x6eb0f820,0xc0000000); // FMINV
+        a.vec[1]={0x3ff0000000000000ULL,0};
+        a.vec[2]={0,0};
+        expect(0x7ee2e420,~0ULL); // FCMGT D0,D1,D2
+        std::cout<<"ARM64 graphics, fixed point, saturation and 65536 half patterns OK\n";
+    }
+    void armExecution(){
+        constexpr u64 base=Arm64::base, cell=base+data;
+        constexpr u32 ldaxr=0xc85ffc20, stlxr=0xc802fc20;
+        auto vm=std::make_unique<Machine>(4);
+        vm->arm=std::make_unique<Arm64>(*vm);
+        auto& a=*vm->arm;
+        a.initSmp(2);
+        auto& b=a.cpuAt(1);
+        auto* ram=vm->ram.data();
+        put32(ram+armCode,0xd503207f); // WFI
+        put32(ram+armCode+4,0x91000400); // ADD X0,X0,#1
+        a.pc=base+armCode;
+        a.dist=a.ctl=1;
+        a.enable|=1ull<<30;
+        a.timers[0]={1,71};
+        vm->run(12);
+        check(vm->ticks==71 && !a.wfi.load() && vm->online()==1,"ARM lone WFI deadline");
+        vm->run(1);
+        check(a.x[0]==1,"ARM timer did not wake lone primary");
+        a.timers[0]={};
+        check(!a.psciCpuOn(1,base+armCode+4,40) && vm->online()==2,"ARM CPU_ON");
+        a.x[0]=0x84000002;
+        a.system(0xd4000002); // PSCI CPU_OFF
+        vm->run(1);
+        check(b.x[0]==41 && vm->online()==1,"ARM lone secondary was not scheduled");
+        put32(ram+armCode+8,0xd4000002); // HVC #0, PSCI CPU_ON from CPU 1
+        b.x[0]=0xc4000003;b.x[1]=0;b.x[2]=base+armCode+4;b.x[3]=42;
+        vm->run(1);
+        check(!b.x[0] && a.x[0]==42 && a.pc==base+armCode+4 && vm->online()==2,
+              "ARM secondary failed to wake CPU 0");
+        check(b.psciCpuOn(0,base+armCode,0)==u64(-4) && a.x[0]==42,"ARM rebooted online CPU 0");
+
+        // Core 1 maps VA 0 and VA 2 MiB to the same physical 2 MiB.
+        b.sctlr|=1;
+        b.tcr=39;
+        b.ttbr[0]=base+0x1000;
+        put64(ram+0x1000,base|0x401);put64(ram+0x1008,base|0x401);
+        a.x[1]=cell;
+        put64(ram+data,9);
+        a.memory(ldaxr);
+        check(b.store(data+0x200000,8,8) && b.store(data,8,9),"ARM alias setup");
+        a.x[0]=123;
+        a.memory(stlxr);
+        check(a.x[2]==1 && le64(ram+data)==9,"ARM ABA through physical alias");
+        a.memory(ldaxr);
+        b.x[1]=data;
+        b.memory(ldaxr);
+        b.x[0]=11;
+        b.memory(stlxr);
+        a.memory(stlxr);
+        check(!b.x[2] && a.x[2]==1 && le64(ram+data)==11,"ARM both STXR succeeded");
+        a.memory(ldaxr);
+        check(b.store(data+8,8,5),"ARM neighbor store");
+        a.memory(stlxr);
+        check(!a.x[2],"ARM unrelated store broke monitor");
+        a.memory(0xc87f0c20); // LDXP X0,X3,[X1]
+        check(b.store(data+15,1,0xff),"ARM pair suffix");
+        a.memory(0xc8220c20); // STXP W2,X0,X3,[X1]
+        check(a.x[2]==1 && ram[data+15]==0xff,"ARM partial pair conflict");
+        a.memory(ldaxr);a.beforeDma();a.memory(stlxr);
+        check(a.x[2]==1 && !a.watched[data>>12],"ARM DMA or leaked reservation");
+
+#if defined(__aarch64__)
+        vm->translateBlocks=true;
+        auto program=[&](u32 at,std::initializer_list<u32> words){
+            for(u32 word:words){check(a.store(base+at,4,word),"ARM program write");at+=4;}
+        };
+        auto invoke=[&](Arm64& cpu,u32 pc,unsigned budget){
+            cpu.pc=(&cpu==&a?base:0)+pc;
+            cpu.x[30]=base+0x35000;
+            return cpu.runJit(pc,budget);
+        };
+        program(armCode,{0xd2800080,0x91000400,0xd65f03c0}); // MOV 4, ADD 1, RET
+        for(int i=0;i<24;++i)invoke(a,armCode,3);
+        check(invoke(a,armCode,3)==3 && a.x[0]==5,"ARM native warmup");
+        program(0x5000,{0x17fffc00}); // B to armCode on another page
+        for(int i=0;i<24;++i)invoke(a,0x5000,4);
+        check(invoke(a,armCode,3)==3 && invoke(a,0x5000,4)==4 && a.x[0]==5,"ARM cross-page chain");
+        a.x[0]=42;
+        check(invoke(a,0x5000,3)==1 && a.pc==base+armCode && a.x[0]==42,"ARM chained budget");
+        check(b.store(armCode+0x200004,4,0x91001c00),"ARM modify later word");
+        check(invoke(a,0x5000,4)==1 && a.pc==base+armCode && a.x[0]==42,"ARM stale jump target");
+        for(int i=0;i<24;++i){
+            if(invoke(a,armCode,3))check(a.x[0]==11,"ARM stale JIT suffix");
+        }
+        check(invoke(a,armCode,3)==3 && a.x[0]==11,"ARM suffix recompile");
+        check(invoke(a,0x5000,4)==4 && a.x[0]==11,"ARM rebind after code change");
+        a.beforeDma();
+        put32(ram+armCode+4,0x91000800); // ADD X0,X0,#2
+        check(invoke(a,0x5000,4)==1 && a.pc==base+armCode,"ARM stale jump after DMA");
+        for(int i=0;i<24;++i)
+            if(invoke(a,armCode,3))check(a.x[0]==6,"ARM stale DMA suffix");
+        check(invoke(a,armCode,3)==3 && a.x[0]==6,"ARM recompile after DMA");
+        program(0x6000,{0x91000400,0x17ffffff}); // ADD X0,X0,#1; B back
+        for(int i=0;i<20;++i)invoke(a,0x6000,3);
+        a.x[0]=0;
+        check(invoke(a,0x6000,5)==4 && a.x[0]==2 && a.pc==base+0x6000,"ARM loop budget");
+        // The fast store alias existed before LDAXR put the page on watch.
+        program(armFile,{0xf9000020,0xf100001f,0xd65f03c0}); // STR X0,[X1]; CMP X0,#0; RET
+        b.x[1]=data;b.x[0]=103;
+        for(int i=0;i<24;++i)invoke(b,armFile,3);
+        check(invoke(b,armFile,3)==3 && le64(ram+data)==103,"ARM fast store warmup");
+        a.memory(ldaxr);b.x[0]=104;
+        b.ps=(b.ps & 0x0fffffff) | 0x90000000;
+        check(!invoke(b,armFile,3) && le64(ram+data)==103,"ARM fast store crossed reservation");
+        check((b.ps >> 28)==9,"ARM store exit clobbered flags before CMP");
+        b.memory(0xf9000020);a.memory(stlxr);
+        check(a.x[2]==1 && le64(ram+data)==104,"ARM slow store failed to revoke reservation");
+        b.x[1]=armCode+0x200000;
+        check(!invoke(b,armFile,3) && le32(ram+armCode)==0xd2800080,"ARM alias modified compiled code");
+#endif
+        // Two real workers increment a shared counter with guest LDAXR/STLXR.
+        b.sctlr&=~1ull;b.invalidate();
+        constexpr u32 body[]={0xc85ffc20,0x91000400,0xc802fc20,0x35ffffa2,
+                              0xf1000463,0x54ffff61,0xd503207f,0x17ffffff};
+        std::memcpy(ram+0x18000,body,sizeof(body));
+        put64(ram+data,0);
+        for(auto* c:{&a,&b}){
+            c->pc=base+0x18000;c->x[1]=cell;c->x[3]=256;
+        }
+        for(unsigned i=0;i<64 && (a.x[3] || b.x[3]) && !vm->stopped;++i)vm->run(4096);
+        check(!vm->stopped && !a.x[3] && !b.x[3] && le64(ram+data)==512,
+              "ARM parallel exclusive increment: "+vm->error);
+        std::cout<<"ARM64 WFI, PSCI, cross-core exclusives, aliases and code guards OK\n";
+    }
+
+    void armResume(){
+        Image img("labarm.img");
+        Disk disk(img);
+        auto boot=[&](unsigned n){
+            auto m=std::make_unique<Machine>(64);
+            m->setCores(n);m->virtioGpu=true;m->display.configure(640,480);
+            m->boot(img,disk,inspect(img));
+            return m;
+        };
+        const Bytes id(32,0x48);
+        auto m=boot(2);
+        auto& a=*m->arm;
+        auto& b=a.cpuAt(1);
+        check(!a.psciCpuOn(1,Arm64::base+armCode,0x77),"ARM wake before save");
+        put32(m->ram.data()+armCode,0x91000400);
+        b.timers[1]={1,1234};b.wfi.store(true);b.vec[7].hi=99;
+        b.sgiPending.store(4);b.ctl=1;a.dist=1;
+        b.x[1]=Arm64::base+data;b.memory(0xc85ffc20);b.x[0]=0x77;
+        a.disks[5].selector=7;
+        m->saveState("arm-smp.lyr",id,{1,2});
+        m.reset();
+        auto wrong=boot(1);
+        bool rejected=false;
+        try{wrong->loadState("arm-smp.lyr",id);}catch(const Error&){rejected=true;}
+        check(rejected && wrong->stopped,"ARM mismatched core count restored");
+        wrong.reset();
+        auto copy=boot(2);
+        check(copy->loadState("arm-smp.lyr",id)==Bytes({1,2}) && copy->online()==2,"ARM SMP restore");
+        auto& c=copy->arm->cpuAt(1);
+        check(c.pc==Arm64::base+armCode && c.x[0]==0x77 && c.wfi.load() &&
+              c.sgiPending.load()==4 && c.timers[1].compare==1234 && c.vec[7].hi==99 &&
+              copy->arm->disks[5].selector==7,"ARM secondary or transport lost");
+        check(copy->arm->store(Arm64::base+data,8,12),"ARM post-restore write");
+        c.memory(0xc802fc20);
+        check(c.x[2]==1 && le64(copy->ram.data()+data)==12,"ARM restored monitor lost");
+        check(c.runCore(1)==1 && c.x[0]==0x78 && !c.wfi.load(),"ARM resume secondary");
+        copy.reset();
+        auto thumb=boot(1);
+        thumb->arm->compat32=true;
+        thumb->arm->ps=Arm64::Z|0x830; // Thumb user, last IT EQ slot
+        thumb->arm->pc=Arm64::base+armCode+2;
+        thumb->arm->x[13]=Arm64::base+data;
+        put16(thumb->ram.data()+armCode+2,0x232a);
+        thumb->saveState("arm-thumb.lyr",id,{});
+        thumb.reset();
+        auto resumed=boot(1);
+        resumed->arm->compat32=true;
+        resumed->loadState("arm-thumb.lyr",id);
+        resumed->run(1);
+        check(!resumed->stopped&&resumed->arm->x[3]==42&&resumed->arm->x[13]==Arm64::base+data&&
+              resumed->arm->ps==(Arm64::Z|0x30),"Thumb resume lost flags or execution state");
+        auto& bus=resumed->blocks;
+        std::array<std::unique_ptr<Disk>,6> volumes{};
+        volumes[0]=std::make_unique<Disk>(img);
+        volumes[1]=std::make_unique<Disk>(img);
+        bus.attach(volumes);
+        check(!bus.useAndroidSystemAbi(),"Unrelated disk selected the Android ABI view");
+        auto& view=bus.devices[1];
+        view.androidAbi[0]={23,"ABCDEFGHI"};
+        view.androidAbi[1]={55,"WXYZ"};
+        std::array<u8,64> raw{},buf{};
+        img.read(0,raw.data(),raw.size());
+        for(unsigned offset=0;offset<buf.size();offset+=7)
+            view.readDisk(offset,buf.data()+offset,std::min<size_t>(7,buf.size()-offset));
+        check(buf[22]==raw[22]&&buf[32]==raw[32]&&!std::memcmp(buf.data()+23,"ABCDEFGHI",9)&&
+              !std::memcmp(buf.data()+55,"WXYZ",4),"Split reads of guest-only properties");
+        bus.attach(volumes);
+        bus.devices[1].readDisk(0,buf.data(),buf.size());
+        check(buf==raw,"ABI view survived reattachment or changed the original disk");
+        std::cout<<"ARM64 SMP checkpoint, secondary IRQ, timers and topology checks OK\n";
+    }
+
     void armFaults(){
         auto vm=std::make_unique<Machine>(4);
         auto a=std::make_unique<Arm64>(*vm);
@@ -1372,7 +1776,7 @@ struct TranslationTest {
             put64(mem+addr-8,0xcafe);
             a->x[0]=11;a->x[1]=target;a->x[2]=13;
             a->vec[0]={17,19};
-            a->exclusive=123;
+            a->reserveAddress(Arm64::base+0x3000,8);
             a->pc=pc;a->ps=0x3c5;
             a->run(1);
             check(!vm->stopped,"unexpected ARM abort: "+vm->error);
@@ -1399,7 +1803,7 @@ struct TranslationTest {
               "ARM instruction abort");
         run(0xd5087801,addr); // AT S1E1R, X1 must only report PAR_EL1
         check(a->par==13 && a->pc==pc+4 && a->esr==0x86000006 && a->elr==addr &&
-              a->exclusive==123,"ARM translation probe changed exception state");
+              a->exclusive==Arm64::base+0x3000,"ARM translation probe changed exception state");
         put64(mem+0x1008,(Arm64::base+addr)|0x481); // read-only
         run(0xf9000020,addr);
         fault(true,14);
@@ -1423,6 +1827,10 @@ struct TranslationTest {
     }
     void tests(){
         armFaults();
+        armCompat();
+        armGraphicsOps();
+        armExecution();
+        armResume();
         crossPage();
         ranges();
         armConditions();

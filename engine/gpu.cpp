@@ -26,7 +26,8 @@ void identify(u8* d,unsigned w,unsigned h){
     std::fill_n(d+38,16,1);
     u8* t=d+54;
     constexpr unsigned hb=160,vb=40;
-    put16(t,u16(((w+hb)*(h+vb)*60+5000)/10000));
+    u64 pclk=(u64(w+hb)*(h+vb)*120+5000)/10000;
+    put16(t,u16(std::min<u64>(pclk,65535)));
     auto pair=[](u8* dst,unsigned a,unsigned b){
         dst[0]=u8(a);dst[1]=u8(b);dst[2]=u8(((a>>8)<<4)|(b>>8));
     };
@@ -410,10 +411,10 @@ Bytes VirtGpu::execute(const Bytes& req,bool pointer,std::span<u8> ram){
             for(unsigned i=0;i<n;++i){
                 u64 at=le64(p+32+16*i);
                 u32 length=le32(p+40+16*i);
-                if(!length || at>ram.size() || length>ram.size()-at)return response(invalid);
+                if(!length || at<ramBase || at-ramBase>ram.size() || length>ram.size()-(at-ramBase))return response(invalid);
                 bytes+=length;
                 if(bytes>byteLimit)return response(oom);
-                pages.push_back({at,length});
+                pages.push_back({at-ramBase,length});
             }
             object.pages=std::move(pages);
             return response(ok);

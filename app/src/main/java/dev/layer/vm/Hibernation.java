@@ -4,7 +4,7 @@ import java.io.*;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-/** A single-use resume record. Only private files owned by this VM participate. */
+/** A single-use resume record bound to the VM and its attached media. */
 final class Hibernation {
     private Hibernation() {}
 
@@ -39,6 +39,7 @@ final class Hibernation {
             out.writeLong(f.length());
             out.writeLong(f.lastModified());
         }
+        VerifiedMedia.volumeIdentity(folder, out);
         out.flush();
         try {
             return MessageDigest.getInstance("SHA-256").digest(data.toByteArray());

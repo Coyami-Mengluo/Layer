@@ -274,7 +274,7 @@ Disk::Disk(Image& img, const std::string& path) : base(&img) {
 
 Disk::Disk(Disk& container,u64 offset,u64 bytes,bool writable)
     : parent(&container),origin(offset),length(bytes),writeWindow(writable) {
-    if (container.parent || offset%512 || bytes<512 || offset>container.size()
+    if (container.parent || bytes<512 || offset>container.size()
         || bytes>container.size()-offset || (writable && !container.writable()))
         throw Error("镜像分区范围或写入模式无效");
 }
@@ -929,13 +929,30 @@ Boot detect(Image& img, BootMenu& menu) {
         }
         return b;
     }
+    if (!img.qcow() && huaweiUpdateApp(img, b)) {
+        if (!kernelImage(img, b.linuxImage, b) || b.kind != Boot::Kernel)
+            throw Error("华为 UPDATE.APP 内核格式不支持（需要 ARM64 Linux Image 或 Image.gz）");
+        b.format = "UPDATE.APP";
+        b.id = b.arm64 ? "huawei-update-arm64" : "huawei-update-x64";
+        b.title = "Huawei UPDATE.APP / KERNEL";
+        b.detail = b.arm64 ? "HarmonyOS UPDATE.APP · ARM64" : "Huawei UPDATE.APP · x86-64";
+        return b;
+    }
     if (!img.qcow() && same(h.data()+257,"ustar") && openHarmonyTar(img,b)) {
-        if (!kernelImage(img,b.linuxImage,b) || b.kind!=Boot::Kernel || !b.longKernel || b.arm64)
-            throw Error("OpenHarmony 缺少 x86-64 Linux 内核");
+        if (!kernelImage(img,b.linuxImage,b) || b.kind!=Boot::Kernel)
+            throw Error("HarmonyOS 归档缺少可用的 Linux 内核");
         b.format="TAR";
-        b.id="ohos-x64";
-        b.title="OpenHarmony /images/bzImage";
-        b.detail="OpenHarmony · x86-64";
+        if (b.arm64) {
+            b.id="ohos-arm64";
+            b.title="HarmonyOS ARM64 / Image";
+            b.detail="HarmonyOS · ARM64";
+        } else {
+            if (!b.longKernel)
+                throw Error("OpenHarmony 缺少 x86-64 Linux 内核");
+            b.id="ohos-x64";
+            b.title="OpenHarmony /images/bzImage";
+            b.detail="OpenHarmony · x86-64";
+        }
         return b;
     }
     if (img.size() <= 128 * 1024 * 1024 && kernelImage(img, {0, u32(img.size())}, b)) {
@@ -1069,6 +1086,7 @@ std::string BootMenu::description() const {
         std::string type = e.androidX86                         ? "android"
                            : e.androidBoot                      ? "android-boot"
                            : e.format == "UKI"                  ? "uki"
+                           : e.huaweiUpdate                     ? "huawei-update"
                            : e.openHarmony                      ? "openharmony"
                            : e.debianInstaller                  ? "debian"
                            : e.ubuntuDesktop && e.diskLinux()   ? "ubuntu-installed"
@@ -1085,14 +1103,23 @@ std::string BootMenu::description() const {
 }
 
 std::string Boot::defaultArgs(bool writable) const {
-    if (openHarmony)
-        return "sn=Layer init=/bin/init hardware=virt root=/dev/ram0 rw ohos.boot.hardware=virt"
-               " ohos.required_mount.system=/dev/block/vdb@/usr@ext4@ro,barrier=1@wait,required"
-               " ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required"
-               " ohos.required_mount.sys_prod=/dev/block/vdd@/sys_prod@ext4@rw,barrier=1@wait,required"
-               " ohos.required_mount.chip_prod=/dev/block/vde@/chip_prod@ext4@rw,barrier=1@wait,required"
-               " ohos.required_mount.data=/dev/block/vdf@/data@f2fs@nosuid,nodev,noatime,usrquota,"
-               "grpquota,prjquota@wait,required,reservedsize=104857600 rw";
+    if (huaweiUpdate)
+        return "root=/dev/ram0 rw init=/init androidboot.hardware=virt ohos.boot.hardware=virt";
+    if (openHarmony) {
+        std::string args = "sn=Layer init=/bin/init hardware=virt root=/dev/ram0 rw ohos.boot.hardware=virt";
+        if (volumes[1].bytes)
+            args += " ohos.required_mount.system=/dev/block/vdb@/usr@ext4@ro,barrier=1@wait,required";
+        if (volumes[2].bytes)
+            args += " ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required";
+        if (volumes[3].bytes)
+            args += " ohos.required_mount.sys_prod=/dev/block/vdd@/sys_prod@ext4@rw,barrier=1@wait,required";
+        if (volumes[4].bytes)
+            args += " ohos.required_mount.chip_prod=/dev/block/vde@/chip_prod@ext4@rw,barrier=1@wait,required";
+        if (volumes[5].bytes)
+            args += " ohos.required_mount.data=/dev/block/vdf@/data@f2fs@nosuid,nodev,noatime,usrquota,"
+                    "grpquota,prjquota@wait,required,reservedsize=104857600";
+        return args + " rw";
+    }
     if (casper)
         return "boot=casper live-media=/dev/vda noprompt";
     if (diskLinux()) {

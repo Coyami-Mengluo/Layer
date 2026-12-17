@@ -46,8 +46,8 @@ final class Pacer {
     }
     private static final long VIDEO_FRAME = 16_666_667L;
     private static final long INTERACTIVE = 1_600_000L, QUIET = 4_000_000L;
-    private static final int MIN_BATCH = 1024, MAX_BATCH = 480000;
-    private final int mips;
+    private static final int MIN_BATCH = 1024;
+    private final int mips, maxBatch;
     private long shortUntil;
     private int steadyBatch;
     private long next;
@@ -55,7 +55,12 @@ final class Pacer {
     private long lastFrame, dueFrame, period, nextDamage;
 
     Pacer(int limit) {
+        this(limit, false);
+    }
+
+    Pacer(int limit, boolean arm64) {
         mips = Math.max(0, Math.min(1000, limit));
+        maxBatch = arm64 ? 4_000_000 : 480000;
     }
 
     int batch(boolean serial) {
@@ -110,7 +115,7 @@ final class Pacer {
         // Divide the estimated work evenly, instead of leaving a tiny tail
         // that would take another full interactive slice before the frame check.
         long work = (steadyBatch * left + INTERACTIVE - 1) / INTERACTIVE;
-        long cap = Math.min(MAX_BATCH, steadyBatch * QUIET / INTERACTIVE);
+        long cap = Math.min(maxBatch, steadyBatch * QUIET / INTERACTIVE);
         long slices = (work + cap - 1) / cap;
         return (int) Math.max(current, (work + slices - 1) / slices);
     }
@@ -121,7 +126,7 @@ final class Pacer {
         steadyBatch = 0;
         if (elapsedNs <= 0)
             return current;
-        int high = mips == 0 ? MAX_BATCH : Math.min(mips * 6000, MAX_BATCH);
+        int high = mips == 0 ? maxBatch : Math.min(mips * 6000, maxBatch);
         long target = video ? INTERACTIVE : 3_200_000L;
         long estimate = issued * target / elapsedNs;
         if (estimate > current * 3L / 4 && estimate < current * 5L / 4) {

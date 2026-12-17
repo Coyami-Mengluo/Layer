@@ -2,6 +2,7 @@
 #include "vm.h"
 #include <algorithm>
 #include <cstring>
+#include <random>
 
 namespace layer {
 namespace {
@@ -72,7 +73,8 @@ struct Tree {
     }
 };
 
-Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, const Display& display) {
+Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, const Display& display,
+                 unsigned cores, unsigned extraDisks) {
     Tree f;
     f.open("");
     f.text("model", "Layer ARM64");
@@ -83,6 +85,18 @@ Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, cons
     f.open("chosen");
     f.text("bootargs", args);
     f.text("stdout-path", "/serial@9000000");
+    {
+        Bytes seed(64);
+        std::random_device rdDev;
+        for (size_t i = 0; i < seed.size(); i += 4) {
+            u32 r = rdDev();
+            seed[i] = u8(r);
+            seed[i + 1] = u8(r >> 8);
+            seed[i + 2] = u8(r >> 16);
+            seed[i + 3] = u8(r >> 24);
+        }
+        f.data("rng-seed", seed);
+    }
     if (bytes) {
         f.addr("linux,initrd-start", rd);
         f.addr("linux,initrd-end", rd + bytes);
@@ -109,12 +123,15 @@ Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, cons
     f.open("cpus");
     f.cells("#address-cells", {1});
     f.cells("#size-cells", {0});
-    f.open("cpu@0");
-    f.text("device_type", "cpu");
-    f.text("compatible", "arm,arm-v8");
-    f.cells("reg", {0});
-    f.text("enable-method", "psci");
-    f.close();
+    for (unsigned c = 0; c < cores; ++c) {
+        std::string name = "cpu@" + std::to_string(c);
+        f.open(name.c_str());
+        f.text("device_type", "cpu");
+        f.text("compatible", "arm,arm-v8");
+        f.cells("reg", {c});
+        f.text("enable-method", "psci");
+        f.close();
+    }
     f.close();
     f.open("psci");
     f.text("compatible", "arm,psci-0.2");
@@ -155,13 +172,51 @@ Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, cons
     f.text("clock-names", "apb_pclk");
     f.close();
     static constexpr const char* nodes[] = {"virtio_mmio@a000000", "virtio_mmio@a001000",
-                                            "virtio_mmio@a002000", "virtio_mmio@a003000"};
-    for (unsigned i = 0; i < (display.active() ? 4u : 2u); i++) {
+                                            "virtio_mmio@a002000", "virtio_mmio@a003000",
+                                            "virtio_mmio@a004000", "virtio_mmio@a005000",
+                                            "virtio_mmio@a006000", "virtio_mmio@a007000",
+                                            "virtio_mmio@a008000"};
+    auto addVirtio = [&](unsigned i) {
         f.open(nodes[i]);
         f.text("compatible", "virtio,mmio");
         f.cells("reg", {0, 0xa000000 + 4096 * i, 0, 4096});
         f.cells("interrupts", {0, 16 + i, 4});
         f.data("dma-coherent", {});
+        f.close();
+    };
+    for (unsigned i = 0; i < (display.active() ? 5u : 2u); i++)
+        addVirtio(i);
+    for (unsigned i = 0; i < extraDisks && i < 4u; i++)
+        addVirtio(5u + i);
+    if (args.find("androidboot.hardware=ranchu") != std::string::npos && extraDisks >= 1) {
+        f.open("firmware");
+        f.open("android");
+        f.text("compatible", "android,firmware");
+        f.open("fstab");
+        f.text("compatible", "android,fstab");
+        f.open("system");
+        f.text("compatible", "android,system");
+        f.text("dev", "/dev/block/vda");
+        f.text("type", "ext4");
+        f.text("mnt_flags", "ro,barrier=1");
+        f.text("fsmgr_flags", "wait,first_stage_mount");
+        f.close();
+        f.open("vendor");
+        f.text("compatible", "android,vendor");
+        f.text("dev", "/dev/block/by-name/vendor");
+        f.text("type", "ext4");
+        f.text("mnt_flags", "ro,barrier=1");
+        f.text("fsmgr_flags", "wait,first_stage_mount");
+        f.close();
+        f.open("metadata");
+        f.text("compatible", "android,metadata");
+        f.text("dev", "/dev/block/by-name/metadata");
+        f.text("type", "ext4");
+        f.text("mnt_flags", "noatime,nosuid,nodev");
+        f.text("fsmgr_flags", "wait,formattable,first_stage_mount");
+        f.close();
+        f.close();
+        f.close();
         f.close();
     }
     f.close();
@@ -183,6 +238,11 @@ void Arm64::start(const Bytes& image, const Bytes& initrd, const std::string& ar
     u64 start = 0x200000 + offset, tree = (start + size + 0x1fffff) & ~0x1fffffULL, rd = tree + 0x200000;
     if (rd > m.ram.size() || initrd.size() > m.ram.size() - rd)
         throw Error("请增加虚拟机内存");
+    // Only mixed Android guests need the experimental AArch32 user ABI.
+    // Keep the feature registers of existing Linux guests unchanged.
+    compat32 = m.blocks.devices[0].disk && arguments.find("androidboot.hardware=ranchu") != std::string::npos;
+    if (compat32 && m.blocks.useAndroidSystemAbi())
+        m.serial += "[Layer] Mixed Android guest: using system ARM64 + ARM32 ABI lists\r\n";
     std::string cmd = "console=ttyAMA0,115200 earlycon=pl011,0x9000000 nokaslr panic=0 ";
     if (m.display.active()) {
         // tty0 aliases the current VT. Alpine starts its own getty on tty1,
@@ -190,8 +250,18 @@ void Arm64::start(const Bytes& image, const Bytes& initrd, const std::string& ar
         cmd = m.screenFirst ? cmd + "console=tty1 " : "console=tty1 " + cmd;
         keyboard.attachMmio(true, base);
         m.blocks.tablet.attachMmio(false, base);
+        if (m.virtioGpu) {
+            m.blocks.gpu.attach(m.display, m.graphics3D);
+            m.blocks.gpu.attachMmio(base);
+        }
     }
-    auto dt = deviceTree(u32(m.ram.size()), base + rd, initrd.size(), cmd + arguments, m.display);
+    unsigned extraDisks = 0;
+    for (unsigned i = 2; i < 6; ++i)
+        if (m.blocks.devices[i].disk)
+            extraDisks = i - 1;
+    initSmp(m.requestedCores);
+    auto dt = deviceTree(u32(m.ram.size()), base + rd, initrd.size(), cmd + arguments, m.display, coreCount(),
+                         extraDisks);
     if (dt.size() > 0x200000)
         throw Error("设备树过大");
     std::memcpy(m.ram.data() + start, image.data(), image.size());

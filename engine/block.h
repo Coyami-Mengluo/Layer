@@ -10,6 +10,7 @@ namespace layer {
 class BlockBus {
     friend class Checkpoint;
     friend class Arm64;
+    friend struct TranslationTest;
     static constexpr unsigned capacity = 128;
 
     struct Device {
@@ -20,6 +21,12 @@ class BlockBus {
         u16 queue = 0, last = 0, used = 0;
         u8 status = 0, isr = 0, irq = 0;
         bool ro = true;
+        struct GuestView {
+            u64 start = 0;
+            std::string text;
+        };
+        std::array<GuestView, 2> androidAbi{};
+        void readDisk(u64 offset, u8* data, size_t bytes);
         u32 offered() const;
         u32 config(u8 reg) const;
         void configure(u8 reg, u32 mask, u32 data);
@@ -31,6 +38,7 @@ class BlockBus {
     };
 
     Device devices[6]{};
+    bool useAndroidSystemAbi();
     u32 address = 0;
     Device* selected();
 
@@ -39,6 +47,11 @@ class BlockBus {
     VirtGpu gpu;
     void attach(Disk* source, Disk* target, bool writableSource = false);
     void attach(const std::array<std::unique_ptr<Disk>,6>& volumes);
+    bool hasAny() const {
+        for (const auto& d : devices)
+            if (d.disk) return true;
+        return false;
+    }
     bool input(u16 port, int width, u32& data);
     bool output(u16 port, int width, u32 data, int& irq, std::span<u8> ram);
 };

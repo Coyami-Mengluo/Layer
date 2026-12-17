@@ -147,12 +147,13 @@ class Machine {
             throw Error("虚拟核心范围为 1–8");
         requestedCores = n;
     }
-    unsigned online() const { return cluster ? cluster->online() : 1; }
+    unsigned online() const { return cluster ? cluster->online() : arm ? arm->onlineCount() : 1; }
 #ifdef __ANDROID__
     unsigned performanceThreads(std::span<int>);
 #endif
     void boot(Image& image, Disk& disk, const Boot& b, Disk* destination = nullptr, bool fromHard = false,
               const std::string& cmdline = "", Image* externalInitrd = nullptr);
+    void attachVolumes(const std::array<std::unique_ptr<Disk>, 6>& volumes) { blocks.attach(volumes); }
     void run(unsigned budget);
     bool key(int scan, int ascii, bool down = true);
     void keyboard(int scan, bool down);

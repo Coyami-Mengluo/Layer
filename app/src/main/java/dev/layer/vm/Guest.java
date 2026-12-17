@@ -63,7 +63,7 @@ final class Guest {
     int gpuMode() {
         return !useVirtioGpu() ? 0 : gpu3d && !harmony() ? 2 : 1;
     }
-    boolean canTranslate(){return !fromDisk && current!=null && current.multiCore();}
+    boolean canTranslate(){return !fromDisk && current!=null && (current.multiCore() || current.arch==BootOptions.ARM);}
 
     File targetFile() {
         File raw = new File(dir, "target.raw");
