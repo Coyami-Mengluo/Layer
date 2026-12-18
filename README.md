@@ -6,7 +6,7 @@
 
 Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解释器、x86-64 和 ARM64 动态翻译、虚拟设备与磁盘读写。可在 Android 10 及以上的 ARM64 或 x86-64 设备上离线运行，无需电脑、Root 或额外的模拟器。项目采用 [MIT 许可证](LICENSE)。
 
-**0.8.11 测试版** 为使用 ARM64 内核的部分 Android 多卷来宾增加了 32 位用户态，支持常用 ARM、Thumb 和部分 VFP、NEON 指令。适用范围和开机验证见 [ARM 兼容性说明](docs/ARM32.md)。
+**0.8.13 测试版** 包含 HarmonyOS 4.0 实验预设的开机黑屏修复，改进了 ARM64 翻译缓存和 NEON 指令支持。电脑端已进入华为桌面，能滑动翻页、点开设置并返回主页。启动和操作仍慢，部分应用显示不完整。适用介质和复测步骤见 [ARM 兼容性说明](docs/ARM32.md)。
 
 ## 第一次启动
 
@@ -27,6 +27,7 @@ Layer 用 Java 绘制界面，用 C++20 实现 x86、x86-64 和 ARM64 指令解�
 | Ubuntu Desktop 22.04.5 原版 ISO | x86-64 | 电脑端进入 GNOME X11，验证日历、应用列表、计算器和选牌。3D 仍有卡顿和偶发点击无响应，[手机原生引擎已到 GNOME，候选有一次未识别出牌面](docs/PHONE.md)，并非 APK 显示帧率测试 |
 | Ubuntu Desktop 22.04.5 系统盘 | x86-64 | 在 Android 手机上从独立 ext4 根卷启动 GNOME X11，用虚拟触屏打开和关闭日历。首次启动和桌面响应仍慢，[查看实测](docs/UBUNTU-PHONE.md) |
 | OpenHarmony 7.0 社区 x86_64_virt phone 包 | x86-64 | 电脑端用双核和 VirtIO 2D 进入桌面，打开设置和关于设备。仅适用于该虚拟设备的整套包 |
+| HarmonyOS 4.0 实验预设 | ARM64，含 32 位用户态 | 仅限匹配的 Android 31 虚拟设备多卷组合。电脑端已验证桌面、翻页和主页键，小米实测显示开机画面并跨版本恢复 |
 | CirrOS 0.6.3 QCOW2 | x86-64、ARM64 | 从压缩磁盘冷启动两次，复用根文件系统并到达登录提示。ARM64 有一条来宾进程异常，见[测试说明](docs/BUILD.md) |
 | Debian 13 netboot mini.iso | x86-64、ARM64 | 文本安装器的语言选择页，未验证完整安装 |
 | FreeDOS 1.4 启动软盘 IMG | 16 位 x86 | 引导、键盘和 FreeCOM |

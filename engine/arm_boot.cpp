@@ -74,7 +74,7 @@ struct Tree {
 };
 
 Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, const Display& display,
-                 unsigned cores, unsigned extraDisks) {
+                 unsigned cores, unsigned extraDisks, bool ranchu) {
     Tree f;
     f.open("");
     f.text("model", "Layer ARM64");
@@ -171,6 +171,13 @@ Bytes deviceTree(u32 memory, u64 rd, size_t bytes, const std::string& args, cons
     f.cells("clocks", {2});
     f.text("clock-names", "apb_pclk");
     f.close();
+    if (ranchu) {
+        f.open("battery@9020000");
+        f.text("compatible", "google,goldfish-battery");
+        f.cells("reg", {0, Arm64::batteryBase, 0, 0x1000});
+        f.cells("interrupts", {0, 3, 4});
+        f.close();
+    }
     static constexpr const char* nodes[] = {"virtio_mmio@a000000", "virtio_mmio@a001000",
                                             "virtio_mmio@a002000", "virtio_mmio@a003000",
                                             "virtio_mmio@a004000", "virtio_mmio@a005000",
@@ -241,8 +248,35 @@ void Arm64::start(const Bytes& image, const Bytes& initrd, const std::string& ar
     // Only mixed Android guests need the experimental AArch32 user ABI.
     // Keep the feature registers of existing Linux guests unchanged.
     compat32 = m.blocks.devices[0].disk && arguments.find("androidboot.hardware=ranchu") != std::string::npos;
-    if (compat32 && m.blocks.useAndroidSystemAbi())
+    std::string guestArgs = arguments;
+    tickShift = 0;
+    if (compat32 && m.blocks.useAndroidSystemAbi()) {
         m.serial += "[Layer] Mixed Android guest: using system ARM64 + ARM32 ABI lists\r\n";
+#ifdef LAYER_ANDROID_COMPOSER
+        static constexpr u8 composer[] = {
+#include "layer_composer.inc"
+        };
+        static_assert(sizeof(composer) <= 65536 && sizeof(composer) % 512 == 0);
+        if (m.virtioGpu && m.display.active() &&
+            arguments.find("androidboot.hardware.gralloc=default") != std::string::npos &&
+            m.blocks.useAndroidDisplay(composer)) {
+            // 62.5 MHz counter, 1 billion instructions per guest second.
+            // Keep idle fast-forwarding and other board profiles unchanged.
+            if (m.requestedCores == 1)
+                tickShift = 4;
+            // init.ranchu.rc already understands both switches. HWUI's
+            // GL -> ANGLE -> software Vulkan path can block android.ui
+            // in shader compilation until the system watchdog fires.
+            if (arguments.find("androidboot.config.low_ram=") == std::string::npos)
+                guestArgs += " androidboot.config.low_ram=true";
+            if (arguments.find("androidboot.debug.hwui.renderer=") == std::string::npos)
+                guestArgs += " androidboot.debug.hwui.renderer=skiavk";
+            m.serial += "[Layer] Android display: VirtIO DRM client composition\r\n";
+            if (arguments.find("layer.bootanim=full") == std::string::npos && m.blocks.useAndroidBootStill())
+                m.serial += "[Layer] BootAnimation: use built-in final loop\r\n";
+        }
+#endif
+    }
     std::string cmd = "console=ttyAMA0,115200 earlycon=pl011,0x9000000 nokaslr panic=0 ";
     if (m.display.active()) {
         // tty0 aliases the current VT. Alpine starts its own getty on tty1,
@@ -260,8 +294,8 @@ void Arm64::start(const Bytes& image, const Bytes& initrd, const std::string& ar
         if (m.blocks.devices[i].disk)
             extraDisks = i - 1;
     initSmp(m.requestedCores);
-    auto dt = deviceTree(u32(m.ram.size()), base + rd, initrd.size(), cmd + arguments, m.display, coreCount(),
-                         extraDisks);
+    auto dt = deviceTree(u32(m.ram.size()), base + rd, initrd.size(), cmd + guestArgs, m.display, coreCount(),
+                         extraDisks, compat32);
     if (dt.size() > 0x200000)
         throw Error("设备树过大");
     std::memcpy(m.ram.data() + start, image.data(), image.size());

@@ -8,6 +8,7 @@ import platform
 import secrets
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -27,8 +28,33 @@ def run(*cmd):
     subprocess.run(list(map(str, cmd)), check=True, cwd=ROOT)
 
 
+def guest_composer(tool):
+    # The HAL runs *inside* the 64-bit guest, independent of the host APK ABI.
+    data = bytearray()
+    for source, name in (("composer", "hwcomposer"), ("gralloc", "gralloc")):
+        so = BUILD / (name + ".ranchu.so")
+        run(tool / ("clang" + EXE), "--target=aarch64-linux-android29", "-std=c11", "-Oz", "-fPIC",
+            "-shared", "-fvisibility=hidden", "-nostartfiles", "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables", "-Wl,-soname," + so.name,
+            "-Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags,-z,max-page-size=16384",
+            "-Wl,-z,noseparate-code,--no-undefined,-s", "-Wall", "-Wextra", "-Wno-unused-parameter",
+            "-Werror", f"guest/{source}.c", "-llog", "-ldl", "-o", so)
+        entry = tarfile.TarInfo(so.name)
+        entry.size = so.stat().st_size
+        entry.mode = 0o755
+        data.extend(entry.tobuf(tarfile.USTAR_FORMAT))
+        data.extend(so.read_bytes())
+        data.extend(bytes(-len(data) % 512))
+    data.extend(bytes(1024))
+    if len(data) > 64 * 1024:
+        raise ValueError("Guest display modules exceed 64 KiB")
+    body = "\n".join(",".join(map(str, data[i:i+24]))+"," for i in range(0, len(data), 24))
+    (BUILD / "layer_composer.inc").write_text(body+"\n", encoding="ascii")
+
+
 def generate_guest(ndk):
     tool = ndk / "toolchains/llvm/prebuilt" / HOST / "bin"
+    guest_composer(tool)
     run(tool / ("clang" + EXE), "--target=i386-none-elf", "-c", "guest/lab.S", "-o", "build/lab.o")
     run(
         tool / ("ld.lld" + EXE),
@@ -111,10 +137,14 @@ def engine(ndk, abi, profile=False, cpu_profile=False):
         tag=cache/(source.name+".sha256")
         fingerprint=prefix.copy()
         fingerprint.update(source.read_bytes())
+        extra = []
+        if source.name == "arm_boot.cpp":
+            fingerprint.update((BUILD / "layer_composer.inc").read_bytes())
+            extra = ["-DLAYER_ANDROID_COMPOSER", "-Ibuild"]
         key=fingerprint.hexdigest()
         if not obj.is_file() or not tag.is_file() or tag.read_text("ascii")!=key:
             partial=cache/(source.name+".tmp")
-            run(*common, "-std=c++20","-Wall","-Wextra","-Werror","-fPIC",
+            run(*common, *extra, "-std=c++20","-Wall","-Wextra","-Werror","-fPIC",
                 "-fvisibility=hidden","-fstack-protector-strong","-D_FORTIFY_SOURCE=2",
                 "-ffunction-sections","-fdata-sections","-fno-ident","-Iengine",
                 "-c",source,"-o",partial)

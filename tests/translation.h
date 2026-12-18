@@ -1462,6 +1462,42 @@ struct TranslationTest {
         wide(0xffb404c2); // VCLZ.I16 q0,q1
         check(a.vec[0].lo==0x0010001000100009ULL&&a.vec[0].hi==0x000e00000000000fULL,
               "T32 leading zeros");
+        auto* packed=vm->ram.data()+data;
+        for(unsigned j=0;j<32;j++)packed[j]=u8(j);
+        a.x[3]=sp;a.x[5]=48;
+        wide(0xf963238d); // VLD2.32 {d18-d21},[r3]! in secondary zygote
+        check(a.vec[9].lo==0x0b0a090803020100ULL&&a.vec[9].hi==0x1b1a191813121110ULL&&
+              a.vec[10].lo==0x0f0e0d0c07060504ULL&&a.vec[10].hi==0x1f1e1d1c17161514ULL&&
+              a.x[3]==sp+32,"T32 VLD2 wide deinterleave");
+        wide(0xf9432385);
+        check(a.x[3]==sp+80&&!std::memcmp(packed,packed+32,32),"T32 VST2 register increment");
+        a.x[3]=sp;a.vec[10].hi=0x42;
+        wide(0xf963410f); // VLD4.8 {d20,d22,d24,d26},[r3]
+        check(a.vec[10].lo==0x1c1814100c080400ULL&&a.vec[10].hi==0x42&&
+              a.vec[13].lo==0x1f1b17130f0b0703ULL&&a.x[3]==sp,"T32 VLD4 spaced registers");
+        a.x[3]=sp+64;
+        wide(0xf943410d);
+        check(a.x[3]==sp+96&&!std::memcmp(packed,packed+64,32),"T32 VST4 writeback");
+        a.x[3]=sp;
+        wide(0xf923944d);wide(0xf903944d); // VLD3/VST3.16
+        check(a.x[3]==sp+48&&!std::memcmp(packed,packed+24,24),"T32 VLD3/VST3 round trip");
+        a.vec[0].hi=0x12345678bfc00000ULL;
+        wide(0xeebe1ac8); // VCVT.S32.F32 s2,s2,#16
+        check(a.vec[0].hi==0x12345678fffe8000ULL,"T32 VFP negative fixed conversion");
+        wide(0xeeba1ac8);
+        check(a.vec[0].hi==0x12345678bfc00000ULL,"T32 VFP inverse scale");
+        a.vec[9].lo=std::bit_cast<u64>(512.);
+        wide(0xeeff2b44);
+        check(a.vec[9].lo==65535,"T32 unsigned 16-bit fixed saturation");
+        wide(0xeefb2b44);
+        check(a.vec[9].lo==std::bit_cast<u64>(65535./256.),"T32 double fixed conversion");
+        a.vec[8]={0xffffffff00000000ULL,0x0000000100000002ULL};
+        wide(0xfffb06e0); // VCVT.F32.U32 q8,q8
+        check(a.vec[8].lo==0x4f80000000000000ULL&&a.vec[8].hi==0x3f80000040000000ULL,
+              "T32 unsigned vector float conversion");
+        wide(0xfffb07e0);
+        check(a.vec[8].lo==0xffffffff00000000ULL&&a.vec[8].hi==0x0000000100000002ULL,
+              "T32 unsigned vector saturation");
         a.x[9]=0xfffe;a.x[0]=7;a.x[2]=20;
         wide(0xfb192300); // SMLABB r3,r9,r0,r2
         check(a.x[3]==6,"T32 signed halfword multiply accumulate");
@@ -1562,6 +1598,104 @@ struct TranslationTest {
         expect(0x7ee2e420,~0ULL); // FCMGT D0,D1,D2
         std::cout<<"ARM64 graphics, fixed point, saturation and 65536 half patterns OK\n";
     }
+#if defined(__aarch64__)
+    void armNativeVector(){
+        auto host=std::make_unique<Machine>(4);
+        host->translateBlocks=true;
+        auto a=std::make_unique<Arm64>(*host), ref=std::make_unique<Arm64>(*host);
+        constexpr u64 base=Arm64::base;
+        auto emit=[&](u32 first,u32 second){
+            check(a->store(base+armCode,4,first) && a->store(base+armCode+4,4,second),
+                  "ARM vector test setup");
+        };
+        auto invoke=[&]{
+            a->pc=base+armCode;
+            a->x[30]=base+0x38000;
+            return a->runJit(armCode,2);
+        };
+        // A pending block can change before the first executable mapping.
+        // Keep the first word intact to exercise full suffix validation.
+        emit(0x91000400,0x91000400); // ADD #1, ADD #1
+        check(a->store(base+armCode+8,4,0xd65f03c0),"ARM pending return");
+        auto runThree=[&]{
+            a->pc=base+armCode;
+            a->x[30]=base+0x38000;
+            a->x[0]=0;
+            return a->runJit(armCode,3);
+        };
+        for(unsigned i=0;i<16;++i)check(!runThree(),"ARM unsealed block ran");
+        check(a->store(base+armCode+4,4,0x91000c00),"ARM pending patch");
+        for(unsigned i=0;i<24;++i)
+            if(runThree())check(a->x[0]==4,"ARM modified pending suffix executed");
+        check(runThree()==3 && a->x[0]==4,"ARM failed to republish modified block");
+        // Later cases use a two-instruction budget, including the memory pair.
+        check(a->store(base+armCode+8,4,0),"ARM remove third instruction");
+        unsigned cases=0;
+        auto compare=[&](u32 opcode,bool binary){
+            for(unsigned d:{0u,17u,31u}){
+                // Include destination aliasing each operand.
+                u32 word=opcode | d | (17u<<5) | (binary ? 31u<<16 : 0u);
+                emit(word,0xd65f03c0); // RET
+                for(int j=0;j<20;++j)invoke();
+                for(int j=0;j<8;++j){
+                    for(unsigned k=0;k<32;++k)a->vec[k]=ref->vec[k]={random(),random()};
+                    a->ps=0xb00003c5;
+                    a->fpsr=0x8000011;
+                    ref->vector(word);
+                    check(invoke()==2 && a->pc==a->x[30] && a->ps==0xb00003c5 &&
+                          a->fpsr==0x8000011 && !std::memcmp(a->vec,ref->vec,sizeof(a->vec)),
+                          "ARM native vector mismatch "+std::to_string(word));
+                    ++cases;
+                }
+            }
+        };
+        for(unsigned q:{0u,1u})for(unsigned size=0;size<4;++size){
+            const u32 shape=(q<<30)|(size<<22);
+            for(unsigned u:{0u,1u}){
+                u32 x=shape|(u<<29);
+                compare(0x0e201c00|x,true);
+                if(size<3 || q)for(u32 op:{0x8400,0x8c00,0x3400,0x3c00,0x4400})
+                    compare(0x0e200000|x|op,true);
+                if(size<3)for(u32 op:{0x9400,0x6400,0x6c00})compare(0x0e200000|x|op,true);
+            }
+            if(size<3)compare(0x0e209c00|shape,true);
+            if(size<3)compare(0x0e200800|shape,false);
+            if(size<2)compare(0x2e200800|shape,false);
+            if(!size)compare(0x0e201800|shape,false);
+        }
+        for(u32 word:{0x1e204000,0x1e604000})compare(word,false);
+
+        // LDR/STR V31 with a scaled nonzero displacement and a guard byte
+        // on either side. Narrow loads must clear the rest of the vector.
+        auto* src=host->ram.data()+data;
+        for(unsigned shift=0;shift<=4;++shift){
+            const unsigned bytes=1u<<shift;
+            const u32 op=shift==4?0x3d800000u:0x3d000000u|(shift<<30);
+            a->x[1]=base+data;
+            a->x[2]=base+data+48;
+            u64 tmp;
+            check(a->load(a->x[1],1,tmp) && a->store(a->x[2],1,0),"ARM vector map");
+            emit(op|0x40043fu,op|0x45fu); // [X1,#bytes], [X2,#bytes]
+            for(int j=0;j<20;++j)invoke();
+            for(unsigned k=0;k<96;++k)src[k]=u8(k+1);
+            Arm64::Vec expected{};
+            std::memcpy(&expected,src+bytes,bytes);
+            a->vec[31]={~0ULL,~0ULL};
+            check(invoke()==2 && !std::memcmp(&expected,&a->vec[31],16) &&
+                  !std::memcmp(src+bytes,src+48+bytes,bytes) &&
+                  src[47+bytes]==48+bytes && src[48+bytes*2]==49+bytes*2,
+                  "ARM scalar/vector transfer width");
+            if(bytes>1){
+                a->x[1]=base+data+4095-bytes;
+                a->vec[31]={3,4};
+                check(!invoke() && a->pc==base+armCode && a->vec[31].lo==3 &&
+                      a->vec[31].hi==4,"ARM cross-page vector miss");
+            }
+        }
+        std::cout<<cases<<" ARM64 native vector comparisons and 5 transfer widths OK\n";
+    }
+#endif
+
     void armExecution(){
         constexpr u64 base=Arm64::base, cell=base+data;
         constexpr u32 ldaxr=0xc85ffc20, stlxr=0xc802fc20;
@@ -1745,19 +1879,89 @@ struct TranslationTest {
         volumes[1]=std::make_unique<Disk>(img);
         bus.attach(volumes);
         check(!bus.useAndroidSystemAbi(),"Unrelated disk selected the Android ABI view");
+        check(!bus.useAndroidDisplay(Bytes(1024)),"Unrelated disk selected Android display");
+        check(!bus.useAndroidBootStill(),"Unrelated disk selected Android animation");
         auto& view=bus.devices[1];
-        view.androidAbi[0]={23,"ABCDEFGHI"};
-        view.androidAbi[1]={55,"WXYZ"};
+        view.guestViews.push_back({23,"ABCDEFGHI"});
+        view.guestViews.push_back({55,"WXYZ"});
+        view.guestViews.push_back({37,std::string("\x7f" "ELF\0XYZ",8)});
         std::array<u8,64> raw{},buf{};
         img.read(0,raw.data(),raw.size());
         for(unsigned offset=0;offset<buf.size();offset+=7)
             view.readDisk(offset,buf.data()+offset,std::min<size_t>(7,buf.size()-offset));
         check(buf[22]==raw[22]&&buf[32]==raw[32]&&!std::memcmp(buf.data()+23,"ABCDEFGHI",9)&&
-              !std::memcmp(buf.data()+55,"WXYZ",4),"Split reads of guest-only properties");
+              !std::memcmp(buf.data()+55,"WXYZ",4)&&!std::memcmp(buf.data()+37,"\x7f" "ELF\0XYZ",8),
+              "Split reads of guest-only properties and binary overlay");
+        view.guestEnd=view.disk->size()+512;
+        view.guestViews.push_back({view.disk->size()-2,"Display"});
+        view.readDisk(view.disk->size()-2,buf.data(),8);
+        check(!std::memcmp(buf.data(),"Display",7)&&!buf[7],"Android display archive extension");
+        check(view.guestSize()==view.disk->size()+512,"Android display archive size");
+        view.readDisk(view.disk->size()+1,buf.data(),4);
+        check(!std::memcmp(buf.data(),"play",4),"Read wholly beyond source archive");
+        bool refused=false;
+        try { view.readDisk(view.guestEnd-1,buf.data(),2); } catch(const Error&) { refused=true; }
+        check(refused,"Read beyond Android display archive");
         bus.attach(volumes);
+        check(!bus.devices[1].guestEnd,"Extended size survived reattachment");
         bus.devices[1].readDisk(0,buf.data(),buf.size());
         check(buf==raw,"ABI view survived reattachment or changed the original disk");
         std::cout<<"ARM64 SMP checkpoint, secondary IRQ, timers and topology checks OK\n";
+    }
+
+    void armAndroidPower(){
+        Image img("labarm.img");
+        Disk disk(img);
+        std::array<std::unique_ptr<Disk>,6> volumes{};
+        volumes[0]=std::make_unique<Disk>(img);
+        for(bool ranchu : {false,true}){
+            auto vm=std::make_unique<Machine>(64);
+            vm->attachVolumes(volumes);
+            vm->boot(img,disk,inspect(img),nullptr,false,ranchu?"androidboot.hardware=ranchu":"");
+            auto& a=*vm->arm;
+            auto dtb=a.x[0]-Arm64::base;
+            check(dtb<=vm->ram.size()-65536,"ARM Android device tree location");
+            std::string_view tree(reinterpret_cast<const char*>(vm->ram.data()+dtb),65536);
+            check((tree.find("google,goldfish-battery")!=tree.npos)==ranchu,"ARM power device selection");
+            auto reg=[&](unsigned offset){return a.readDevice(Arm64::batteryBase+offset,4);};
+            if(!ranchu){
+                check(!reg(8)&&!reg(0x18),"Battery exposed on non-ranchu board");
+                continue;
+            }
+            a.writeDevice(Arm64::batteryBase+4,4,3); // enable both change IRQs
+            check(!reg(0)&&reg(8)==1&&reg(12)==4&&reg(16)==1&&reg(20)==1&&reg(24)==100,
+                  "Android needs online AC and a present, full, healthy battery");
+            check(reg(0x1c)==4200000&&reg(0x20)==250&&reg(0x24)==reg(0x38)&&reg(0x38)==4000000,
+                  "Android battery voltage, temperature or charge units");
+            a.writeDevice(Arm64::batteryBase+24,4,0);
+            check(reg(24)==100&&!reg(0)&&!reg(0xffc)&&!a.readDevice(Arm64::batteryBase+8,1),
+                  "Goldfish supply is constant and uses word registers");
+        }
+    }
+
+    void armAndroidClock(){
+        auto vm=std::make_unique<Machine>(4);
+        auto a=std::make_unique<Arm64>(*vm);
+        a->pc=Arm64::base;
+        put32(vm->ram.data(),0x14000000); // b .
+        a->run(16);
+        check(vm->ticks==16 && vm->steps==16,"ARM default clock changed");
+        a->tickShift=4;
+        for(int i=0;i<15;i++) a->run(1);
+        check(vm->ticks==16 && vm->steps==31,"ARM Android fractional tick");
+        a->run(1);
+        check(vm->ticks==17 && vm->steps==32,"ARM Android short slice lost a tick");
+        a->run(1603);
+        check(vm->ticks==117 && vm->steps==1635,"ARM Android block clock");
+        a->dist=1;a->ctl=1;a->pmr=255;a->enable=1u<<30;
+        a->timers[0].ctl=1;a->timers[0].compare=118;
+        a->ps=5;
+        a->vbar=Arm64::base+0x1000;
+        put32(vm->ram.data()+0x1280,0x14000000);
+        a->run(13);
+        check(vm->ticks==118 && a->pc==Arm64::base,"ARM Android premature timer");
+        a->run(1);
+        check(a->elr==Arm64::base && a->pc==a->vbar+0x280,"ARM Android delayed timer IRQ");
     }
 
     void armFaults(){
@@ -1826,9 +2030,14 @@ struct TranslationTest {
         check(le64(mem+addr)==0x87654321fedcba98ULL,"ARM stale write entry");
     }
     void tests(){
+        armAndroidPower();
+        armAndroidClock();
         armFaults();
         armCompat();
         armGraphicsOps();
+#if defined(__aarch64__)
+        armNativeVector();
+#endif
         armExecution();
         armResume();
         crossPage();

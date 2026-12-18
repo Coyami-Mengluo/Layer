@@ -414,6 +414,8 @@ JNIEXPORT jint JNICALL Java_dev_layer_vm_Core_run(JNIEnv* e, jclass, jlong key, 
         handle(key).log.record(v,budget,start,status==1,unsigned(moveMs));
 #endif
         // Sample after the vCPUs have stopped. No extra JNI call per slice.
+        if (v.virtioGpu && handle(key).config.arm64 && v.gpu().frameCount())
+            status |= 8; // Core.ARM_SCANOUT
         return status | (v.graphics3D && v.display.dirty() && !v.gpu().cursorOnly() ? 4 : 0);
     } catch (const std::exception& x) {
         fail(e, x.what());

@@ -56,7 +56,9 @@ constexpr unsigned rState = 19, rFastRead = 20, rFastWrite = 21, rToken = 22, rE
 constexpr unsigned rBudget = 26, rRetired = 27;
 constexpr unsigned rZr = 31;
 
-constexpr unsigned jumpBuckets = 4096;
+constexpr unsigned jumpBits = 14;
+constexpr unsigned jumpBuckets = 1u << jumpBits;
+constexpr unsigned jumpShift = jumpBits + 2;
 
 struct Buf {
     std::array<u32, 4096> code{};
@@ -233,8 +235,13 @@ class Arm64Jit {
         u8 heat = 0;
         u8 state = 0; // 0=empty, 1=compiled, 2=refused
     };
-    static constexpr unsigned tableSize = 16384;
+    static constexpr unsigned tableBits = 16;
+    static constexpr unsigned tableSize = 1u << tableBits;
     std::array<Block, tableSize> blocks{};
+    // While a newly emitted block is still writable, interpret its first
+    // traversal. Avoid immediately compiling a copy at every suffix.
+    u64 pendingPc = 0;
+    unsigned pendingWords = 0;
 
     unsigned offX, offSp, offPc, offPs, offVec;
 
@@ -394,12 +401,12 @@ class Arm64Jit {
         unsigned exit1 = b.used; b.emit(0); // TBNZ W26, #31, store_exit
         unsigned exit2 = b.used; b.emit(0); // CBZ W26, store_exit
 
-        // Probe jumpTable[((pc >> 2) ^ (pc >> 14)) & (jumpBuckets - 1)]
+        // The emitted hash and the C++ insertion below must agree.
         if (saveNzcv) b.emit(0xd53b4200u | rNzcv); // MRS X24, NZCV
         b.emit(0xd342fdc0u | rT1); // LSR X15, X14, #2
-        b.emit(0xd34efdc0u | rT2); // LSR X25, X14, #14
+        b.emit(0xd340fdc0u | (jumpShift << 16) | rT2); // LSR X25, X14, #jumpShift
         b.emit(0xca1901efu);       // EOR X15, X15, X25
-        b.emit(0x92402defu);       // AND X15, X15, #4095
+        b.emit(0x924001efu | ((jumpBits - 1) << 10)); // AND X15, X15, #(jumpBuckets - 1)
         b.emit(0x8b0f162fu);       // ADD X15, X17, X15, LSL #5 (32-byte FastJump)
         b.emit(0xa94071f9u);       // LDP X25, X28, [X15] (X25=pc, X28=target)
         b.emit(0xeb0e033fu);       // CMP X25, X14
@@ -428,6 +435,56 @@ class Arm64Jit {
         b.patch(noCredit, 0x54000003u | ((restoreExit - noCredit) << 5)); // B.LO
         b.patch(miss2, 0x54000001u | ((restoreExit - miss2) << 5));
         b.patch(miss3, 0xb4000000u | ((restoreExit - miss3) << 5) | rT3);
+    }
+
+    // Only baseline register-to-register operations without FP rounding,
+    // saturation, traps or status updates. No guest register number can
+    // select a host register. V0..V2 are scratch across the trampoline.
+    bool emitVector(Buf& b, u32 i) {
+        const unsigned d = i & 31, n = (i >> 5) & 31, m = (i >> 16) & 31;
+        const unsigned size = (i >> 22) & 3;
+        const bool q = i & (1u << 30), u = i & (1u << 29);
+        bool binary = true, accumulate = false;
+        switch (i & 0x9f20fc00u) {
+            case 0x0e201c00: // AND/BIC/ORR/ORN, EOR/BSL/BIT/BIF
+                accumulate = u && size;
+                break;
+            case 0x0e208400: // ADD/SUB
+            case 0x0e208c00: // CMTST/CMEQ
+            case 0x0e203400: // CMGT/CMHI
+            case 0x0e203c00: // CMGE/CMHS
+            case 0x0e204400: // SSHL/USHL
+                if (!q && size == 3) return false;
+                break;
+            case 0x0e209400: // MLA/MLS
+                if (size == 3) return false;
+                accumulate = true;
+                break;
+            case 0x0e209c00: // MUL, excluding polynomial multiply
+                if (u || size == 3) return false;
+                break;
+            case 0x0e206400: // SMAX/UMAX
+            case 0x0e206c00: // SMIN/UMIN
+                if (size == 3) return false;
+                break;
+            default: {
+                const u32 rev = i & 0xbf3ffc00u;
+                if (!((rev == 0x0e200800 && size < 3) || // REV64
+                      (rev == 0x2e200800 && size < 2) || // REV32
+                      (rev == 0x0e201800 && size == 0) || // REV16
+                      (i & 0xffbffc00u) == 0x1e204000)) // FMOV Sd,Sn / Dd,Dn
+                    return false;
+                binary = false;
+            }
+        }
+        b.addImm64(rT1, rState, offVec);
+        // Read operands before writing the destination, including aliases.
+        if (accumulate) b.emit(0x3dc001e0u | (d << 10)); // LDR Q0,[X15,#d*16]
+        b.emit(0x3dc001e1u | (n << 10));
+        if (binary) b.emit(0x3dc001e2u | (m << 10));
+        b.emit((binary ? ((i & 0xffe0fc00u) | (2u << 16)) : (i & 0xfffffc00u)) | (1u << 5));
+        b.emit(0x3d8001e0u | (d << 10)); // STR Q0,[X15,#d*16], including cleared high lanes
+        return true;
     }
 
     bool compile(Arm64& cpu, u32 codeOffset, Block& blk) {
@@ -601,7 +658,13 @@ class Arm64Jit {
                     }
                 }
             }
-            // 3. Loads and Stores (scalar integer + SIMD 128-bit Q moves)
+            else if (cls == 7 || cls == 15) {
+                if (emitVector(b, insn)) {
+                    advance();
+                    handled = true;
+                }
+            }
+            // 3. Loads and Stores (scalar integer + SIMD/FP)
             else if ((cls & 5) == 4) {
                 bool isSimd = (insn >> 26) & 1;
                 if (!isSimd && (insn & 0x3b000000u) == 0x18000000u) {
@@ -819,12 +882,14 @@ class Arm64Jit {
                         handled = true;
                     }
                 } else if (isSimd && (insn & 0x3b000000u) == 0x39000000u) {
-                    // SIMD 128-bit unsigned-offset LDR Q / STR Q
+                    // Unsigned-offset LDR/STR B,H,S,D,Q. Scalar loads clear
+                    // every upper lane, scalar stores touch only their width.
                     unsigned scale = insn >> 30;
                     unsigned opc = (insn >> 22) & 3;
-                    if (scale == 0 && (opc == 2 || opc == 3)) {
-                        bool isLoad = (opc == 3);
-                        u32 imm = ((insn >> 10) & 4095u) << 4;
+                    if (opc < 2 || scale == 0) {
+                        bool isLoad = opc & 1;
+                        unsigned shift = opc >= 2 ? 4 : scale;
+                        u32 imm = ((insn >> 10) & 4095u) << shift;
                         unsigned hn = rc.read(n, true, pinned);
                         if (imm == 0) b.emit(0xaa0003eeu | (hn << 16));
                         else if (imm < 4096) b.addImm64(rT0, hn, imm);
@@ -834,15 +899,16 @@ class Arm64Jit {
                         mr.pc = curPc;
                         mr.retired = count;
                         std::memcpy(mr.savedSlots, rc.slots.data(), sizeof(mr.savedSlots));
-                        emitMmuCheck(b, !isLoad, 16, mr.patches);
+                        emitMmuCheck(b, !isLoad, 1u << shift, mr.patches);
 
                         b.addImm64(rT1, rState, offVec + d * 16);
+                        const u32 move = (insn & 0xffc00000u) | (rT0 << 5);
                         if (isLoad) {
-                            b.emit(0x3dc001c0u); // LDR Q0, [X14, #0]
+                            b.emit(move); // LDR B0/H0/S0/D0/Q0, [X14]
                             b.emit(0x3d8001e0u); // STR Q0, [X15, #0]
                         } else {
                             b.emit(0x3dc001e0u); // LDR Q0, [X15, #0]
-                            b.emit(0x3d8001c0u); // STR Q0, [X14, #0]
+                            b.emit(move); // STR B0/H0/S0/D0/Q0, [X14]
                         }
                         missStubs.push_back(std::move(mr));
                         advance();
@@ -980,9 +1046,8 @@ class Arm64Jit {
         for (unsigned k=0; k<count; ++k) b.emit(le32(source + k * 4));
         u64 before = arena.retirement();
         u64 at = arena.publish(reinterpret_cast<const u8*>(b.code.data()), b.used * 4);
-        if (at == UINT64_MAX) return false;
         if (arena.retirement() != before) ++domain;
-        if (!arena.ready(at) && !arena.seal()) return false;
+        if (at == UINT64_MAX) return false;
 
         blk.pc = startPc;
         blk.code = at;
@@ -1006,9 +1071,17 @@ class Arm64Jit {
     unsigned run(Arm64& cpu, u32 codeOffset, unsigned budget) {
         if (!trampoline || budget < 2) return 0;
         const u64 pc = cpu.pc;
+        if (pendingWords) {
+            if (pc == pendingPc) {
+                --pendingWords;
+                pendingPc += 4;
+                return 0;
+            }
+            pendingWords = 0;
+        }
         const u8 user = u8(!(cpu.ps & 4));
         const u8 spSel = u8(cpu.ps & 1);
-        const u32 idx = u32((pc >> 2) ^ (pc >> 16)) & (tableSize - 1);
+        const u32 idx = u32((pc >> 2) ^ (pc >> (tableBits + 2))) & (tableSize - 1);
         auto& blk = blocks[idx];
 
         const u8* pageRam = cpu.m.ram.data() + codeOffset;
@@ -1035,6 +1108,11 @@ class Arm64Jit {
             invalidate();
             sourceStamp = owner.codeStamp;
         }
+        // Pack several blocks into one protection unit. A second visit to
+        // any pending entry seals the current batch before source checks,
+        // execution or publishing a chain. Never execute a writable page.
+        if (blk.state == 1 && blk.pc == pc && !arena.expired(blk.code) &&
+            !arena.ready(blk.code) && !arena.seal()) return 0;
         if (blk.state == 1 && blk.pc == pc && arena.ready(blk.code) &&
             std::memcmp(source, arena.entry(blk.code) + blk.sourceOffset, blk.count * 4)) {
             invalidate();
@@ -1058,12 +1136,15 @@ class Arm64Jit {
                 blk.state = 2;
                 return 0;
             }
+            pendingPc = pc + 4;
+            pendingWords = blk.count - 1;
+            return 0;
         }
 
         if (blk.count > budget) return 0;
         const u64 modeDomain = (domain << 2) | mode;
         const u8* entry = arena.entry(blk.code);
-        u32 jIdx = u32((pc >> 2) ^ (pc >> 14)) & (jumpBuckets - 1);
+        u32 jIdx = u32((pc >> 2) ^ (pc >> jumpShift)) & (jumpBuckets - 1);
         jumpTable[jIdx] = {pc, entry, modeDomain, blk.count};
 
         Arm64Env env{

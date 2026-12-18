@@ -873,6 +873,53 @@ void checkGpu() {
             pixel(0,200)==0x416ed8 && pixel(320,200)==0xf6b948,"VESA scanout orientation and channels");
 }
 
+// Optional real-media check for the ARM64 multi-volume preset. The caller
+// provides a temporary working directory for the two writable overlays.
+void checkAndroidPanel(char** paths) {
+    Image kernel(paths[0]), initrd(paths[1]);
+    Disk boot(kernel);
+    std::array<std::unique_ptr<Image>, 5> images;
+    std::array<std::unique_ptr<Disk>, 6> drives{};
+    for (unsigned i = 0; i < images.size(); ++i) {
+        images[i] = std::make_unique<Image>(paths[i + 2]);
+        std::string delta = i == 2 || i == 3 ? "panel" + std::to_string(i) + ".delta" : "";
+        drives[i] = std::make_unique<Disk>(*images[i], delta);
+    }
+    auto vm = std::make_unique<Machine>(2048);
+    vm->setCores(1);
+    vm->virtioGpu = true;
+    vm->display.configure(720, 1280);
+    vm->attachVolumes(drives);
+    vm->boot(kernel, boot, inspect(kernel), nullptr, false,
+             "loglevel=7 printk.devkmsg=on random.trust_bootloader=on androidboot.hardware=ranchu "
+             "androidboot.selinux=permissive androidboot.hardwareegl=angle androidboot.hardware.egl=angle "
+             "androidboot.hardware.vulkan=pastel androidboot.hardware.gralloc=default "
+             "androidboot.opengles.version=196608 androidboot.boot_devices=a000000.virtio_mmio,"
+             "a001000.virtio_mmio,a005000.virtio_mmio,a006000.virtio_mmio", &initrd);
+    require(vm->serial.find("[Layer] BootAnimation: use built-in final loop") != std::string::npos,
+            "Expected matching ARM64 Android 31 system, vendor and graphics pack");
+    u64 frames = 0;
+    for (unsigned i = 0; i < 120000; ++i) {
+        vm->run(1000000);
+        require(!vm->stopped && vm->serial.find("Kernel panic") == std::string::npos,
+                "ARM64 Android stopped: " + vm->error);
+        vm->serial.clear();
+        if (frames == vm->gpu().frameCount()) continue;
+        frames = vm->gpu().frameCount();
+        // A page flip alone also happens with the original all-black frames.
+        const auto* rgb = vm->display.bytes();
+        unsigned lit = 0;
+        for (size_t j = 0; j < 720 * 1280 * 4; j += 4)
+            if ((rgb[j] | rgb[j + 1] | rgb[j + 2]) > 10) ++lit;
+        if (lit > 1024 && lit < 720 * 1280 / 2) {
+            std::cout << "ARM64 Android first visible frame, " << lit << " lit pixels, "
+                      << vm->steps << " instructions\n";
+            return;
+        }
+    }
+    throw Error("No visible ARM64 Android boot frame in 120 billion instructions");
+}
+
 void checkHarmony(){
     Image image("oh.tar");
     auto boot=inspect(image);
@@ -1631,6 +1678,10 @@ void checkMath() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 9 && std::string_view(argv[1]) == "--android-panel") {
+            checkAndroidPanel(argv + 2);
+            return 0;
+        }
         if(argc==2 && std::string_view(argv[1])=="--graphics"){
             gfx::checkGraphicsTransfers();
             return 0;

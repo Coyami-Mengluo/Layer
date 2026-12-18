@@ -182,7 +182,7 @@ u32 BlockBus::Device::read(u8 reg, int n) {
     }
     // Legacy device-specific config is at offset 20 when MSI-X is absent.
     u8 cfg[IoBytes - 20]{};
-    put64(cfg, disk->size() / 512);
+    put64(cfg, guestSize() / 512);
     put32(cfg + 8, SegmentBytes);
     put32(cfg + 12, Segments);
     u32 v = 0;
@@ -341,7 +341,7 @@ u32 BlockBus::Device::request(u8* table, u16 index, std::span<u8> ram, u64 origi
         }
         return finish(0, 20);
     }
-    if (!total || total % 512 || sector > disk->size() / 512 || total > disk->size() - sector * 512)
+    if (!total || total % 512 || sector > guestSize() / 512 || total > guestSize() - sector * 512)
         return finish(1);
     u64 at = sector * 512;
     for (unsigned i = 1; i < count - 1; i++) {

@@ -554,7 +554,7 @@ public final class LibraryActivity extends Ui {
                         + "通用 boot.img 仅加载内核与 ramdisk，不等于支持手机 ROM。暂不支持现代 Windows。"),
                 MATCH, WRAP);
         caption(inner, "关于");
-        add(inner, label("Layer 0.8.11   ·   MIT", 16, 600, PAPER), MATCH, 32);
+        add(inner, label("Layer 0.8.13   ·   MIT", 16, 600, PAPER), MATCH, 32);
         add(inner, body("本地运行，原镜像只读。"), MATCH, WRAP);
         gap(inner, 16);
         add(inner, button(null, "开源许可", false, this::licenses), MATCH, 48);

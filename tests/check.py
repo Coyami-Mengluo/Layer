@@ -44,6 +44,8 @@ def build(main, output, sanitize=False, whp=False):
     sources = sorted((ROOT / "engine").glob("*.cpp"))
     flags = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"]
     libraries=[]
+    if main == "tests/engine.cpp":
+        flags += ["-DLAYER_ANDROID_COMPOSER", "-I", BUILD]
     if whp:
         sources.append(ROOT / "tools/whp.cpp")
         flags.append("-DLAYER_WHP")
@@ -199,6 +201,15 @@ def fixtures(tmp):
     ndk = Path(os.environ["ANDROID_NDK"]).resolve()
     tool = ndk / "toolchains/llvm/prebuilt" / HOST / "bin"
     run(sys.executable, "-B", ROOT / "tools/build.py", "--guest-only")
+    entry = bytes(map(int, (BUILD / "layer_composer.inc").read_text().rstrip(",\r\n").split(",")))
+    assert 1024 < len(entry) <= 64 * 1024 and not len(entry) % 512 and not any(entry[-1024:])
+    with tarfile.open(fileobj=io.BytesIO(entry)) as tar:
+        assert tar.getnames() == ["hwcomposer.ranchu.so", "gralloc.ranchu.so"]
+        for member in tar.getmembers():
+            module = tar.extractfile(member).read()
+            assert module == (BUILD / member.name).read_bytes()
+            assert module[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<HH", module, 16) == (3, 183)
+            assert b"\0HMI\0" in module
     lab = (BUILD / "lab.img").read_bytes()
     (tmp / "lab64.img").write_bytes((BUILD / "lab64.img").read_bytes())
     run(
@@ -921,6 +932,8 @@ def main():
     parser.add_argument("--whp",action="store_true",help="Build optional Windows x64 hardware runner")
     parser.add_argument("--gpu3d",action="store_true",help="Test the optional EGL and OpenGL ES 3 path")
     parser.add_argument("--openharmony",type=Path,help="Boot the OpenHarmony x86-64 phone tar or tar.gz")
+    parser.add_argument("--android-panel", type=Path, metavar="DIR",
+                        help="Check the first visible ARM64 HarmonyOS 4.0 guest frame using local volumes")
     parser.add_argument("--alpine32", type=Path)
     parser.add_argument("--alpine64", type=Path)
     parser.add_argument("--alpine-arm64", type=Path)
@@ -973,6 +986,8 @@ def main():
     args = parser.parse_args()
     if args.whp and (os.name!="nt" or platform.machine().lower() not in ("amd64","x86_64")):
         parser.error("--whp requires Windows x64")
+    if args.android_panel and args.runner_only:
+        parser.error("--android-panel requires a boot test")
     if args.gnome and (not args.ubuntu_desktop or args.runner_only):
         parser.error("--gnome requires --ubuntu-desktop and a boot test")
     if args.interact and (not args.ubuntu_desktop or not args.gpu3d or args.runner_only or args.whp):
@@ -1011,6 +1026,15 @@ def main():
         build("tests/engine.cpp", test, args.sanitize)
         run(test, *invalid, cwd=tmp, timeout=120)
         java_test(tmp)
+        if args.android_panel:
+            root = args.android_panel.resolve()
+            files = [root / name for name in ("base", "initrd", "vol0", "vol1", "vol2", "vol3", "vol4")]
+            if not files[-1].is_file():
+                files[-1] = root / "vol4_gfx.tar"
+            for path in files:
+                if not path.is_file():
+                    raise SystemExit(f"Missing ARM64 Android media: {path}")
+            run(test, "--android-panel", *files, cwd=tmp, timeout=7200)
         if have_runner:
             capture_test(runner, tmp)
         if args.gpu3d:

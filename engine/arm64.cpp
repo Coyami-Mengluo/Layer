@@ -297,6 +297,13 @@ bool Arm64::cond(unsigned c) const {
 
 void Arm64::step(u32 i) { execute(i); }
 
+void Arm64::advance(unsigned instructions) {
+    // Use the instruction counter as the sub-tick phase. No separate phase
+    // needs to be restored after a checkpoint. SMP has its own scheduler.
+    m.ticks += (instructions + (m.steps & ((1u << tickShift) - 1))) >> tickShift;
+    m.steps += instructions;
+}
+
 u64 Arm64::runCore(unsigned budget) {
     // The worker and its stack own the read-side lock for this slice.
     // Destruction must also release it on an interpreter exception.
@@ -334,7 +341,7 @@ u64 Arm64::runCore(unsigned budget) {
         here = pc;
         if (ps & A32) {
             ++completed;
-            if (single) { ++m.ticks; ++m.steps; }
+            if (single) advance(1);
             --budget;
             run32();
             continue;
@@ -343,7 +350,7 @@ u64 Arm64::runCore(unsigned budget) {
         if (codeKey != key || codeEpoch != epoch) {
             if (!codePage(pc, codeOffset)) {
                 ++completed;
-                if (single) { ++m.ticks; ++m.steps; }
+                if (single) advance(1);
                 --budget;
                 continue;
             }
@@ -352,20 +359,22 @@ u64 Arm64::runCore(unsigned budget) {
         }
         if (m.translateBlocks && !trace && budget >= 2) {
             unsigned slice = single ? budget : std::min(budget, 2048u);
-            if (!(ps & 128) && nextIrq > m.ticks && nextIrq - m.ticks < slice)
-                slice = unsigned(nextIrq - m.ticks);
+            if (!(ps & 128) && nextIrq > m.ticks && nextIrq - m.ticks <= slice) {
+                u64 distance = ((nextIrq - m.ticks) << tickShift) - (m.steps & ((1u << tickShift) - 1));
+                slice = unsigned(std::min<u64>(slice, distance));
+            }
             if (slice >= 2) {
                 unsigned done = runJit(codeOffset, slice);
                 if (done) {
                     completed += done;
-                    if (single) { m.ticks += done; m.steps += done; }
+                    if (single) advance(done);
                     budget = done >= budget ? 0 : budget - done;
                     continue;
                 }
             }
         }
         ++completed;
-        if (single) { ++m.ticks; ++m.steps; }
+        if (single) advance(1);
         --budget;
         last = u32(readRam(codeOffset + (pc & 4095), 4));
         pc += 4;

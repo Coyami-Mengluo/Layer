@@ -3,7 +3,7 @@ import java.io.IOException;
 
 /** Handles for the Layer interpreters stay on the VM thread. */
 final class Core {
-    static final int RUN_STATUS = 3, DISPLAY_DIRTY = 4;
+    static final int RUN_STATUS = 3, DISPLAY_DIRTY = 4, ARM_SCANOUT = 8;
     static {
         System.loadLibrary("layer");
     }

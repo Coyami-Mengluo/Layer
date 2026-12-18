@@ -25,7 +25,10 @@ class BlockBus {
             u64 start = 0;
             std::string text;
         };
-        std::array<GuestView, 2> androidAbi{};
+        std::vector<GuestView> guestViews;
+        // A read-only TAR trailer can extend past the last host sector.
+        u64 guestEnd = 0;
+        u64 guestSize() const { return guestEnd ? guestEnd : disk->size(); }
         void readDisk(u64 offset, u8* data, size_t bytes);
         u32 offered() const;
         u32 config(u8 reg) const;
@@ -39,6 +42,8 @@ class BlockBus {
 
     Device devices[6]{};
     bool useAndroidSystemAbi();
+    bool useAndroidDisplay(std::span<const u8> entry);
+    bool useAndroidBootStill();
     u32 address = 0;
     Device* selected();
 

@@ -1046,7 +1046,27 @@ template <typename T> bool Arm32::fp(u32 i) {
                 return true;
             } else if (n == 8)
                 v = bit ? T(i32(sr(sm))) : T(sr(sm));
-            else if (n == 12 || n == 13) {
+            else if (n == 10 || n == 11 || n == 14 || n == 15) {
+                // In-place VCVT between floating point and signed/unsigned
+                // fixed point. The Vm bits encode the scale, not a source.
+                const unsigned width = bit ? 32 : 16;
+                if (sm >= width)
+                    return false;
+                const int frac = int(width - sm);
+                const bool uns = n & 1;
+                if (n & 4) {
+                    double f = std::isnan(v) ? 0. : std::trunc(std::ldexp(double(v), frac));
+                    double bound = std::ldexp(1., int(width) - int(!uns));
+                    i64 value = i64(std::clamp(f, uns ? 0. : -bound, bound - 1.));
+                    if (wide)
+                        dr(dd) = u64(value);
+                    else
+                        sr(sd, u32(value));
+                    return true;
+                }
+                u64 raw = (wide ? dr(dd) : sr(sd)) & Arm64::mask(width);
+                v = std::ldexp(T(uns ? i64(raw) : i64(Arm64::sign(raw, width))), -frac);
+            } else if (n == 12 || n == 13) {
                 double f = std::isnan(y) ? 0 : bit ? std::trunc(double(y)) : std::nearbyint(double(y));
                 sr(sd, n == 12 ? u32(std::clamp(f, 0., 4294967295.))
                                : u32(i32(std::clamp(f, -2147483648., 2147483647.))));
@@ -1094,6 +1114,35 @@ bool Arm32::neon(u32 i) {
                 } else if (!a.store(addr, width, v >> shift))
                     return true;
             }
+        } else if (kind == 0 || kind == 1 || kind == 3 || kind == 4 || kind == 5 ||
+                   kind == 8 || kind == 9) {
+            // Multiple interleaved structures (VLD2/3/4 and VST2/3/4).
+            // Type 3 holds two 128-bit streams: Dd,Dd+1 and Dd+2,Dd+3.
+            unsigned fields = kind < 2 ? 4 : kind == 4 || kind == 5 ? 3 : 2;
+            unsigned groups = kind == 3 ? 2 : 1;
+            unsigned stride = (kind & 1) ? 2 : 1;
+            unsigned width = 1u << ((i >> 6) & 3), align = (i >> 4) & 3;
+            if (width == 8 || n == 15 || vd + (fields - 1) * stride + groups > 32 ||
+                (fields == 3 && align > 1) || (fields == 2 && groups == 1 && align == 3))
+                return false;
+            // Stage loads until the last access succeeds, including a possible
+            // page fault in the second half. Write back the base only on success.
+            u64 parts[4]{};
+            for (unsigned group = 0; group < groups; ++group)
+                for (unsigned shift = 0; shift < 64; shift += 8 * width)
+                    for (unsigned field = 0; field < fields; ++field, addr += width) {
+                        if (load) {
+                            u64 part;
+                            if (!a.load(addr, width, part))
+                                return true;
+                            parts[group * fields + field] |= part << shift;
+                        } else if (!a.store(addr, width, dr(vd + group + field * stride) >> shift))
+                            return true;
+                    }
+            if (load)
+                for (unsigned group = 0; group < groups; ++group)
+                    for (unsigned field = 0; field < fields; ++field)
+                        dr(vd + group + field * stride) = parts[group * fields + field];
         } else {
             unsigned count = kind == 7 ? 1 : kind == 10 ? 2 : kind == 6 ? 3 : kind == 2 ? 4 : 0;
             if (!count || vd + count > 32)
@@ -1327,6 +1376,12 @@ bool Arm32::neon(u32 i) {
                 }
                 dr(vd + j) = z;
             }
+        } else if (kind >= 108 && kind <= 111 && bits == 32) {
+            // VCVT.F32.{S,U}32 and VCVT.{S,U}32.F32 use the same lanes as A64.
+            if (q && (vm & 1))
+                return false;
+            lanes((kind < 110 ? 0x0e21d800 : 0x0ea1b800) | (u32(q) << 30) | ((kind & 1) << 29),
+                  vm, 0, q);
         } else if (kind == 68 && !q)
             lanes(0x0e212800 | shape, vm, 0, false);
         else

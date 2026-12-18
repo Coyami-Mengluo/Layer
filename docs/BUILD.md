@@ -27,10 +27,10 @@ python -B tools/build.py
 | `python -B tools/build.py --abi arm64-v8a` | `dist/Layer-arm64-v8a.apk` |
 | `python -B tools/build.py --profile --abi arm64-v8a` | `dist/Layer-profile-arm64-v8a.apk`，含[每秒性能计数](PROFILING.md) |
 | `python -B tools/build.py --abi x86_64` | `dist/Layer-x86_64.apk` |
-| `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img`、`build/labarm.img` 和 `build/graphics.img`，只需 NDK |
+| `python -B tools/build.py --guest-only` | `build/lab.img`、`build/lab64.img`、`build/labarm.img`、`build/graphics.img` 和来宾显示模块 `build/layer_composer.inc`，只需 NDK |
 | `python -B tools/build.py --unsigned` | `build/Layer-unsigned.apk`，留作独立签名 |
 
-APK 包名为 `dev.layer.vm`。脚本编译 Java 和四个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
+APK 包名为 `dev.layer.vm`。脚本编译 Java 和四个裸机程序，把自写内核和 JNI 桥接层链接成 `liblayer.so`，逐个 ABI 放入 APK。构建时还会用 NDK 将 [合成器](../guest/composer.c) 和 [分配器适配层](../guest/gralloc.c) 编译为 ARM64 来宾模块，封装为只读虚拟磁盘片段。它们只在[指定的实验预设](ARM32.md)匹配时提供给来宾。运行库声明随包放在 `assets/LLVM-NOTICE`。签名构建还会运行 `apksigner verify` 和 `zipalign -c -P 16 4`。
 
 首次签名构建会在 `.local/` 生成独立的签名密钥和口令。后续构建会复用它们。请保留私密备份，两者都不要提交。自己从另一份源码构建的 APK 默认具有不同签名，无法直接覆盖已安装的另一签名版本。卸载会删除私有虚拟机数据。
 

@@ -205,6 +205,35 @@ u32 Arm64::readDevice(u64 addr, unsigned size) {
     auto guard = lockDevice();
     Arm64& p = primary ? *primary : *this;
     nextIrq = 0;
+    if (p.compat32 && addr - batteryBase < 0x1000) {
+        // Goldfish power supply for ranchu. Fixed, fully charged, on AC.
+        // No power transitions, so no pending IRQs or mutable battery state.
+        if (size != 4)
+            return 0;
+        switch (addr - batteryBase) {
+            case 0x08: // AC online
+            case 0x10: // good health
+            case 0x14: // battery present
+                return 1;
+            case 0x0c:
+                return 4; // POWER_SUPPLY_STATUS_FULL
+            case 0x18:
+                return 100;
+            case 0x1c:
+                return 4200000; // microvolts
+            case 0x20:
+                return 250; // tenths of a degree Celsius
+            case 0x24: // charge counter
+            case 0x38: // full charge
+                return 4000000; // microamp hours
+            case 0x28:
+                return 5000000; // AC supply in microvolts
+            case 0x2c:
+                return 2000000; // AC limit in microamps
+            default:
+                return 0;
+        }
+    }
     if (addr - rtcBase < 0x1000) {
         u32 a = u32(addr - rtcBase);
         static constexpr u8 ids[] = {0x31, 0x10, 4, 0, 0x0d, 0xf0, 5, 0xb1};

@@ -24,7 +24,7 @@ class Arm64 {
     static constexpr u64 base = 0x40000000;
     static constexpr u32 framebuffer = 0x20000000;
     static constexpr u32 hz = 62500000, gicBase = 0x8000000, cpuBase = 0x8010000, uartBase = 0x9000000;
-    static constexpr u32 rtcBase = 0x9010000;
+    static constexpr u32 rtcBase = 0x9010000, batteryBase = 0x9020000;
 
     explicit Arm64(Machine& host, unsigned id = 0, Arm64* lead = nullptr);
     ~Arm64();
@@ -58,6 +58,10 @@ class Arm64 {
     u32 ps = 0x3c5, fpcr = 0, fpsr = 0, last = 0;
     static constexpr u32 A32 = 16, Thumb = 32;
     bool compat32 = false;
+    // Derived from the mounted board profile on each boot, including resume.
+    // The step counter retains fractional timer ticks across short run calls.
+    unsigned tickShift = 0;
+    void advance(unsigned instructions);
     u64 vbar = 0, elr = 0, spsr = 0, far = 0, esr = 0, par = 0, context = 0;
     u64 tpidr[3]{}, cpacr = 0, mair = 0, sctlr = 0x30d00800, tcr = 0, ttbr[2]{};
     u64 exclusive = ~0ULL;

@@ -36,7 +36,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
     private boolean restoring;
     private volatile boolean serialInput;
     private volatile boolean screenRequested;
-    private boolean screenShown;
+    private boolean screenShown, displaySelected;
     private int pointer;
     private volatile String problem;
     private TextView state;
@@ -414,6 +414,7 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
             gap(inner, 9);
             String action = screenRequested ? "切换到串口" : "切换到虚拟屏幕";
             add(inner, button(null, action, false, () -> {
+                displaySelected = true;
                 screenRequested = !screenRequested;
                 ctrl = false;
                 shortcuts();
@@ -561,6 +562,10 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 seenScreen = w > 0 && (bits & Terminal.SCREEN_SEEN) != 0;
                 screenRequested = w > 0 && (bits & Terminal.SCREEN_REQUESTED) != 0;
             }
+            // Keep the serial boot log visible until the ARM guest submits a
+            // real VirtIO frame. A user selection or restored view always wins.
+            boolean awaitPanel = !restored && "harmony4".equals(guest.id) && guest.output == Guest.BOTH
+                    && guest.useVirtioGpu();
             int batch = pacer.batch(serialInput && !screenRequested);
             int lastMode = restored ? -2 : -1, lastPointer = -1;
             boolean queueSeen = false;
@@ -609,6 +614,12 @@ public final class ConsoleActivity extends Ui implements ConsoleView.Send {
                 int runState = Core.run(handle, budget, guest.idleScale, boost, policy.turns,
                         policy.moveMs, policy != Pacer.Desktop.CONTROL);
                 int result = runState & Core.RUN_STATUS;
+                if (awaitPanel && (runState & Core.ARM_SCANOUT) != 0) {
+                    awaitPanel = false;
+                    ui.post(() -> {
+                        if (!quit && !displaySelected) screenRequested = true;
+                    });
+                }
                 long finished = System.nanoTime();
                 int source = directBoot ? 1 : Core.display(handle);
                 boolean showVideo = source == 1 && w>0 && screenRequested;
